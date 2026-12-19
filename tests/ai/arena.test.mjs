@@ -665,3 +665,116 @@ addTest('EngineProcess classifies V8 OOM stderr signature with non-zero exit as 
     repo.cleanup();
   }
 });
+
+function createMockHost(hostSource) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'power-arena-host-'));
+  const hostPath = path.join(dir, 'mockHost.mjs');
+  fs.writeFileSync(hostPath, hostSource);
+  return {
+    dir,
+    hostPath,
+    cleanup() {
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+addTest('EngineProcess ignores buffered move IPC message emitted after timeout SIGKILL begins', async () => {
+  const host = createMockHost([
+    'let keepAlive = null;',
+    'process.on("message", (msg) => {',
+    '  if (msg.type === "init") {',
+    '    process.send({ type: "ready" });',
+    '  } else if (msg.type === "computeMove") {',
+    '    keepAlive = setInterval(() => {}, 1000);',
+    '  } else if (msg.type === "shutdown") {',
+    '    if (keepAlive) clearInterval(keepAlive);',
+    '    process.exit(0);',
+    '  }',
+    '});',
+  ].join('\n'));
+
+  const proc = new EngineProcess({
+    repoRoot: host.dir,
+    side: 'WHITE',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+    hostPath: host.hostPath,
+  });
+
+  try {
+    await proc.start();
+    const child = proc.child;
+    const origKill = child.kill.bind(child);
+    let injected = false;
+    child.kill = (sig) => {
+      if (!injected && sig === 'SIGKILL') {
+        injected = true;
+        child.emit('message', {
+          type: 'move',
+          requestId: 1,
+          action: { type: 'MOVE' },
+          score: 1,
+          depth: 1,
+          wallMs: 1,
+          cpuUserMs: 1,
+          cpuSystemMs: 0,
+          cpuTotalMs: 1,
+          heapUsedBytes: 1,
+          rssBytes: 1,
+          peakHeapUsedBytes: 1,
+          peakRssBytes: 1,
+          cacheHits: null,
+          cacheSize: null,
+        });
+      }
+      return origKill(sig);
+    };
+
+    const res = await proc.computeMove({}, { moveTimeoutMs: 50 });
+    assert.equals(injected, true);
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.TIMEOUT);
+  } finally {
+    await proc.stop();
+    host.cleanup();
+  }
+});
+
+addTest('EngineProcess keeps reported FORFEIT_CRASH when move timeout elapses during error close wait', async () => {
+  const host = createMockHost([
+    'let keepAlive = null;',
+    'process.on("message", (msg) => {',
+    '  if (msg.type === "init") {',
+    '    process.send({ type: "ready" });',
+    '  } else if (msg.type === "computeMove") {',
+    '    keepAlive = setInterval(() => {}, 1000);',
+    '    process.send({ type: "error", requestId: msg.requestId, message: "late engine boom" });',
+    '  } else if (msg.type === "shutdown") {',
+    '    if (keepAlive) clearInterval(keepAlive);',
+    '    process.exit(0);',
+    '  }',
+    '});',
+  ].join('\n'));
+
+  const proc = new EngineProcess({
+    repoRoot: host.dir,
+    side: 'BLACK',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+    hostPath: host.hostPath,
+  });
+
+  try {
+    await proc.start();
+    const res = await proc.computeMove({}, { moveTimeoutMs: 50 });
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.CRASH);
+    assert.equals(res.error.includes('late engine boom'), true);
+  } finally {
+    await proc.stop();
+    host.cleanup();
+  }
+});

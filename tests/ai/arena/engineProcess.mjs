@@ -240,10 +240,14 @@ class EngineProcess {
       };
 
       const onMessage = (msg) => {
-        if (!msg || typeof msg !== 'object') return;
+        if (timedOut || !msg || typeof msg !== 'object') return;
         if (msg.type === 'error' && (msg.requestId === requestId || msg.requestId === null)) {
           pendingError = msg.message || 'Engine error';
           this.lastError = pendingError;
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
           if (forceSettleTimer === null) {
             forceSettleTimer = setTimeout(() => {
               this._killHard(child);
@@ -315,6 +319,7 @@ class EngineProcess {
 
       if (typeof moveTimeoutMs === 'number' && Number.isFinite(moveTimeoutMs) && moveTimeoutMs > 0) {
         timeoutTimer = setTimeout(() => {
+          if (settled || forceSettleTimer !== null) return;
           timedOut = true;
           this._killHard(child);
           forceSettleTimer = setTimeout(() => {
