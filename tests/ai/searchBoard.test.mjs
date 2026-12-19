@@ -7,7 +7,7 @@ import {Pawn} from '../../core/pawn.mjs';
 import {Rook} from '../../core/rook.mjs';
 import {GameStatus, MoveType, PieceType, Side} from '../../core/power.common.mjs';
 import utils from '../../core/utils.mjs';
-import {computeBoardHash} from '../../ai/boardHash.mjs';
+import {computeBoardHash, computeBoardHashParts} from '../../ai/boardHash.mjs';
 import {evaluate, genActions} from '../../ai/eval.mjs';
 import {SearchBoard, fromBoard} from '../../ai/searchBoard.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
@@ -97,6 +97,10 @@ const assertParity = (coreBoard, searchBoard, context = '') => {
     computeBoardHash(coreBoard),
     `${prefix}computeBoardHash`
   );
+  const hashParts = new Uint32Array(2);
+  computeBoardHashParts(coreBoard, hashParts);
+  assert.equals(searchBoard._h1, hashParts[0], `${prefix}incremental _h1`);
+  assert.equals(searchBoard._h2, hashParts[1], `${prefix}incremental _h2`);
 };
 
 // Deterministic Mulberry32 PRNG for reproducible differential testing.
@@ -455,6 +459,117 @@ addTest('SearchBoard: 3-fold repetition from midgame positionHistory', () => {
   const parentHistoryKeys = Object.keys(fromBoard(midgame).positionHistory);
   assert.equals(parentHistoryKeys.length, 1);
   assert.equals(Object.keys(sb.positionHistory).length >= 3, true);
+  assert.equals(sb._rowKeys, undefined);
+  assert.equals(typeof sb._historyNode.h1, 'number');
+  assert.equals(typeof sb._historyNode.h2, 'number');
+  assert.equals(sb._historyNode.key, undefined);
+});
+
+addTest('SearchBoard: incremental hash handles out-of-range power and repetition distinguishes canCastle/ep/side', () => {
+  // Power boundary crossings: 31 -> 32, -32 -> -33, and |power| > 32.
+  const powerCases = [
+    { p1: 31, p2: 0, label: '31+0+1=32' },
+    { p1: 45, p2: 2, label: '45+2+1=48' },
+    { p1: -32, p2: -32, label: '-32 eq -32 => -31' },
+    { p1: -40, p2: -45, label: '-40 gt -45 => -40' }
+  ];
+  for (const c of powerCases) {
+    const board = createBoardWithPieces([
+      new King({ position: [4, 7], side: Side.WHITE }),
+      new King({ position: [4, 0], side: Side.BLACK }),
+      new Rook({ position: [0, 5], side: Side.WHITE, power: c.p1, canCastle: true }),
+      new Pawn({ position: [0, 3], side: Side.WHITE, power: c.p2 })
+    ]);
+    const action = { src: [0, 5], dst: [0, 3], type: MoveType.SACRIFICE };
+    assertParity(board.makeMove(action.src, action.dst), fromBoard(board).applyAction(action), c.label);
+  }
+
+  // Attack decrementing power across -32 -> -33 and 32 -> 31.
+  for (const p of [-32, 32, -40, 45]) {
+    const board = createBoardWithPieces([
+      new King({ position: [4, 7], side: Side.WHITE }),
+      new King({ position: [4, 0], side: Side.BLACK }),
+      new Rook({ position: [0, 5], side: Side.WHITE, power: p }),
+      new Pawn({ position: [0, 3], side: Side.BLACK, power: p })
+    ]);
+    const action = { src: [0, 5], dst: [0, 3], type: MoveType.ATTACK };
+    assertParity(
+      board.makeMove(action.src, action.dst, EngineOutcome.ALWAYS_WIN),
+      fromBoard(board).applyAction(action, EngineOutcome.ALWAYS_WIN),
+      `attack win p=${p}`
+    );
+    assertParity(
+      board.makeMove(action.src, action.dst, EngineOutcome.ALWAYS_LOSE),
+      fromBoard(board).applyAction(action, EngineOutcome.ALWAYS_LOSE),
+      `attack lose p=${p}`
+    );
+  }
+
+  // Same board layout except canCastle differs -> MUST NOT trigger 3-fold repetition.
+  const noCastlePieces = [
+    new King({ position: [2, 7], side: Side.WHITE, canCastle: false }),
+    new King({ position: [2, 0], side: Side.BLACK, canCastle: false }),
+    new Rook({ position: [0, 5], side: Side.WHITE, canCastle: false }),
+    new Rook({ position: [4, 2], side: Side.BLACK, canCastle: false })
+  ];
+  const withCastlePieces = [
+    new King({ position: [2, 7], side: Side.WHITE, canCastle: true }),
+    new King({ position: [2, 0], side: Side.BLACK, canCastle: false }),
+    new Rook({ position: [0, 5], side: Side.WHITE, canCastle: false }),
+    new Rook({ position: [4, 2], side: Side.BLACK, canCastle: false })
+  ];
+  const noCastleKey = computePositionKey(createBoardWithPieces(noCastlePieces).getRows(), null, Side.WHITE);
+  const castleTestBoard = createBoardWithPieces(withCastlePieces, {
+    sideToMove: Side.WHITE,
+    positionHistory: { [noCastleKey]: 2 }
+  });
+  const sCastleNext = fromBoard(castleTestBoard)
+    .applyAction({ src: [0, 5], dst: [0, 4], type: MoveType.MOVE })
+    .applyAction({ src: [4, 2], dst: [4, 3], type: MoveType.MOVE })
+    .applyAction({ src: [0, 4], dst: [0, 5], type: MoveType.MOVE })
+    .applyAction({ src: [4, 3], dst: [4, 2], type: MoveType.MOVE });
+  assert.equals(sCastleNext.gameStatus, GameStatus.IN_PROGRESS, 'canCastle mismatch must not draw');
+
+  // Same board layout except sideToMove differs -> MUST NOT trigger 3-fold repetition.
+  const wrongSideKey = computePositionKey(createBoardWithPieces(noCastlePieces).getRows(), null, Side.BLACK);
+  const sideTestBoard = createBoardWithPieces(noCastlePieces, {
+    sideToMove: Side.WHITE,
+    positionHistory: { [wrongSideKey]: 2 }
+  });
+  const sSideNext = fromBoard(sideTestBoard)
+    .applyAction({ src: [0, 5], dst: [0, 4], type: MoveType.MOVE })
+    .applyAction({ src: [4, 2], dst: [4, 3], type: MoveType.MOVE })
+    .applyAction({ src: [0, 4], dst: [0, 5], type: MoveType.MOVE })
+    .applyAction({ src: [4, 3], dst: [4, 2], type: MoveType.MOVE });
+  assert.equals(sSideNext.gameStatus, GameStatus.IN_PROGRESS, 'sideToMove mismatch must not draw');
+
+  // Same board layout except enPassant differs -> MUST NOT trigger 3-fold repetition.
+  const epPawn = new Pawn({ position: [2, 3], side: Side.BLACK });
+  const postDoubleBase = createBoardWithPieces([
+    new King({ position: [2, 7], side: Side.WHITE, canCastle: false }),
+    new King({ position: [2, 0], side: Side.BLACK, canCastle: false }),
+    epPawn
+  ], { sideToMove: Side.WHITE, enPassant: epPawn });
+  const withoutEpKey = computePositionKey(postDoubleBase.getRows(), null, Side.WHITE);
+  const beforeDoubleNoEp = createBoardWithPieces([
+    new King({ position: [2, 7], side: Side.WHITE, canCastle: false }),
+    new King({ position: [2, 0], side: Side.BLACK, canCastle: false }),
+    new Pawn({ position: [2, 1], side: Side.BLACK })
+  ], { sideToMove: Side.BLACK, positionHistory: { [withoutEpKey]: 2 } });
+  const sDoubleNoDraw = fromBoard(beforeDoubleNoEp)
+    .applyAction({ src: [2, 1], dst: [2, 3], type: MoveType.MOVE });
+  assert.equals(sDoubleNoDraw.gameStatus, GameStatus.IN_PROGRESS, 'enPassant mismatch must not draw');
+
+  // Same board layout WITH matching enPassant -> double-step into seeded ep key DOES trigger draw.
+  const withEpKey = computePositionKey(postDoubleBase.getRows(), epPawn, Side.WHITE);
+  const beforeDouble = createBoardWithPieces([
+    new King({ position: [2, 7], side: Side.WHITE, canCastle: false }),
+    new King({ position: [2, 0], side: Side.BLACK, canCastle: false }),
+    new Pawn({ position: [2, 1], side: Side.BLACK })
+  ], { sideToMove: Side.BLACK, positionHistory: { [withEpKey]: 2 } });
+  const sDouble = fromBoard(beforeDouble)
+    .applyAction({ src: [2, 1], dst: [2, 3], type: MoveType.MOVE });
+  assert.equals(sDouble.gameStatus, GameStatus.DRAW, 'matching ep repetition must draw');
 });
 
 addTest('SearchBoard: 40-ply DRAW_HALFMOVE_LIMIT draw and resets', () => {
