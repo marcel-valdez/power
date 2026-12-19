@@ -3,7 +3,7 @@
 import express from 'express';
 import getPort from 'get-port';
 import http from 'http';
-import io_server from 'socket.io';
+import { Server as SocketIOServer } from 'socket.io';
 import MatchmakingClient from '../../client/matchmakingClient.mjs';
 import utils from '../../core/utils.mjs';
 import Matchmaker from '../../server/matchmaker.mjs';
@@ -33,7 +33,7 @@ addSetup(async () => {
   utils.debug('context.server');
   context.server = http.Server(context.app);
   utils.debug('context.io_server');
-  context.io_server = io_server(
+  context.io_server = new SocketIOServer(
     context.server,
     {
       cookie: false,
