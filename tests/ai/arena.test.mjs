@@ -1181,6 +1181,37 @@ addTest('playGame detects 3-fold canonical repetition and maxPlies cutoff', asyn
   assert.equals(boardDrawResult.plies, 8);
   assert.isNull(boardDrawResult.candidateForfeitReason);
   assert.isNull(boardDrawResult.baselineForfeitReason);
+
+  // Stops on core/board.mjs GameStatus.DRAW via 40-halfmove no-progress clock
+  const noProgressBoard = makeBoardWithPieces(
+    [
+      whtKing(4, 7),
+      whtKnight(1, 7),
+      blkKing(4, 0),
+      blkRook(0, 0),
+    ],
+    { halfMoveClock: 39, sideToMove: Side.WHITE }
+  );
+  const noProgressFactory = createStubProcessFactory({
+    candidate: () => okMove([1, 7], [1, 6]),
+    baseline: () => okMove([0, 0], [0, 1]),
+  });
+  const noProgressResult = await playGame({
+    gameId: 'board-no-progress-draw',
+    pairId: 4,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxPlies: 20,
+    repetitionLimit: 3,
+    initialBoard: noProgressBoard,
+    createProcess: noProgressFactory,
+  });
+  assert.equals(noProgressResult.winner, 'DRAW');
+  assert.equals(noProgressResult.terminationReason, 'DRAW_NO_PROGRESS');
+  assert.equals(noProgressResult.plies, 1);
+  assert.isNull(noProgressResult.candidateForfeitReason);
+  assert.isNull(noProgressResult.baselineForfeitReason);
 });
 
 addTest('playGame classifies all forfeit reasons and always calls stop() in finally', async () => {
