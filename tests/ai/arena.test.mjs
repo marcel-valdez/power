@@ -2648,3 +2648,84 @@ addTest('runPerfSuite failFastOnCandidateFailure stops immediately after first c
   });
   assert.deepEquals(refereeInitTimeouts, [888, 888]);
 });
+
+addTest('parseArenaArgs supports --perf-depth, --perf-time-limit-ms, and derived perfMoveTimeoutMs', () => {
+  const defaults = parseArenaArgs([], { cpuCount: 8 });
+  assert.equals(defaults.perfDepth, defaults.depth);
+  assert.equals(defaults.perfDepth, 3);
+  assert.equals(defaults.perfTimeLimitMillis, defaults.timeLimitMillis);
+  assert.equals(defaults.perfTimeLimitMillis, 30000);
+  assert.equals(defaults.perfMoveTimeoutMs, Math.max(defaults.moveTimeoutMs, defaults.perfTimeLimitMillis + 5000));
+  assert.equals(defaults.perfMoveTimeoutMs, 35000);
+
+  const overrides = parseArenaArgs(
+    ['--depth', '10', '--time-limit-ms', '250', '--perf-depth', '3', '--perf-time-limit-ms', '30000'],
+    { cpuCount: 8 }
+  );
+  assert.equals(overrides.depth, 10);
+  assert.equals(overrides.timeLimitMillis, 250);
+  assert.equals(overrides.moveTimeoutMs, 5250);
+  assert.equals(overrides.perfDepth, 3);
+  assert.equals(overrides.perfTimeLimitMillis, 30000);
+  assert.equals(overrides.perfMoveTimeoutMs, 35000);
+
+  const largerTimeout = parseArenaArgs(
+    ['--move-timeout-ms', '40000', '--perf-time-limit-ms', '30000'],
+    { cpuCount: 8 }
+  );
+  assert.equals(largerTimeout.perfMoveTimeoutMs, 40000);
+
+  assert.throws(() => parseArenaArgs(['--perf-depth', '0'], { cpuCount: 8 }), '--perf-depth 0 must fail');
+  assert.throws(() => parseArenaArgs(['--perf-depth', '-1'], { cpuCount: 8 }), '--perf-depth -1 must fail');
+  assert.throws(() => parseArenaArgs(['--perf-depth', 'abc'], { cpuCount: 8 }), '--perf-depth abc must fail');
+  assert.throws(() => parseArenaArgs(['--perf-time-limit-ms', '0'], { cpuCount: 8 }), '--perf-time-limit-ms 0 must fail');
+  assert.throws(() => parseArenaArgs(['--perf-time-limit-ms', '1.5'], { cpuCount: 8 }), '--perf-time-limit-ms 1.5 must fail');
+});
+
+addTest('formatSummaryReport includes perfDepth and perfTimeLimitMs only when they differ from match config', () => {
+  const verdictResult = evaluateStageVerdict({
+    pairs: [makeStubPair('pair-1', { whiteWinner: 'CANDIDATE', blackWinner: 'DRAW', candidateScore: 0.75 })],
+    reliability: {
+      candidatePerfFailures: 0,
+      candidateNonTimeoutForfeits: 0,
+      candidateTimeouts: 0,
+      baselineTimeouts: 0,
+    },
+    perfSuiteResult: null,
+    arenaPerfStats: null,
+    perfImprovePct: 10,
+    noPerfSuite: true,
+    hasNextStage: false,
+  });
+
+  const sameConfig = parseArenaArgs(['--smoke-games', '2', '--depth', '3', '--time-limit-ms', '30000'], { cpuCount: 8 });
+  const sameSummary = formatSummaryReport({
+    config: sameConfig,
+    perfSuiteResult: null,
+    arenaPerfStats: null,
+    verdictResult,
+    stagesCompleted: [2],
+    isSmoke: true,
+  });
+  const sameConfigLine = sameSummary.split('\n').find((line) => line.startsWith('Config:'));
+  assert.equals(Boolean(sameConfigLine), true);
+  assert.equals(sameConfigLine.includes('perfDepth='), false);
+  assert.equals(sameConfigLine.includes('perfTimeLimitMs='), false);
+
+  const diffConfig = parseArenaArgs(
+    ['--smoke-games', '2', '--depth', '10', '--time-limit-ms', '250', '--perf-depth', '3', '--perf-time-limit-ms', '30000'],
+    { cpuCount: 8 }
+  );
+  const diffSummary = formatSummaryReport({
+    config: diffConfig,
+    perfSuiteResult: null,
+    arenaPerfStats: null,
+    verdictResult,
+    stagesCompleted: [2],
+    isSmoke: true,
+  });
+  const diffConfigLine = diffSummary.split('\n').find((line) => line.startsWith('Config:'));
+  assert.equals(Boolean(diffConfigLine), true);
+  assert.equals(diffConfigLine.includes('perfDepth=3'), true);
+  assert.equals(diffConfigLine.includes('perfTimeLimitMs=30000'), true);
+});
