@@ -7,10 +7,10 @@ import {Knight} from '../../core/knight.mjs';
 import {Pawn} from '../../core/pawn.mjs';
 import {GameStatus, Side, MoveType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
-import {evaluate, genActions} from '../../ai/eval.mjs';
+import {evaluate, genActions, isPassedPawn} from '../../ai/eval.mjs';
 import utils from '../../core/utils.mjs';
 import {
-  blkPawn, blkKnight, blkRook, whtPawn, whtKnight, whtKing, whtRook
+  blkPawn, blkKnight, blkRook, blkKing, whtPawn, whtKnight, whtKing, whtRook
 } from '../../tests/power_test_utils.mjs';
 
 
@@ -367,4 +367,166 @@ addTest('evaluate: returns 0 for GameStatus.DRAW for both sides', () => {
   // when / then
   assert.equals(evaluate(drawBoard, Side.WHITE), 0);
   assert.equals(evaluate(drawBoard, Side.BLACK), 0);
+});
+
+const makeBoard = (pieces, width = 5, height = 8) => {
+  const squares = Array.from({ length: height }, () => Array(width).fill(null));
+  pieces.forEach((piece) => {
+    squares[piece.y][piece.x] = piece;
+  });
+  return new Board({ squares });
+};
+
+addTest('isPassedPawn: returns false for 1D and single-row boards', () => {
+  const pawn = new Pawn({ side: Side.WHITE });
+  const oneDBoard = new Board({ squares: [ pawn ] });
+  const singleRowBoard = new Board({ squares: [[ pawn ]] });
+
+  assert.equals(isPassedPawn(oneDBoard, pawn), false);
+  assert.equals(isPassedPawn(singleRowBoard, pawn), false);
+});
+
+addTest('isPassedPawn: White pawn passed vs blocked by enemy pawn ahead', () => {
+  const pawn = whtPawn(2, 4);
+
+  const openBoard = makeBoard([ pawn ]);
+  assert.equals(isPassedPawn(openBoard, pawn), true);
+
+  [
+    blkPawn(2, 2), // dx = 0 (directly ahead)
+    blkPawn(1, 2), // dx = -1 (ahead-left)
+    blkPawn(3, 2), // dx = +1 (ahead-right)
+  ].forEach((blocker) => {
+    const blockedBoard = makeBoard([ pawn, blocker ]);
+    assert.equals(isPassedPawn(blockedBoard, pawn), false);
+  });
+});
+
+addTest('isPassedPawn: Black pawn passed vs blocked by enemy pawn ahead', () => {
+  const pawn = blkPawn(2, 3);
+
+  const openBoard = makeBoard([ pawn ]);
+  assert.equals(isPassedPawn(openBoard, pawn), true);
+
+  [
+    whtPawn(2, 5), // dx = 0 (directly ahead)
+    whtPawn(1, 5), // dx = -1 (ahead-left)
+    whtPawn(3, 5), // dx = +1 (ahead-right)
+  ].forEach((blocker) => {
+    const blockedBoard = makeBoard([ pawn, blocker ]);
+    assert.equals(isPassedPawn(blockedBoard, pawn), false);
+  });
+});
+
+addTest(
+  'isPassedPawn: enemy pawn behind, same row, or >= 2 cols away does not block',
+  () => {
+    const whitePawn = whtPawn(2, 4);
+    [
+      blkPawn(2, 6), // behind
+      blkPawn(1, 4), // same row, adjacent col
+      blkPawn(3, 4), // same row, adjacent col
+      blkPawn(0, 2), // ahead, dx = -2
+      blkPawn(4, 2), // ahead, dx = +2
+    ].forEach((other) => {
+      const board = makeBoard([ whitePawn, other ]);
+      assert.equals(isPassedPawn(board, whitePawn), true);
+    });
+
+    const blackPawn = blkPawn(2, 3);
+    [
+      whtPawn(2, 1), // behind
+      whtPawn(1, 3), // same row, adjacent col
+      whtPawn(3, 3), // same row, adjacent col
+      whtPawn(0, 5), // ahead, dx = -2
+      whtPawn(4, 5), // ahead, dx = +2
+    ].forEach((other) => {
+      const board = makeBoard([ blackPawn, other ]);
+      assert.equals(isPassedPawn(board, blackPawn), true);
+    });
+  });
+
+addTest(
+  'isPassedPawn: non-pawn enemies and ally pawns ahead do not block',
+  () => {
+    const whitePawn = whtPawn(2, 4);
+    [
+      blkRook(2, 2),
+      blkKnight(2, 2),
+      blkKing(2, 2),
+      whtPawn(2, 2),
+      whtPawn(1, 3),
+    ].forEach((piece) => {
+      const board = makeBoard([ whitePawn, piece ]);
+      assert.equals(isPassedPawn(board, whitePawn), true);
+    });
+
+    const blackPawn = blkPawn(2, 3);
+    [
+      whtRook(2, 5),
+      whtKnight(2, 5),
+      whtKing(2, 5),
+      blkPawn(2, 5),
+      blkPawn(3, 4),
+    ].forEach((piece) => {
+      const board = makeBoard([ blackPawn, piece ]);
+      assert.equals(isPassedPawn(board, blackPawn), true);
+    });
+  });
+
+addTest('isPassedPawn: returns false at promotion boundary row', () => {
+  const whiteAtTop = whtPawn(2, 0);
+  assert.equals(isPassedPawn(makeBoard([ whiteAtTop ]), whiteAtTop), false);
+
+  const blackAtBottom = blkPawn(2, 7);
+  assert.equals(isPassedPawn(makeBoard([ blackAtBottom ]), blackAtBottom), false);
+});
+
+addTest('evaluate: passed pawn receives +0.5 position multiplier bonus', () => {
+  // White pawn at (2, 3): base 1.5 + x(0.25) + y(0.25) = 2.0; passed = +0.5 -> 2.5
+  const whitePassedOnly = makeBoard([ whtPawn(2, 3) ]);
+  assert.equals(evaluate(whitePassedOnly, Side.WHITE), 2.5);
+  assert.equals(evaluate(whitePassedOnly, Side.BLACK), -2.5);
+
+  // White pawn at (2, 3) blocked by Black pawn at (2, 1):
+  // whtPawn(2,3): 2.0 (not passed), blkPawn(2,1): 1.5 + x(0.25) + y(0) = 1.75 (not passed)
+  // diff = 2.0 - 1.75 = 0.25
+  assert.equals(
+    evaluate(makeBoard([ whtPawn(2, 3), blkPawn(2, 1) ]), Side.WHITE),
+    0.25
+  );
+
+  // White pawn at (2, 4) blocked at dx = -1 (1, 2) and dx = +1 (3, 2):
+  // whtPawn(2,4): 1.5 + 0.25 + 0.2 = 1.95, blkPawn(1/3, 2): 1.5 + 0.1 + 0.1 = 1.7 -> 0.25
+  assert.equals(
+    evaluate(makeBoard([ whtPawn(2, 4), blkPawn(1, 2) ]), Side.WHITE),
+    0.25
+  );
+  assert.equals(
+    evaluate(makeBoard([ whtPawn(2, 4), blkPawn(3, 2) ]), Side.WHITE),
+    0.25
+  );
+
+  // Black pawn at (0, 4): base 1.5 + x(0) + y(0.25) = 1.75; passed = +0.5 -> 2.25
+  const blackPassedOnly = makeBoard([ blkPawn(0, 4) ]);
+  assert.equals(evaluate(blackPassedOnly, Side.BLACK), 2.25);
+  assert.equals(evaluate(blackPassedOnly, Side.WHITE), -2.25);
+
+  // Black pawn at (0, 4) blocked by White pawn at (0, 6):
+  // blkPawn(0,4): 1.75, whtPawn(0,6): 1.5 + 0 + 0 = 1.5 -> 0.25
+  assert.equals(
+    evaluate(makeBoard([ blkPawn(0, 4), whtPawn(0, 6) ]), Side.BLACK),
+    0.25
+  );
+
+  // Black pawn at (2, 3) blocked at dx = -1 (1, 5) and dx = +1 (3, 5):
+  // blkPawn(2,3): 1.5 + 0.25 + 0.2 = 1.95, whtPawn(1/3, 5): 1.5 + 0.1 + 0.1 = 1.7 -> 0.25
+  assert.equals(
+    evaluate(makeBoard([ blkPawn(2, 3), whtPawn(1, 5) ]), Side.BLACK),
+    0.25
+  );
+  assert.equals(
+    evaluate(makeBoard([ blkPawn(2, 3), whtPawn(3, 5) ]), Side.BLACK),
+    0.25
+  );
 });
