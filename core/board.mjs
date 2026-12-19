@@ -22,6 +22,8 @@ export const EngineOutcome = {
   ALWAYS_LOSE: 'ALWAYS_LOSE'
 };
 
+export const DRAW_HALFMOVE_LIMIT = 40;
+
 const RNG = random();
 
 const STARTING_BOARD = Object.freeze([
@@ -226,13 +228,20 @@ const DEFAULT_BOARD_STATE = {
   promotion: null,
   gameStatus: GameStatus.IN_PROGRESS,
   sideToMove: Side.WHITE,
-  positionHistory: null
+  positionHistory: null,
+  halfMoveClock: 0
 };
 
 function Board(state = DEFAULT_BOARD_STATE) {
 
   const baseState = Object.assign({}, DEFAULT_BOARD_STATE, state);
   const sideToMove = baseState.sideToMove || Side.WHITE;
+  const halfMoveClock =
+    typeof baseState.halfMoveClock === 'number' &&
+    Number.isFinite(baseState.halfMoveClock) &&
+    baseState.halfMoveClock >= 0
+      ? Math.floor(baseState.halfMoveClock)
+      : 0;
   let positionHistory = baseState.positionHistory;
   if (positionHistory === null || typeof positionHistory === 'undefined') {
     if (baseState.gameStatus === GameStatus.IN_PROGRESS &&
@@ -250,6 +259,7 @@ function Board(state = DEFAULT_BOARD_STATE) {
 
   const _state = Object.freeze(Object.assign({}, baseState, {
     sideToMove,
+    halfMoveClock,
     positionHistory: Object.freeze(Object.assign({}, positionHistory))
   }));
 
@@ -271,6 +281,10 @@ function Board(state = DEFAULT_BOARD_STATE) {
 
   Object.defineProperty(this, 'positionHistory', {
     get() { return _state.positionHistory; }
+  });
+
+  Object.defineProperty(this, 'halfMoveClock', {
+    get() { return _state.halfMoveClock; }
   });
 
   this.getRow = (rowIdx) => {
@@ -418,7 +432,7 @@ function Board(state = DEFAULT_BOARD_STATE) {
     return this.copy({ squares: castledSquares, enPassant });
   };
 
-  const completeTurn = (nextBoard, movingSide) => {
+  const completeTurn = (nextBoard, movingSide, resetHalfMoveClock = false) => {
     if (nextBoard.gameStatus !== GameStatus.IN_PROGRESS ||
         nextBoard.pendingPromotion) {
       return nextBoard;
@@ -434,11 +448,15 @@ function Board(state = DEFAULT_BOARD_STATE) {
     const nextHistory = Object.freeze(
       Object.assign({}, _state.positionHistory, { [key]: nextCount })
     );
-    const gameStatus = nextCount >= 3 ? GameStatus.DRAW : GameStatus.IN_PROGRESS;
+    const nextHalfMoveClock = resetHalfMoveClock ? 0 : _state.halfMoveClock + 1;
+    const gameStatus = (nextCount >= 3 || nextHalfMoveClock >= DRAW_HALFMOVE_LIMIT)
+      ? GameStatus.DRAW
+      : GameStatus.IN_PROGRESS;
 
     return nextBoard.copy({
       sideToMove: nextSide,
       positionHistory: nextHistory,
+      halfMoveClock: nextHalfMoveClock,
       gameStatus
     });
   };
@@ -491,7 +509,15 @@ function Board(state = DEFAULT_BOARD_STATE) {
       return this;
     }
 
-    return completeTurn(nextBoard, srcPiece.side);
+    const resetsHalfMoveClock =
+      moveType === MoveType.ATTACK ||
+      moveType === MoveType.EN_PASSANT_ATTACK ||
+      moveType === MoveType.PROMOTION ||
+      moveType === MoveType.PROMOTION_ATTACK ||
+      moveType === MoveType.SACRIFICE ||
+      (moveType === MoveType.MOVE && srcPiece.type === PieceType.PAWN);
+
+    return completeTurn(nextBoard, srcPiece.side, resetsHalfMoveClock);
   };
 
   this.setPromotion = (pieceType = PieceType.ROOK) => {
@@ -518,7 +544,7 @@ function Board(state = DEFAULT_BOARD_STATE) {
       squares: newSquares,
       promotion: null
     });
-    return completeTurn(nextBoard, promotionSide);
+    return completeTurn(nextBoard, promotionSide, true);
   };
 
   this.copy = (copyState = null) => {
@@ -550,7 +576,8 @@ function Board(state = DEFAULT_BOARD_STATE) {
       promotion,
       gameStatus: _state.gameStatus,
       sideToMove: _state.sideToMove,
-      positionHistory: Object.assign({}, _state.positionHistory)
+      positionHistory: Object.assign({}, _state.positionHistory),
+      halfMoveClock: _state.halfMoveClock
     };
   };
 
@@ -582,7 +609,8 @@ Board.fromJson = ({
   promotion,
   gameStatus,
   sideToMove,
-  positionHistory
+  positionHistory,
+  halfMoveClock
 }) => {
   const bSquares = squares.map(
     (row) => row.map(cell => fromJsonCell(cell)));
@@ -595,7 +623,8 @@ Board.fromJson = ({
     promotion: bPromotion,
     gameStatus,
     sideToMove,
-    positionHistory
+    positionHistory,
+    halfMoveClock
   });
 };
 

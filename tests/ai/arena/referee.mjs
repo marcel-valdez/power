@@ -1,7 +1,7 @@
 // jshint esversion: 8
 
 import { EngineProcess, FORFEIT_REASONS } from './engineProcess.mjs';
-import { Board } from '../../../core/board.mjs';
+import { Board, DRAW_HALFMOVE_LIMIT } from '../../../core/board.mjs';
 import { GameStatus, PieceType, Side } from '../../../core/power.common.mjs';
 import utils from '../../../core/utils.mjs';
 
@@ -293,9 +293,15 @@ async function playGame({
       }
 
       if (GameStatus.DRAW && board.gameStatus === GameStatus.DRAW) {
+        const isRepetitionDraw = Object.values(board.positionHistory || {})
+          .some((count) => count >= repetitionLimit);
+        const isNoProgressDraw =
+          !isRepetitionDraw &&
+          typeof board.halfMoveClock === 'number' &&
+          board.halfMoveClock >= (DRAW_HALFMOVE_LIMIT || 40);
         return buildResult({
           winner: 'DRAW',
-          terminationReason: 'DRAW_REPETITION',
+          terminationReason: isNoProgressDraw ? 'DRAW_NO_PROGRESS' : 'DRAW_REPETITION',
           plies,
         });
       }
