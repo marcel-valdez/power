@@ -259,6 +259,11 @@ const getKnightPositionMultiplier = (board, knight) => {
 };
 
 const PASSED_PAWN_BONUS = 0.5;
+const PROMO_THREAT_IMM_BONUS = 4.0;
+const PROMO_THREAT_OFF_BONUS = 1.5;
+const PROMO_NEG_POWER_BONUS = 0.5;
+const PROMO_HIGH_POWER_STEP = 0.5;
+const BLOCKED_PAWN_PENALTY = -0.3;
 
 /**
  * Returns true when `pawn` has no enemy pawns ahead of it on its own file or
@@ -333,7 +338,90 @@ const getPawnMovementMultiplier = (board, pawn, useFastPassed = false) => {
   return passed ? PASSED_PAWN_BONUS : 0;
 };
 
-const getPawnPositionMultiplier = (board, pawn, useFastPassed = false) => {
+const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
+  const {x, y, side, power} = pawn;
+  const isWhite = side === Side.WHITE;
+  const promoY = isWhite ? 0 : 7;
+  if (y === promoY) {
+    return 0;
+  }
+
+  const dirY = isWhite ? -1 : 1;
+  const oneStepY = isWhite ? 1 : 6;
+  const twoStepY = isWhite ? 2 : 5;
+  const frontY = y + dirY;
+  const frontRow = rows[frontY];
+  const frontPiece = frontRow[x];
+  const isOwnTurn = side === sideToMove;
+  const basePromo = isOwnTurn ? PROMO_THREAT_IMM_BONUS : PROMO_THREAT_OFF_BONUS;
+
+  let canPromoQuiet = false;
+  let bestPromoAttackOdds = 0;
+
+  if (y === oneStepY) {
+    if (frontPiece === null || frontPiece === undefined) {
+      canPromoQuiet = true;
+    } else {
+      for (let dx = -1; dx <= 1; dx += 2) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= 5) {
+          continue;
+        }
+        const target = frontRow[nx];
+        if (target !== null && target !== undefined && target.side !== side) {
+          let odds;
+          if (target.type === PieceType.PAWN) {
+            odds = 1.0;
+          } else if (target.type === PieceType.KING) {
+            odds = computeWinOdds(0, target.power);
+          } else {
+            odds = computeWinOdds(power, target.power);
+          }
+          if (odds > bestPromoAttackOdds) {
+            bestPromoAttackOdds = odds;
+          }
+        }
+      }
+    }
+  } else if (y === twoStepY) {
+    if ((frontPiece === null || frontPiece === undefined) &&
+        (rows[promoY][x] === null || rows[promoY][x] === undefined)) {
+      canPromoQuiet = true;
+    }
+  }
+
+  let bonus = 0;
+  if (canPromoQuiet) {
+    if (power < 0) {
+      bonus = basePromo + PROMO_NEG_POWER_BONUS;
+    } else if (power >= 2) {
+      const discount = Math.min(power - 1, 3) * PROMO_HIGH_POWER_STEP;
+      bonus = Math.max(0.5, basePromo - discount);
+    } else {
+      bonus = basePromo;
+    }
+  } else if (bestPromoAttackOdds > 0) {
+    bonus = basePromo * bestPromoAttackOdds;
+    if (power < 0) {
+      bonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+    }
+  }
+
+  if (frontPiece !== null && frontPiece !== undefined) {
+    const left = x > 0 ? frontRow[x - 1] : null;
+    const right = x < 4 ? frontRow[x + 1] : null;
+    const hasDiagEnemy =
+      (left !== null && left !== undefined && left.side !== side) ||
+      (right !== null && right !== undefined && right.side !== side);
+    if (!hasDiagEnemy) {
+      bonus += BLOCKED_PAWN_PENALTY;
+    }
+  }
+
+  return bonus;
+};
+
+const getPawnPositionMultiplier = (board, pawn, useFastPassed = false, rows = null, sideToMove = null) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(pawn);
 
@@ -373,11 +461,15 @@ const getPawnPositionMultiplier = (board, pawn, useFastPassed = false) => {
     }
   }
 
-  return horizontalMultiplier + verticalMultiplier +
+  let total = horizontalMultiplier + verticalMultiplier +
     getPawnMovementMultiplier(board, pawn, useFastPassed);
+  if (rows !== null) {
+    total += getPawnTacticalBonus(rows, pawn, sideToMove);
+  }
+  return total;
 };
 
-const getMultiplierForPiece = (board, piece, useFastPassed = false) => {
+const getMultiplierForPiece = (board, piece, useFastPassed = false, rows = null, sideToMove = null) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(piece);
 
@@ -390,13 +482,13 @@ const getMultiplierForPiece = (board, piece, useFastPassed = false) => {
     positionMultiplier = getRookPositionMultiplier(board, piece);
     break;
   case PieceType.PAWN:
-    positionMultiplier = getPawnPositionMultiplier(board, piece, useFastPassed);
+    positionMultiplier = getPawnPositionMultiplier(board, piece, useFastPassed, rows, sideToMove);
     break;
   }
   return roundToMillis(1 + computeWinOdds(piece.power, 0) + positionMultiplier);
 };
 
-const getValueForPiece = (board, side, piece, useFastPassed = false) => {
+const getValueForPiece = (board, side, piece, useFastPassed = false, rows = null, sideToMove = null) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(side);
   checkNotNullOrUndefined(piece);
@@ -406,7 +498,7 @@ const getValueForPiece = (board, side, piece, useFastPassed = false) => {
   }
 
   const pieceValue = PIECE_SCORES[piece.type];
-  const pieceScore = pieceValue * getMultiplierForPiece(board, piece, useFastPassed);
+  const pieceScore = pieceValue * getMultiplierForPiece(board, piece, useFastPassed, rows, sideToMove);
   if (piece.side === side) {
     return pieceScore;
   } else {
@@ -684,12 +776,13 @@ export const evaluate = (board, side) => {
       }
     }
 
+    const sideToMove = board.sideToMove;
     for (let r = 0; r < 8; r++) {
       const row = rows[r];
       for (let c = 0; c < 5; c++) {
         const piece = row[c];
         if (piece !== null && piece !== undefined) {
-          boardValue += getValueForPiece(board, side, piece, true);
+          boardValue += getValueForPiece(board, side, piece, true, rows, sideToMove);
         }
       }
     }
