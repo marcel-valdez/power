@@ -292,6 +292,14 @@ async function playGame({
         });
       }
 
+      if (GameStatus.DRAW && board.gameStatus === GameStatus.DRAW) {
+        return buildResult({
+          winner: 'DRAW',
+          terminationReason: 'DRAW_REPETITION',
+          plies,
+        });
+      }
+
       const nextSide = oppositeSide(sideToMove);
       const posKey = canonicalBoardKey(board, nextSide);
       const seenCount = (positionCounts.get(posKey) || 0) + 1;

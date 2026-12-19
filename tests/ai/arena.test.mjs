@@ -1163,6 +1163,24 @@ addTest('playGame detects 3-fold canonical repetition and maxPlies cutoff', asyn
   assert.equals(maxPliesResult.winner, 'DRAW');
   assert.equals(maxPliesResult.terminationReason, 'DRAW_MAX_PLIES');
   assert.equals(maxPliesResult.plies, 4);
+
+  // Stops on core/board.mjs GameStatus.DRAW even when repetitionLimit > 3
+  const boardDrawResult = await playGame({
+    gameId: 'board-draw',
+    pairId: 3,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxPlies: 20,
+    repetitionLimit: 5,
+    initialBoard: repBoard,
+    createProcess: repFactory,
+  });
+  assert.equals(boardDrawResult.winner, 'DRAW');
+  assert.equals(boardDrawResult.terminationReason, 'DRAW_REPETITION');
+  assert.equals(boardDrawResult.plies, 8);
+  assert.isNull(boardDrawResult.candidateForfeitReason);
+  assert.isNull(boardDrawResult.baselineForfeitReason);
 });
 
 addTest('playGame classifies all forfeit reasons and always calls stop() in finally', async () => {
