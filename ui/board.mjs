@@ -21,6 +21,12 @@ import {
   getInvalidMoveReason,
   getInvalidSelectionReason
 } from '../ui/invalidMoveFeedback.mjs';
+import {
+  BATTLE_FADE_MS,
+  BATTLE_VIBRATE_MS,
+  BattlePhase,
+  detectBattle
+} from '../ui/battleAnimation.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
 
@@ -37,7 +43,8 @@ const DEFAULT_STATE = Object.freeze({
   playerSide: Side.WHITE,
   opponentSide: Side.BLACK,
   invalidFeedback: null,
-  invalidPos: null
+  invalidPos: null,
+  battleAnimation: null
 });
 
 
@@ -66,6 +73,7 @@ export class BoardUi extends Component {
     this.state = Object.assign({}, DEFAULT_STATE);
     this.history = new HistoryStack(DEFAULT_STATE);
     this._invalidFeedbackTimer = null;
+    this._battleAnimationTimer = null;
     this.engineClient = EngineClient({
       onEngineMove: (...data) => this.onEngineMove(...data)
     });
@@ -73,6 +81,7 @@ export class BoardUi extends Component {
 
   componentWillUnmount() {
     this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
   }
 
   get playerSide() {
@@ -135,6 +144,37 @@ export class BoardUi extends Component {
     }
   }
 
+  clearBattleAnimation() {
+    if (this._battleAnimationTimer !== null) {
+      clearTimeout(this._battleAnimationTimer);
+      this._battleAnimationTimer = null;
+    }
+  }
+
+  runBattleAnimation(battle, onComplete) {
+    this.clearBattleAnimation();
+    this.updateState({
+      selectedPos: null,
+      invalidFeedback: null,
+      invalidPos: null,
+      battleAnimation: Object.assign({}, battle, {
+        phase: BattlePhase.VIBRATING
+      })
+    });
+    this._battleAnimationTimer = setTimeout(() => {
+      this._battleAnimationTimer = null;
+      this.updateState({
+        battleAnimation: Object.assign({}, battle, {
+          phase: BattlePhase.FADING
+        })
+      });
+      this._battleAnimationTimer = setTimeout(() => {
+        this._battleAnimationTimer = null;
+        onComplete();
+      }, BATTLE_FADE_MS);
+    }, BATTLE_VIBRATE_MS);
+  }
+
   clearInvalidFeedback() {
     this.clearInvalidFeedbackTimer();
     if (this.state.invalidFeedback !== null || this.state.invalidPos !== null) {
@@ -159,6 +199,7 @@ export class BoardUi extends Component {
 
   resetState() {
     this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
     this.history.reset(DEFAULT_STATE);
     this.updateState(DEFAULT_STATE);
   }
@@ -175,9 +216,11 @@ export class BoardUi extends Component {
 
   undoLastMove() {
     this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
     const cleanCurrentState = Object.assign({}, this.state, {
       invalidFeedback: null,
-      invalidPos: null
+      invalidPos: null,
+      battleAnimation: null
     });
     const oldState = this.history.undo(
       cleanCurrentState,
@@ -185,34 +228,54 @@ export class BoardUi extends Component {
     );
     if (oldState === null) {
       utils.log('No more moves to undo.');
-      this.clearInvalidFeedback();
+      if (this.state.invalidFeedback !== null ||
+        this.state.invalidPos !== null ||
+        this.state.battleAnimation !== null) {
+        this.updateState({
+          invalidFeedback: null,
+          invalidPos: null,
+          battleAnimation: null
+        });
+      }
       return;
     }
 
     this.engineClient.ignoreIncomingMove();
     this.setState(Object.assign({}, oldState, {
       invalidFeedback: null,
-      invalidPos: null
+      invalidPos: null,
+      battleAnimation: null
     }));
   }
 
   redoLastMove() {
     this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
     const cleanCurrentState = Object.assign({}, this.state, {
       invalidFeedback: null,
-      invalidPos: null
+      invalidPos: null,
+      battleAnimation: null
     });
     const restored = this.history.redo(cleanCurrentState);
     if (restored === null) {
       utils.log('No more moves to redo.');
-      this.clearInvalidFeedback();
+      if (this.state.invalidFeedback !== null ||
+        this.state.invalidPos !== null ||
+        this.state.battleAnimation !== null) {
+        this.updateState({
+          invalidFeedback: null,
+          invalidPos: null,
+          battleAnimation: null
+        });
+      }
       return;
     }
 
     this.engineClient.ignoreIncomingMove();
     const nextState = Object.assign({}, restored, {
       invalidFeedback: null,
-      invalidPos: null
+      invalidPos: null,
+      battleAnimation: null
     });
     this.setState(nextState);
     if (this._isOpponentTurn(nextState)) {
@@ -225,10 +288,11 @@ export class BoardUi extends Component {
   }
 
   clickPiece(position = []) {
-    if (this.board.pendingPromotion ||
+    if (this.state.battleAnimation !== null ||
+      this.board.pendingPromotion ||
       this.board.gameStatus !== GameStatus.IN_PROGRESS) {
-      // Can't move piece until the promotion piece is selected or if the game
-      // ended.
+      // Can't move piece during a battle animation, until the promotion piece
+      // is selected, or if the game ended.
       return;
     }
 
@@ -284,13 +348,15 @@ export class BoardUi extends Component {
       return;
     }
 
-    const newBoard = this.board.makeMove(this.selectedPos, targetPosition);
-    if (newBoard === this.board) {
+    const prevBoard = this.board;
+    const srcPos = this.selectedPos;
+    const newBoard = prevBoard.makeMove(srcPos, targetPosition);
+    if (newBoard === prevBoard) {
       // the board did not change, this means the destination move
       // is invalid, provide user feedback.
       const reason = getInvalidMoveReason(
-        this.board,
-        this.selectedPos,
+        prevBoard,
+        srcPos,
         targetPosition
       ) || 'Invalid move.';
       this.showInvalidFeedback(reason, targetPosition);
@@ -303,25 +369,36 @@ export class BoardUi extends Component {
     //             unless there is a pending promotion, then we do it
     //             locally and once the promotion has been selected,
     //             we issue the move to the server.
-    const newState = {
+    const prevStateSnapshot = Object.assign({}, this.state, {
+      selectedPos: null,
+      invalidFeedback: null,
+      invalidPos: null,
+      battleAnimation: null
+    });
+    const nextState = {
       board: newBoard,
       selectedPos: null,
-      src: this.selectedPos,
+      src: srcPos,
       dst: targetPosition,
       currentSide: this.getNextSide(),
       invalidFeedback: null,
-      invalidPos: null
+      invalidPos: null,
+      battleAnimation: null
+    };
+    const commitMove = () => {
+      this.pushState(prevStateSnapshot);
+      this.updateState(nextState);
+      if (newBoard.gameStatus === GameStatus.IN_PROGRESS &&
+        !newBoard.pendingPromotion) {
+        this.opponentMove(newBoard, this.opponentSide);
+      }
     };
 
-    this.pushState(Object.assign({}, this.state, {
-      selectedPos: null,
-      invalidFeedback: null,
-      invalidPos: null
-    }));
-    this.updateState(newState);
-    if (newBoard.gameStatus === GameStatus.IN_PROGRESS &&
-      !newBoard.pendingPromotion) {
-      this.opponentMove(newBoard, this.opponentSide);
+    const battle = detectBattle(prevBoard, newBoard, srcPos, targetPosition);
+    if (battle !== null) {
+      this.runBattleAnimation(battle, commitMove);
+    } else {
+      commitMove();
     }
   }
 
@@ -348,19 +425,33 @@ export class BoardUi extends Component {
    */
   onOpponentMove(newBoard, { src, dst }) {
     this.clearInvalidFeedbackTimer();
-    this.pushState(Object.assign({}, this.state, {
+    const prevBoard = this.board;
+    const prevStateSnapshot = Object.assign({}, this.state, {
       invalidFeedback: null,
-      invalidPos: null
-    }));
-    this.updateState({
+      invalidPos: null,
+      battleAnimation: null
+    });
+    const nextState = {
       board: newBoard,
       selectedPos: null,
       src: src,
       dst: dst,
       currentSide: this.playerSide,
       invalidFeedback: null,
-      invalidPos: null
-    });
+      invalidPos: null,
+      battleAnimation: null
+    };
+    const commitMove = () => {
+      this.pushState(prevStateSnapshot);
+      this.updateState(nextState);
+    };
+
+    const battle = detectBattle(prevBoard, newBoard, src, dst);
+    if (battle !== null) {
+      this.runBattleAnimation(battle, commitMove);
+    } else {
+      commitMove();
+    }
   }
 
   opponentMove(board = this.board, side = this.opponentSide) {
@@ -389,6 +480,7 @@ export class BoardUi extends Component {
 
   resignGame() {
     this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
     const winner = this.opponentSide == Side.WHITE ?
       GameStatus.WHITE_WON : GameStatus.BLACK_WON;
 
@@ -399,7 +491,8 @@ export class BoardUi extends Component {
     this.updateState({
       board: newBoard,
       invalidFeedback: null,
-      invalidPos: null
+      invalidPos: null,
+      battleAnimation: null
     });
   }
 
@@ -415,7 +508,8 @@ export class BoardUi extends Component {
       playerSide = Side.WHITE,
       opponentSide = Side.BLACK,
       invalidFeedback = null,
-      invalidPos = null
+      invalidPos = null,
+      battleAnimation = null
     }) {
 
     const isValidMovePositionFn = (x2, y2) => {
@@ -463,7 +557,8 @@ export class BoardUi extends Component {
           selectedPos=${selectedPos}
           markedSrc=${src}
           markedDst=${dst}
-          invalidPos=${invalidPos} />`);
+          invalidPos=${invalidPos}
+          battleAnimation=${battleAnimation} />`);
 
           // [pvp] TODO: The undo button should be disabled or the
           // undoLastMove method should do nothing when playing against
@@ -503,7 +598,7 @@ ${boardUi}
   side=${this.getNextSide()}
   onClick=${(type) => this.setPromotion(type)}
 />`;
-    } else if (currentSide === opponentSide) {
+    } else if (currentSide === opponentSide && battleAnimation === null) {
       // [pvp] TODO: Rename the modal to WaitForMoveModal and parameterize
       //             the message displayed to the user based on the playing mode.
       boardUi = html`

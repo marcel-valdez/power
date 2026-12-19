@@ -13,6 +13,7 @@ export class RowUi extends Component {
       markedSrc = [],
       markedDst = [],
       invalidPos = [],
+      battleAnimation = null,
       onClickPiece = (pos = []) => {},
       isValidMovePositionFn = (x, y) => false,
       oddsForPieceFn = (x, y) => 0.0
@@ -31,6 +32,7 @@ export class RowUi extends Component {
     isSrcPiece=${x === srcX && y === srcY}
     isDstPiece=${x === dstX && y === dstY}
     isInvalidTarget=${x === invX && y === invY}
+    battleAnimation=${battleAnimation}
     onClick=${() => onClickPiece([x, y])}
     isValidMovePosition=${isValidMovePositionFn(x, y)}
     oddsForPiece=${oddsForPieceFn(x, y)}
