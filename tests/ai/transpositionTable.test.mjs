@@ -2,7 +2,15 @@
 
 import {addTest, assert} from '../../tests/test_framework.mjs';
 import {MoveType, Side} from '../../core/power.common.mjs';
-import {TranspositionTable, TT_BOUND, decodeAction} from '../../ai/transpositionTable.mjs';
+import {
+  TranspositionTable,
+  TT_BOUND,
+  NO_PACKED_MOVE,
+  MOVE_TYPE_CODE,
+  decodeAction,
+  packAction,
+  unpackAction
+} from '../../ai/transpositionTable.mjs';
 
 const ALL_VALID_MOVE_TYPES = [
   MoveType.MOVE,
@@ -313,4 +321,71 @@ addTest('TranspositionTable: prefers EXACT over LOWER/UPPER at equal depth and e
   out.action = null;
   assert.equals(tt.probe(k1[0], k1[1], Side.WHITE, 1, out, false), false);
   assert.isNull(out.action);
+});
+
+addTest('B29 packAction/unpackAction: round-trips all move types and coordinates, rejects invalid', () => {
+  assert.equals(packAction(null), NO_PACKED_MOVE);
+  assert.equals(packAction(undefined), NO_PACKED_MOVE);
+  assert.equals(packAction({ src: [-1, 0], dst: [0, 0], type: MoveType.MOVE }), NO_PACKED_MOVE);
+  assert.equals(packAction({ src: [0, 0], dst: [5, 0], type: MoveType.MOVE }), NO_PACKED_MOVE);
+  assert.equals(packAction({ src: [0, 0], dst: [0, 0], type: 'BAD' }), NO_PACKED_MOVE);
+  assert.isNull(unpackAction(NO_PACKED_MOVE));
+  assert.isNull(unpackAction(-5));
+  assert.isNull(unpackAction((9 << 12) | 0));
+  assert.isNull(unpackAction((MOVE_TYPE_CODE.MOVE << 12) | (40 << 6) | 0));
+  assert.isNull(unpackAction((MOVE_TYPE_CODE.MOVE << 12) | (0 << 6) | 40));
+
+  for (let t = 0; t < ALL_VALID_MOVE_TYPES.length; t++) {
+    const type = ALL_VALID_MOVE_TYPES[t];
+    for (let srcIdx = 0; srcIdx < 40; srcIdx += 7) {
+      const dstIdx = (srcIdx + 13) % 40;
+      const action = {
+        src: [srcIdx % 5, (srcIdx / 5) | 0],
+        dst: [dstIdx % 5, (dstIdx / 5) | 0],
+        type
+      };
+      const packed = packAction(action);
+      assert.equals(packed >= 0, true);
+      assert.equals(packed, (t << 12) | (srcIdx << 6) | dstIdx);
+      assert.deepEquals(unpackAction(packed), action);
+    }
+  }
+});
+
+addTest('B29 TranspositionTable.probePacked/storePacked: exact parity with probe/store and shallow hints', () => {
+  const tt = new TranspositionTable(16);
+  const k1 = [0x12345678, 0x9ABCDEF0];
+  const k2 = [0x0F0E0D0C, 0x0B0A0908];
+  const action = { src: [2, 6], dst: [2, 4], type: MoveType.MOVE };
+  const packed = packAction(action);
+
+  assert.equals(tt.storePacked(k1[0], k1[1], Side.WHITE, 1.25, packed, 3, TT_BOUND.LOWER), true);
+  assert.equals(tt.storePacked(k2[0], k2[1], Side.BLACK, -2.5, NO_PACKED_MOVE, 2, TT_BOUND.EXACT), true);
+  assert.equals(tt.storePacked(k1[0], k1[1], Side.WHITE, 0, (12 << 12) | 1, 2, TT_BOUND.EXACT), false);
+
+  const pOut = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
+  const oOut = { score: 0, depth: 0, bound: 0, action: null };
+
+  // Shallow probe returns false but populates packedMove hint.
+  assert.equals(tt.probePacked(k1[0], k1[1], Side.WHITE, 2, pOut), false);
+  assert.equals(pOut.packedMove, packed);
+
+  // Full hit matches probe() identically.
+  assert.equals(tt.probePacked(k1[0], k1[1], Side.WHITE, 3, pOut), true);
+  assert.equals(tt.probe(k1[0], k1[1], Side.WHITE, 3, oOut, true), true);
+  assert.equals(pOut.score, oOut.score);
+  assert.equals(pOut.depth, oOut.depth);
+  assert.equals(pOut.bound, oOut.bound);
+  assert.deepEquals(unpackAction(pOut.packedMove), oOut.action);
+
+  // NO_PACKED_MOVE entry round-trips cleanly.
+  assert.equals(tt.probePacked(k2[0], k2[1], Side.BLACK, 2, pOut), true);
+  assert.equals(pOut.score, -2.5);
+  assert.equals(pOut.bound, TT_BOUND.EXACT);
+  assert.equals(pOut.packedMove, NO_PACKED_MOVE);
+
+  // Complete miss resets out.packedMove to NO_PACKED_MOVE.
+  pOut.packedMove = packed;
+  assert.equals(tt.probePacked(0x111, 0x222, Side.WHITE, 10, pOut), false);
+  assert.equals(pOut.packedMove, NO_PACKED_MOVE);
 });

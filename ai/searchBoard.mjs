@@ -615,10 +615,11 @@ export class SearchBoard {
 
   applyAction(action, predefinedOutcome = EngineOutcome.NONE, promotionType = null) {
     const { src, dst, type } = action;
-    const x1 = src[0];
-    const y1 = src[1];
-    const x2 = dst[0];
-    const y2 = dst[1];
+    return this.applyActionCoords(
+      src[0], src[1], dst[0], dst[1], type, predefinedOutcome, promotionType);
+  }
+
+  applyActionCoords(x1, y1, x2, y2, type, predefinedOutcome = EngineOutcome.NONE, promotionType = null) {
     const srcPiece = this._rows[y1][x1];
 
     switch (type) {
