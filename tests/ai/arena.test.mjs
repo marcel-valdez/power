@@ -1,5 +1,8 @@
 // jshint esversion: 8
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { addTest, assert } from '../test_framework.mjs';
 import {
   EXIT_CODES,
@@ -10,6 +13,7 @@ import {
   evaluatePerformanceImprovement,
   evaluateStageVerdict,
 } from './arena/verdict.mjs';
+import { EngineProcess, FORFEIT_REASONS } from './arena/engineProcess.mjs';
 
 function makePairs(specs) {
   const pairs = [];
@@ -366,4 +370,298 @@ addTest('evaluateStageVerdict handles PASS_STRENGTH, FAIL_REGRESSION, PASS_PERFO
   assert.equals(grayFinal.verdict, VERDICTS.INCONCLUSIVE);
   assert.equals(grayFinal.exitCode, EXIT_CODES.INCONCLUSIVE);
   assert.equals(grayFinal.shouldContinue, false);
+});
+
+function createMockRepo({ engineSource, utilsSource, boardSource }) {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'power-arena-test-'));
+  fs.mkdirSync(path.join(repoRoot, 'core'), { recursive: true });
+  fs.mkdirSync(path.join(repoRoot, 'ai'), { recursive: true });
+
+  const defaultUtils = [
+    'let disabled = false;',
+    'export function wasLoggingDisabled() { return disabled; }',
+    'export default {',
+    '  disableLogging() { disabled = true; },',
+    '};',
+  ].join('\n');
+
+  const defaultBoard = [
+    'export function Board(state) { this.state = state; }',
+    'Board.fromJson = (json) => new Board(json);',
+  ].join('\n');
+
+  fs.writeFileSync(path.join(repoRoot, 'core', 'utils.mjs'), utilsSource || defaultUtils);
+  fs.writeFileSync(path.join(repoRoot, 'core', 'board.mjs'), boardSource || defaultBoard);
+  fs.writeFileSync(path.join(repoRoot, 'ai', 'engine.mjs'), engineSource);
+
+  return {
+    repoRoot,
+    cleanup() {
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    },
+  };
+}
+
+addTest('FORFEIT_REASONS exposes frozen canonical forfeit constants', () => {
+  assert.equals(Object.isFrozen(FORFEIT_REASONS), true);
+  assert.deepEquals(FORFEIT_REASONS, {
+    TIMEOUT: 'FORFEIT_TIMEOUT',
+    CRASH: 'FORFEIT_CRASH',
+    OOM: 'FORFEIT_OOM',
+    NULL_ACTION: 'FORFEIT_NULL_ACTION',
+    ILLEGAL_MOVE: 'FORFEIT_ILLEGAL_MOVE',
+  });
+});
+
+addTest('EngineProcess falls back to Engine constructor, passes maxHeapMb, silences logs, and collects metrics', async () => {
+  const repo = createMockRepo({
+    engineSource: [
+      'import { wasLoggingDisabled } from "../core/utils.mjs";',
+      'export function Engine({ maxDepth, playingSide, timeLimitMillis }) {',
+      '  this.cacheHits = 7;',
+      '  this.whiteCache = { totalSize: () => 11 };',
+      '  this.blackCache = { totalSize: () => 13 };',
+      '  this.computeMove = (board) => {',
+      '    console.log("NOISY_STDOUT_SHOULD_NOT_LEAK");',
+      '    console.error("NOISY_STDERR_SHOULD_NOT_LEAK");',
+      '    const start = performance.now();',
+      '    while (performance.now() - start < 5) {}',
+      '    return {',
+      '      score: 1.5,',
+      '      depth: maxDepth,',
+      '      action: {',
+      '        type: "MOVE",',
+      '        side: playingSide,',
+      '        timeLimitMillis,',
+      '        execArgv: process.execArgv,',
+      '        loggingDisabled: wasLoggingDisabled(),',
+      '        turn: board.state.turn,',
+      '      },',
+      '    };',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const proc = new EngineProcess({
+    repoRoot: repo.repoRoot,
+    side: 'WHITE',
+    maxDepth: 2,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+  });
+
+  try {
+    await proc.start();
+    const first = await proc.computeMove({ turn: 1 }, { moveTimeoutMs: 2000 });
+    assert.equals(first.ok, true);
+    assert.equals(first.action.type, 'MOVE');
+    assert.equals(first.action.side, 'WHITE');
+    assert.equals(first.action.timeLimitMillis, 5000);
+    assert.equals(first.action.turn, 1);
+    assert.equals(first.action.loggingDisabled, true);
+    assert.equals(first.action.execArgv.includes('--max-old-space-size=64'), true);
+    assert.equals(first.score, 1.5);
+    assert.equals(first.depth, 2);
+    assert.equals(first.wallMs > 0, true);
+    assert.equals(first.cpuTotalMs > 0, true);
+    assert.equals(first.rssBytes > 0, true);
+    assert.equals(first.peakRssBytes >= first.rssBytes, true);
+    assert.equals(first.heapUsedBytes > 0, true);
+    assert.equals(first.peakHeapUsedBytes >= first.heapUsedBytes, true);
+    assert.equals(first.cacheHits, 7);
+    assert.equals(first.cacheSize, 24);
+
+    const second = await proc.computeMove({ turn: 2 }, { moveTimeoutMs: 2000 });
+    assert.equals(second.ok, true);
+    assert.equals(second.action.turn, 2);
+    assert.equals(second.peakRssBytes >= first.peakRssBytes, true);
+    assert.equals(second.peakHeapUsedBytes >= first.peakHeapUsedBytes, true);
+  } finally {
+    await proc.stop();
+    repo.cleanup();
+  }
+});
+
+addTest('EngineProcess prefers createEngine hook over Engine constructor and handles absent caches', async () => {
+  const repo = createMockRepo({
+    engineSource: [
+      'export function Engine() {',
+      '  throw new Error("Engine constructor should not be called when createEngine exists");',
+      '}',
+      'export function createEngine({ side, maxDepth, timeLimitMillis }) {',
+      '  return {',
+      '    computeMove() {',
+      '      return {',
+      '        score: 0.25,',
+      '        depth: maxDepth,',
+      '        action: { usedFactory: true, side, maxDepth, timeLimitMillis },',
+      '      };',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const proc = new EngineProcess({
+    repoRoot: repo.repoRoot,
+    side: 'BLACK',
+    maxDepth: 4,
+    timeLimitMillis: 1234,
+    maxHeapMb: 64,
+  });
+
+  try {
+    await proc.start();
+    const res = await proc.computeMove({}, { moveTimeoutMs: 2000 });
+    assert.equals(res.ok, true);
+    assert.equals(res.action.usedFactory, true);
+    assert.equals(res.action.side, 'BLACK');
+    assert.equals(res.action.maxDepth, 4);
+    assert.equals(res.action.timeLimitMillis, 1234);
+    assert.isNull(res.cacheHits);
+    assert.isNull(res.cacheSize);
+  } finally {
+    await proc.stop();
+    repo.cleanup();
+  }
+});
+
+addTest('EngineProcess enforces hard move timeout with SIGKILL and returns FORFEIT_TIMEOUT', async () => {
+  const repo = createMockRepo({
+    engineSource: [
+      'export function createEngine() {',
+      '  return {',
+      '    computeMove() {',
+      '      while (true) {}',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const proc = new EngineProcess({
+    repoRoot: repo.repoRoot,
+    side: 'WHITE',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+  });
+
+  try {
+    await proc.start();
+    const start = performance.now();
+    const res = await proc.computeMove({}, { moveTimeoutMs: 120 });
+    const elapsed = performance.now() - start;
+
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.TIMEOUT);
+    assert.equals(elapsed < 1000, true);
+    assert.equals(res.wallMs >= 100, true);
+    assert.equals(typeof res.error, 'string');
+  } finally {
+    await proc.stop();
+    repo.cleanup();
+  }
+});
+
+addTest('EngineProcess classifies synchronous throw and unexpected exit as FORFEIT_CRASH', async () => {
+  const throwRepo = createMockRepo({
+    engineSource: [
+      'export function createEngine() {',
+      '  return {',
+      '    computeMove() {',
+      '      throw new Error("intentional engine boom");',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const throwProc = new EngineProcess({
+    repoRoot: throwRepo.repoRoot,
+    side: 'WHITE',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+  });
+
+  try {
+    await throwProc.start();
+    const res = await throwProc.computeMove({}, { moveTimeoutMs: 2000 });
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.CRASH);
+    assert.equals(res.error.includes('intentional engine boom'), true);
+    assert.equals(res.wallMs >= 0, true);
+  } finally {
+    await throwProc.stop();
+    throwRepo.cleanup();
+  }
+
+  const exitRepo = createMockRepo({
+    engineSource: [
+      'export function createEngine() {',
+      '  return {',
+      '    computeMove() {',
+      '      process.exit(2);',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const exitProc = new EngineProcess({
+    repoRoot: exitRepo.repoRoot,
+    side: 'BLACK',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+  });
+
+  try {
+    await exitProc.start();
+    const res = await exitProc.computeMove({}, { moveTimeoutMs: 2000 });
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.CRASH);
+    assert.equals(res.wallMs >= 0, true);
+  } finally {
+    await exitProc.stop();
+    exitRepo.cleanup();
+  }
+});
+
+addTest('EngineProcess classifies V8 OOM stderr signature with non-zero exit as FORFEIT_OOM', async () => {
+  const repo = createMockRepo({
+    engineSource: [
+      'import fs from "node:fs";',
+      'export function createEngine() {',
+      '  return {',
+      '    computeMove() {',
+      '      fs.writeSync(2, "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\\n");',
+      '      process.exit(134);',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const proc = new EngineProcess({
+    repoRoot: repo.repoRoot,
+    side: 'WHITE',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 32,
+  });
+
+  try {
+    await proc.start();
+    const res = await proc.computeMove({}, { moveTimeoutMs: 2000 });
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.OOM);
+    assert.equals(res.wallMs >= 0, true);
+    assert.equals(res.error.includes('JavaScript heap out of memory'), true);
+  } finally {
+    await proc.stop();
+    repo.cleanup();
+  }
 });
