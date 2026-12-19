@@ -1,8 +1,10 @@
 // jshint esversion: 8
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { addTest, assert } from '../test_framework.mjs';
 import {
   EXIT_CODES,
@@ -22,6 +24,17 @@ import {
 } from './arena/referee.mjs';
 import { WARMUP_POSITION, PERF_POSITIONS } from './arena/perfPositions.mjs';
 import { runPerfSuite } from './arena/perfSuite.mjs';
+import {
+  getGitContext,
+  createBaselineWorktree,
+} from './arena/worktree.mjs';
+import {
+  parseArenaArgs,
+  aggregateArenaPerf,
+  runStagedArena,
+  formatSummaryReport,
+  buildJsonReport,
+} from './arena/cli.mjs';
 import { Board } from '../../core/board.mjs';
 import { GameStatus, MoveType, PieceType, Side } from '../../core/power.common.mjs';
 import { genActions } from '../../ai/eval.mjs';
@@ -1870,4 +1883,388 @@ addTest('runPerfSuite records Candidate crash, timeout, null action, and illegal
       `${tc.name} respawn count`
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// Task 5: worktree, CLI argument parsing, aggregation, staged runner, reports
+// ---------------------------------------------------------------------------
+
+const TEST_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+function makeStubGame({
+  gameId,
+  pairId,
+  candidateSide,
+  winner,
+  candidateWall = [],
+  baselineWall = [],
+  candidateCpu = [],
+  baselineCpu = [],
+  candidatePeakRssBytes = 0,
+  baselinePeakRssBytes = 0,
+  candidateForfeitReason = null,
+  baselineForfeitReason = null,
+}) {
+  return {
+    gameId,
+    pairId,
+    candidateSide,
+    winner,
+    terminationReason: candidateForfeitReason || baselineForfeitReason || 'DRAW_MAX_PLIES',
+    plies: 10,
+    candidateForfeitReason,
+    baselineForfeitReason,
+    candidateStats: {
+      moves: candidateWall.length,
+      wallMsList: candidateWall,
+      cpuTotalMsList: candidateCpu,
+      peakRssBytes: candidatePeakRssBytes,
+      peakHeapUsedBytes: 0,
+      totalCacheHits: 0,
+    },
+    baselineStats: {
+      moves: baselineWall.length,
+      wallMsList: baselineWall,
+      cpuTotalMsList: baselineCpu,
+      peakRssBytes: baselinePeakRssBytes,
+      peakHeapUsedBytes: 0,
+      totalCacheHits: 0,
+    },
+  };
+}
+
+function makeStubPair(pairId, { whiteWinner, blackWinner, candidateScore, candidatePeakRssBytes = 100 * 1024 * 1024, baselinePeakRssBytes = 100 * 1024 * 1024 }) {
+  return {
+    pairId,
+    whiteWinner,
+    blackWinner,
+    candidateScore,
+    whiteGame: makeStubGame({
+      gameId: `${pairId}-W`,
+      pairId,
+      candidateSide: Side.WHITE,
+      winner: whiteWinner,
+      candidateWall: [100],
+      baselineWall: [100],
+      candidateCpu: [100],
+      baselineCpu: [100],
+      candidatePeakRssBytes,
+      baselinePeakRssBytes,
+    }),
+    blackGame: makeStubGame({
+      gameId: `${pairId}-B`,
+      pairId,
+      candidateSide: Side.BLACK,
+      winner: blackWinner,
+      candidateWall: [100],
+      baselineWall: [100],
+      candidateCpu: [100],
+      baselineCpu: [100],
+      candidatePeakRssBytes,
+      baselinePeakRssBytes,
+    }),
+  };
+}
+
+addTest('parseArenaArgs returns expected defaults for cpuCount 8', () => {
+  const cfg = parseArenaArgs([], { cpuCount: 8 });
+  assert.equals(cfg.baseline, 'master');
+  assert.deepEquals(cfg.stages, [100, 200, 400]);
+  assert.equals(cfg.concurrency, 7);
+  assert.equals(cfg.maxHeapMb, 512);
+  assert.equals(cfg.depth, 3);
+  assert.equals(cfg.timeLimitMillis, 30000);
+  assert.equals(cfg.moveTimeoutMs, 35000);
+  assert.equals(cfg.maxPlies, 200);
+  assert.equals(cfg.repetitionLimit, 3);
+  assert.equals(cfg.perfImprovePct, 10);
+  assert.equals(cfg.perfTrials, 3);
+  assert.equals(cfg.noPerfSuite, false);
+  assert.equals(cfg.isSmoke, false);
+  assert.isNull(cfg.output);
+});
+
+addTest('parseArenaArgs validates games, stages, concurrency, and max-heap-mb', () => {
+  assert.throws(() => parseArenaArgs(['--games', '50'], { cpuCount: 8 }), '--games 50 must fail');
+  assert.throws(() => parseArenaArgs(['--games', '101'], { cpuCount: 8 }), '--games 101 must fail');
+  assert.throws(() => parseArenaArgs(['--stages', '50,100'], { cpuCount: 8 }), '--stages 50,100 must fail');
+  assert.throws(() => parseArenaArgs(['--stages', '200,100'], { cpuCount: 8 }), '--stages 200,100 must fail');
+  assert.throws(() => parseArenaArgs(['--stages', '100,100'], { cpuCount: 8 }), '--stages 100,100 must fail');
+  assert.throws(() => parseArenaArgs(['--stages', '100,101'], { cpuCount: 8 }), '--stages 100,101 must fail');
+  assert.throws(() => parseArenaArgs(['--concurrency', '0'], { cpuCount: 8 }), '--concurrency 0 must fail');
+  assert.throws(() => parseArenaArgs(['--concurrency', '-2'], { cpuCount: 8 }), '--concurrency -2 must fail');
+  assert.throws(() => parseArenaArgs(['--max-heap-mb', '0'], { cpuCount: 8 }), '--max-heap-mb 0 must fail');
+  assert.throws(() => parseArenaArgs(['--max-heap-mb', '-64'], { cpuCount: 8 }), '--max-heap-mb -64 must fail');
+  assert.throws(() => parseArenaArgs(['--games', '100', '--stages', '100,200'], { cpuCount: 8 }), 'mutually exclusive flags must fail');
+  assert.throws(() => parseArenaArgs(['--smoke-games', '3'], { cpuCount: 8 }), 'odd smoke games must fail');
+});
+
+addTest('parseArenaArgs supports --smoke-games with capped concurrency', () => {
+  const cfg = parseArenaArgs(['--smoke-games', '4'], { cpuCount: 8 });
+  assert.deepEquals(cfg.stages, [4]);
+  assert.equals(cfg.isSmoke, true);
+  assert.equals(cfg.concurrency <= 2, true);
+  assert.equals(cfg.concurrency >= 1, true);
+
+  const cfgHighConc = parseArenaArgs(['--smoke-games', '4', '--concurrency', '6'], { cpuCount: 8 });
+  assert.equals(cfgHighConc.concurrency <= 2, true);
+});
+
+addTest('aggregateArenaPerf computes medians and separates timeouts from non-timeout forfeits', () => {
+  const empty = aggregateArenaPerf([]);
+  assert.equals(empty.candidateMedianWallMs, 0);
+  assert.equals(empty.baselineMedianWallMs, 0);
+  assert.equals(empty.candidateMedianCpuMs, 0);
+  assert.equals(empty.baselineMedianCpuMs, 0);
+  assert.equals(empty.candidateMedianPeakRssBytes, 0);
+  assert.equals(empty.baselineMedianPeakRssBytes, 0);
+  assert.equals(empty.candidateTimeouts, 0);
+  assert.equals(empty.baselineTimeouts, 0);
+  assert.equals(empty.candidateNonTimeoutForfeits, 0);
+  assert.equals(empty.baselineNonTimeoutForfeits, 0);
+
+  const games = [
+    makeStubGame({
+      gameId: 'g1',
+      pairId: 'p1',
+      candidateSide: Side.WHITE,
+      winner: 'CANDIDATE',
+      candidateWall: [10, 30],
+      baselineWall: [20, 40],
+      candidateCpu: [5, 15],
+      baselineCpu: [10, 20],
+      candidatePeakRssBytes: 100,
+      baselinePeakRssBytes: 200,
+    }),
+    makeStubGame({
+      gameId: 'g2',
+      pairId: 'p1',
+      candidateSide: Side.BLACK,
+      winner: 'BASELINE',
+      candidateWall: [50],
+      baselineWall: [60],
+      candidateCpu: [25],
+      baselineCpu: [30],
+      candidatePeakRssBytes: 300,
+      baselinePeakRssBytes: 400,
+      candidateForfeitReason: FORFEIT_REASONS.TIMEOUT,
+    }),
+    makeStubGame({
+      gameId: 'g3',
+      pairId: 'p2',
+      candidateSide: Side.WHITE,
+      winner: 'BASELINE',
+      candidateForfeitReason: FORFEIT_REASONS.CRASH,
+    }),
+    makeStubGame({
+      gameId: 'g4',
+      pairId: 'p2',
+      candidateSide: Side.BLACK,
+      winner: 'CANDIDATE',
+      baselineForfeitReason: FORFEIT_REASONS.TIMEOUT,
+    }),
+    makeStubGame({
+      gameId: 'g5',
+      pairId: 'p3',
+      candidateSide: Side.WHITE,
+      winner: 'CANDIDATE',
+      baselineForfeitReason: FORFEIT_REASONS.ILLEGAL_MOVE,
+    }),
+  ];
+
+  const agg = aggregateArenaPerf(games);
+  assert.equals(agg.candidateMedianWallMs, 30);
+  assert.equals(agg.baselineMedianWallMs, 40);
+  assert.equals(agg.candidateMedianCpuMs, 15);
+  assert.equals(agg.baselineMedianCpuMs, 20);
+  assert.equals(agg.candidateMedianPeakRssBytes, 200);
+  assert.equals(agg.baselineMedianPeakRssBytes, 300);
+  assert.equals(agg.candidateTimeouts, 1);
+  assert.equals(agg.baselineTimeouts, 1);
+  assert.equals(agg.candidateNonTimeoutForfeits, 1);
+  assert.equals(agg.baselineNonTimeoutForfeits, 1);
+});
+
+addTest('runStagedArena stops at stage 1 on PASS_STRENGTH', async () => {
+  const seenPairIds = [];
+  const config = parseArenaArgs([], { cpuCount: 8 });
+  const result = await runStagedArena({
+    config,
+    baselineRoot: '/baseline',
+    candidateRoot: '/candidate',
+    perfSuiteResult: null,
+    playPairFn: async ({ pairId }) => {
+      seenPairIds.push(pairId);
+      return makeStubPair(pairId, {
+        whiteWinner: 'CANDIDATE',
+        blackWinner: 'CANDIDATE',
+        candidateScore: 1.0,
+      });
+    },
+  });
+
+  assert.equals(result.verdictResult.verdict, VERDICTS.PASS_STRENGTH);
+  assert.equals(result.verdictResult.exitCode, EXIT_CODES.PASS);
+  assert.deepEquals(result.stagesCompleted, [100]);
+  assert.equals(seenPairIds.length, 50);
+  assert.equals(result.pairs.length, 50);
+  assert.equals(result.games.length, 100);
+});
+
+addTest('runStagedArena expands 100->200->400 incrementally without re-running pairs and caps concurrency', async () => {
+  const seenPairIds = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const config = parseArenaArgs(['--concurrency', '4'], { cpuCount: 8 });
+
+  // Gray-zone pattern repeated per 50-pair block so CI stays wide enough to straddle 0.45..0.50:
+  // In 100 games (50 pairs): 15 wins (1.0), 15 losses (0.0), 20 draws (0.5) => mean 0.5,
+  // stdDev ~ 0.391, stdErr ~ 0.055 => CI ~ [0.39, 0.61].
+  // Wait: at 200 pairs, stdErr ~ 0.0276 => CI ~ [0.446, 0.554], still < 0.45 so it stays INCONCLUSIVE!
+  const isWin = (idx) => idx % 50 < 15;
+  const isLoss = (idx) => idx % 50 >= 15 && idx % 50 < 30;
+
+  let callIndex = 0;
+  const result = await runStagedArena({
+    config,
+    baselineRoot: '/baseline',
+    candidateRoot: '/candidate',
+    perfSuiteResult: {
+      reliability: { candidateFailures: [], baselineFailures: [] },
+      wallRatio: 0.85,
+      cpuRatio: 0.85,
+      peakRssRatio: 1.0,
+    },
+    playPairFn: async ({ pairId }) => {
+      const idx = callIndex++;
+      seenPairIds.push(pairId);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight--;
+
+      if (isWin(idx)) {
+        return makeStubPair(pairId, {
+          whiteWinner: 'CANDIDATE',
+          blackWinner: 'CANDIDATE',
+          candidateScore: 1.0,
+        });
+      }
+      if (isLoss(idx)) {
+        return makeStubPair(pairId, {
+          whiteWinner: 'BASELINE',
+          blackWinner: 'BASELINE',
+          candidateScore: 0.0,
+        });
+      }
+      return makeStubPair(pairId, {
+        whiteWinner: 'DRAW',
+        blackWinner: 'DRAW',
+        candidateScore: 0.5,
+      });
+    },
+  });
+
+  // Confirm stage progression ran all three stages incrementally (50 + 50 + 100 = 200 unique pairs)
+  assert.deepEquals(result.stagesCompleted, [100, 200, 400]);
+  assert.equals(seenPairIds.length, 200);
+  assert.equals(new Set(seenPairIds).size, 200);
+  assert.equals(result.pairs.length, 200);
+  assert.equals(result.games.length, 400);
+  assert.equals(maxInFlight <= 4, true);
+  assert.equals(maxInFlight > 1, true);
+  assert.equals(result.verdictResult.verdict, VERDICTS.INCONCLUSIVE);
+  assert.equals(result.verdictResult.exitCode, EXIT_CODES.INCONCLUSIVE);
+});
+
+addTest('createBaselineWorktree creates, cleans up idempotently, and leaves no temp dirs on invalid ref', () => {
+  const gitCtx = getGitContext(TEST_REPO_ROOT, 'HEAD');
+  assert.equals(gitCtx.baselineRef, 'HEAD');
+  assert.equals(/^[0-9a-f]{40}$/.test(gitCtx.baselineSha), true);
+  assert.equals(/^[0-9a-f]{40}$/.test(gitCtx.candidateSha), true);
+  assert.equals(typeof gitCtx.candidateDirty, 'boolean');
+
+  const wt = createBaselineWorktree(TEST_REPO_ROOT, 'HEAD');
+  const wtPath = wt.worktreePath;
+  try {
+    assert.equals(wt.baselineSha, gitCtx.baselineSha);
+    assert.equals(fs.existsSync(path.join(wtPath, 'ai', 'engine.mjs')), true);
+    const listDuring = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: TEST_REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.equals(listDuring.includes(wtPath), true);
+  } finally {
+    wt.cleanup();
+    // Verify idempotency
+    wt.cleanup();
+  }
+
+  assert.equals(fs.existsSync(wtPath), false);
+  const listAfter = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+    cwd: TEST_REPO_ROOT,
+    encoding: 'utf8',
+  });
+  assert.equals(listAfter.includes(wtPath), false);
+
+  const beforeTemps = new Set(
+    fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('power-ai-baseline-'))
+  );
+  assert.throws(
+    () => createBaselineWorktree(TEST_REPO_ROOT, 'refs/heads/does-not-exist-ai-arena-xyz'),
+    'invalid git ref must throw'
+  );
+  const afterTemps = fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('power-ai-baseline-'));
+  const leaked = afterTemps.filter((name) => !beforeTemps.has(name));
+  assert.deepEquals(leaked, []);
+});
+
+addTest('formatSummaryReport and buildJsonReport mark smoke runs and handle null perf/arena stats', () => {
+  const gitContext = {
+    baselineRef: 'HEAD',
+    baselineSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    candidateSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    candidateDirty: true,
+  };
+  const config = parseArenaArgs(['--smoke-games', '2', '--no-perf-suite'], { cpuCount: 8 });
+  const verdictResult = evaluateStageVerdict({
+    pairs: [makeStubPair('pair-1', { whiteWinner: 'CANDIDATE', blackWinner: 'DRAW', candidateScore: 0.75 })],
+    reliability: {
+      candidatePerfFailures: 0,
+      candidateNonTimeoutForfeits: 0,
+      candidateTimeouts: 0,
+      baselineTimeouts: 0,
+    },
+    perfSuiteResult: null,
+    arenaPerfStats: null,
+    perfImprovePct: 10,
+    noPerfSuite: true,
+    hasNextStage: false,
+  });
+
+  const smokeSummary = formatSummaryReport({
+    gitContext,
+    config,
+    perfSuiteResult: null,
+    arenaPerfStats: null,
+    verdictResult,
+    stagesCompleted: [2],
+    isSmoke: true,
+  });
+  assert.equals(smokeSummary.includes('SMOKE ONLY — NO GATE VERDICT'), true);
+
+  const smokeJson = buildJsonReport({
+    gitContext,
+    config,
+    perfSuiteResult: null,
+    arenaPerfStats: null,
+    verdictResult,
+    stagesCompleted: [2],
+    games: [],
+    isSmoke: true,
+  });
+  assert.equals(smokeJson.isSmoke, true);
+  assert.equals(smokeJson.exitCode, EXIT_CODES.INCONCLUSIVE);
+  assert.equals(smokeJson.verdict, 'SMOKE ONLY — NO GATE VERDICT');
+  assert.equals(typeof JSON.stringify(smokeJson), 'string');
 });
