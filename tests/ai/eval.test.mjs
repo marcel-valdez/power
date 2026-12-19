@@ -5,7 +5,7 @@ import {Rook} from '../../core/rook.mjs';
 import {King} from '../../core/king.mjs';
 import {Knight} from '../../core/knight.mjs';
 import {Pawn} from '../../core/pawn.mjs';
-import {Side, MoveType} from '../../core/power.common.mjs';
+import {GameStatus, Side, MoveType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
 import {evaluate, genActions} from '../../ai/eval.mjs';
 import utils from '../../core/utils.mjs';
@@ -357,3 +357,14 @@ addTest(
       assert.deepEquals(actualActions, actions);
     });
   });
+
+addTest('evaluate: returns 0 for GameStatus.DRAW for both sides', () => {
+  // given
+  const drawBoard = new Board({
+    squares: [[new Rook({ side: Side.WHITE, position: [0, 0] })]],
+    gameStatus: GameStatus.DRAW
+  });
+  // when / then
+  assert.equals(evaluate(drawBoard, Side.WHITE), 0);
+  assert.equals(evaluate(drawBoard, Side.BLACK), 0);
+});
