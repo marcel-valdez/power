@@ -5,6 +5,10 @@ import getPort from 'get-port';
 import http from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import MatchmakingClient from '../../client/matchmakingClient.mjs';
+import { Board } from '../../core/board.mjs';
+import { King } from '../../core/king.mjs';
+import { Pawn } from '../../core/pawn.mjs';
+import { GameStatus, PieceType, Side } from '../../core/power.common.mjs';
 import utils from '../../core/utils.mjs';
 import Matchmaker from '../../server/matchmaker.mjs';
 import MatchmakingService from '../../server/matchmakingService.mjs';
@@ -17,7 +21,8 @@ const context = {
   app: null,
   server: null,
   io_server: null,
-  target: null
+  matchmaker: null,
+  service: null
 };
 
 const sequential = sequence();
@@ -26,13 +31,18 @@ function addSequentialTest(title, testFn) {
   addTest(title, sequential(testFn));
 }
 
+function makeEmptyBoard(pieces = []) {
+  const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+  for (const piece of pieces) {
+    squares[piece.y][piece.x] = piece;
+  }
+  return new Board({ squares });
+}
+
 addSetup(async () => {
   utils.debug('START: Server setup');
-  utils.debug('context.app');
   context.app = express();
-  utils.debug('context.server');
   context.server = http.Server(context.app);
-  utils.debug('context.io_server');
   context.io_server = new SocketIOServer(
     context.server,
     {
@@ -41,34 +51,26 @@ addSetup(async () => {
       pingInterval: 2000
     }
   );
-  utils.debug('context.target');
-  context.service = new MatchmakingService(
-    new Matchmaker()
-  );
-  utils.debug('context.service.attach');
+  context.matchmaker = new Matchmaker();
+  context.service = new MatchmakingService(context.matchmaker);
   context.service.attach(context.io_server);
-  utils.debug('context.port');
   context.port = await getPort({
     port: 3000
   });
-  utils.debug(`context.server.listen on ${context.port}`);
-  context.server.listen(context.port);
+  await new Promise((resolve) => context.server.listen(context.port, resolve));
   utils.debug('END: Server setup');
 });
 
 
 addTeardown(async () => {
   utils.debug('START: Server teardown');
-  utils.debug('context.io_server.close');
-
-  await resolveTimeout(async () => context.io_server.close(), 1000);
-  utils.debug('context.server.close');
-  await resolveTimeout(async () => context.server.close(), 1000);
+  await new Promise((resolve) => context.io_server.close(resolve));
+  await new Promise((resolve) => context.server.close(resolve));
   utils.debug('DONE: Server Teardown');
 });
 
 
-function createClient(args) {
+function createClient(args = {}) {
   return new MatchmakingClient(
     Object.assign(
       {},
@@ -94,13 +96,12 @@ function makeEvents(size) {
 
 
 addSequentialTest('Test a client can connect to the server', async () => {
-  // given a client & server
-  const client = createClient();
+  const connected = defer();
+  const client = createClient({ onConnected: connected.resolve });
   try {
-    // when the client connects
     client.connect();
-    // then its socket is connected
-    await timeout(40);
+    const socketId = await resolveTimeout(connected.promise, 500);
+    assert.notNull(socketId);
     assert.equals(client.socket.connected, true);
   } finally {
     client.disconnect();
@@ -109,36 +110,27 @@ addSequentialTest('Test a client can connect to the server', async () => {
 
 
 addSequentialTest('Test two clients can find a match', async () => {
-  // given two clients are connected to the server
-  const oppFoundEvent_1 = defer();
+  const conn = makeEvents(2);
+  const opp = makeEvents(2);
   const client_1 = createClient({
-    onOpponentFound: oppFoundEvent_1.resolve,
-    onBoardUpdate: () => {
-      utils.debug('[A] client_1.onBoardUpdate');
-    }
+    onConnected: conn[0].handler,
+    onOpponentFound: opp[0].handler
   });
-  const oppFoundEvent_2 = defer();
   const client_2 = createClient({
-    onOpponentFound: oppFoundEvent_2.resolve,
-    onBoardUpdate: () => {
-      utils.debug('[B] client_1.onBoardUpdate');
-    }
+    onConnected: conn[1].handler,
+    onOpponentFound: opp[1].handler
   });
   try {
     client_1.connect();
     client_2.connect();
-    await timeout(20);
-    //   and one of them starts finding a match
+    await resolveTimeout(Promise.all([conn[0].promise, conn[1].promise]), 500);
     client_1.findMatch();
-    await timeout(20);
-    // when a second client starts finding a match
+    await timeout(15);
     client_2.findMatch();
-    await timeout(20);
-    // then they both are told they found an opponent
-    const oppFoundValue_1 = await resolveTimeout(oppFoundEvent_1.promise);
-    assert.notNull(oppFoundValue_1.playerSide);
-    const oppFoundValue_2 = await resolveTimeout(oppFoundEvent_2.promise);
-    assert.notNull(oppFoundValue_2.playerSide);
+    const [opp1, opp2] = await resolveTimeout(Promise.all([opp[0].promise, opp[1].promise]), 500);
+    assert.notNull(opp1.playerSide);
+    assert.notNull(opp2.playerSide);
+    assert.notEquals(opp1.playerSide, opp2.playerSide);
   } finally {
     client_1.disconnect();
     client_2.disconnect();
@@ -146,59 +138,113 @@ addSequentialTest('Test two clients can find a match', async () => {
 });
 
 
-addSequentialTest('Test two clients can find a match and issue a move', async () => {
-  // given two clients connected
-  const connectionEvents = makeEvents(2);
-  const oppFoundEvents = makeEvents(2);
-  const boardUpdateEvents = makeEvents(2);
-  const client_1 = createClient({
-    onConnected: connectionEvents[0].handler,
-    onOpponentFound: oppFoundEvents[0].handler,
-    onBoardUpdate: (...args) => {
-      utils.debug('client_1.onBoardUpdate');
-      boardUpdateEvents[0].handler(...args);
+addSequentialTest('Test two clients can play turns, validate order, promote, resign, and handle disconnect', async () => {
+  const conn = makeEvents(2);
+  const opp = makeEvents(2);
+  const updates = [[], []];
+  const waitForUpdate = [null, null];
+  const leftEvents = makeEvents(2);
+
+  const makeHandler = (idx) => (data) => {
+    updates[idx].push(data);
+    if (waitForUpdate[idx]) {
+      const fn = waitForUpdate[idx];
+      waitForUpdate[idx] = null;
+      fn(data);
     }
+  };
+  const nextUpdate = (idx) => {
+    const d = defer();
+    waitForUpdate[idx] = d.resolve;
+    return resolveTimeout(d.promise, 500);
+  };
+
+  const client_1 = createClient({
+    onConnected: conn[0].handler,
+    onOpponentFound: opp[0].handler,
+    onBoardUpdate: makeHandler(0),
+    onOpponentLeft: leftEvents[0].handler
   });
   const client_2 = createClient({
-    onConnected: connectionEvents[1].handler,
-    onOpponentFound: oppFoundEvents[1].handler,
-    onBoardUpdate: (...args) => {
-      utils.debug('client_2.onBoardUpdate');
-      boardUpdateEvents[1].handler(...args);
-    }
+    onConnected: conn[1].handler,
+    onOpponentFound: opp[1].handler,
+    onBoardUpdate: makeHandler(1),
+    onOpponentLeft: leftEvents[1].handler
   });
   client_1.connect();
   client_2.connect();
   try {
-    await resolveTimeout(Promise.all([
-      connectionEvents[0].promise, connectionEvents[1].promise
-    ]));
-    //   and found a match for each other
+    await resolveTimeout(Promise.all([conn[0].promise, conn[1].promise]), 500);
     client_1.findMatch();
-    await timeout(20);
+    await timeout(15);
     client_2.findMatch();
-    await resolveTimeout(Promise.all([
-      oppFoundEvents[0].promise, oppFoundEvents[1].promise
-    ]));
-    // when one of the clients issues a move
-    client_1.sendAction({
-      src: [0, 0],
-      dst: [0, 1]
-    });
-    // then they both get an updated board representing the move
-    const boardUpdates = await resolveTimeout(Promise.all([
-      boardUpdateEvents[0].promise, boardUpdateEvents[1].promise
-    ]));
+    const [opp1, opp2] = await resolveTimeout(Promise.all([opp[0].promise, opp[1].promise]), 500);
 
-    assert.notNull(boardUpdates.forEach);
+    const whiteIdx = opp1.playerSide === Side.WHITE ? 0 : 1;
+    const blackIdx = opp1.playerSide === Side.BLACK ? 0 : 1;
+    const clients = [client_1, client_2];
 
-    boardUpdates.forEach(boardUpdate => {
-      assert.deepEquals(boardUpdate.src, [0, 0]);
-      assert.deepEquals(boardUpdate.dst, [0, 1]);
-      assert.deepEquals(boardUpdate.src, [0, 0]);
-      assert.deepEquals(boardUpdate.dst, [0, 1]);
-      assert.notNull(boardUpdate.board);
-    });
+    // Turn 1: Black tries out-of-turn move (ignored)
+    const ignoredPromise = nextUpdate(whiteIdx);
+    clients[blackIdx].sendAction({ src: [0, 1], dst: [0, 2] });
+    const ignored = await resolveTimeout(ignoredPromise, 50);
+    assert.equals(ignored.name, 'TimeoutError');
+
+    // Turn 1: White moves pawn [0,6] -> [0,5]
+    const p1w = nextUpdate(whiteIdx);
+    const p1b = nextUpdate(blackIdx);
+    clients[whiteIdx].sendAction({ src: [0, 6], dst: [0, 5] });
+    const [u1w, u1b] = await Promise.all([p1w, p1b]);
+    assert.deepEquals(u1w.src, [0, 6]);
+    assert.deepEquals(u1w.dst, [0, 5]);
+    assert.deepEquals(u1b.src, [0, 6]);
+    assert.deepEquals(u1b.dst, [0, 5]);
+    assert.equals(u1w.board.sideToMove, Side.BLACK);
+    assert.equals(u1b.board.sideToMove, Side.BLACK);
+
+    // Promotion test: set match board to pawn ready to promote on Black's turn
+    const matchId = clients[blackIdx].match.matchId;
+    const stored = context.matchmaker.getMatch(matchId);
+    const promoBoard = makeEmptyBoard([
+      new Pawn({ position: [0, 6], side: Side.BLACK }),
+      new King({ position: [2, 0], side: Side.BLACK }),
+      new King({ position: [2, 7], side: Side.WHITE })
+    ]).copy({ sideToMove: Side.BLACK });
+    context.matchmaker._updateMatch(Object.assign({}, stored, { board: promoBoard }));
+
+    const p2w = nextUpdate(whiteIdx);
+    const p2b = nextUpdate(blackIdx);
+    clients[blackIdx].sendAction({ src: [0, 6], dst: [0, 7], promotion: PieceType.KNIGHT });
+    const [u2w, u2b] = await Promise.all([p2w, p2b]);
+    assert.equals(u2w.board.squares[7][0].type, PieceType.KNIGHT);
+    assert.equals(u2b.board.squares[7][0].type, PieceType.KNIGHT);
+    assert.equals(u2w.board.sideToMove, Side.WHITE);
+
+    // Resign test: Black resigns -> White wins, match cleaned up
+    const p3w = nextUpdate(whiteIdx);
+    const p3b = nextUpdate(blackIdx);
+    clients[blackIdx].sendAction({ resign: true });
+    const [u3w, u3b] = await Promise.all([p3w, p3b]);
+    assert.equals(u3w.board.gameStatus, GameStatus.WHITE_WON);
+    assert.equals(u3b.board.gameStatus, GameStatus.WHITE_WON);
+    assert.equals(u3w.resign, true);
+    assert.isNull(context.matchmaker.getMatch(matchId));
+
+    // Re-queue and test mid-match disconnect
+    const opp2a = defer();
+    const opp2b = defer();
+    client_1.onOpponentFound = opp2a.resolve;
+    client_2.onOpponentFound = opp2b.resolve;
+    client_1.findMatch();
+    await timeout(15);
+    client_2.findMatch();
+    await resolveTimeout(Promise.all([opp2a.promise, opp2b.promise]), 500);
+
+    client_1.disconnect();
+    const leftPayload = await resolveTimeout(leftEvents[1].promise, 500);
+    assert.notNull(leftPayload.matchId);
+    assert.equals(leftPayload.side === Side.WHITE || leftPayload.side === Side.BLACK, true);
+    assert.isNull(context.matchmaker.getMatch(leftPayload.matchId));
   } finally {
     client_1.disconnect();
     client_2.disconnect();

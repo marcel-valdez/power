@@ -3,6 +3,12 @@
 import {html, Component} from '../ui/renderer.mjs';
 import {PieceType, Side} from '../core/power.common.mjs';
 import {getBattleCellClass} from '../ui/battleAnimation.mjs';
+import {
+  formatPowerBadge,
+  formatWinOddsPercent,
+  getOddsTone,
+  getSolidPieceGlyph
+} from '../ui/uiHelpers.mjs';
 
 
 // TODO: In the future we probably want a different Cell type for each piece,
@@ -72,38 +78,14 @@ export class CellUi extends Component {
       return '';
     }
 
-    let content = '';
-    switch(piece.type) {
-    case PieceType.KNIGHT:
-      content += piece.side == Side.WHITE ? '♘' : '♞';
-      break;
-    case PieceType.PAWN:
-      content += piece.side == Side.WHITE ? '♙' : '♟';
-      break;
-    case PieceType.ROOK:
-      content += piece.side == Side.WHITE ? '♖' : '♜';
-      break;
-    case PieceType.KING:
-      content += piece.side == Side.WHITE ? '♔' : '♚';
-      break;
-    default:
-      throw `Piece type ${piece.type} unknown.`;
-    }
+    const content = getSolidPieceGlyph(piece.type);
+    const badge = formatPowerBadge(piece.power);
 
-    if (piece.power !== 0) {
-      let classes='piece-power';
-      let powerStr;
-      if (piece.power < 0) {
-        powerStr = `${piece.power}`;
-        classes += ' weak';
-      } else {
-        powerStr = `+${piece.power}`;
-        classes += ' strong';
-      }
-
+    if (badge !== null) {
+      const classes = `piece-power ${badge.variant}`;
       return html`${content}
-<div class="piece-power-container">
-  <div class="${classes}">${powerStr}</div>
+<div class='piece-power-container'>
+  <div class=${classes}>${badge.text}</div>
 </div>`;
     } else {
       return html`${content}`;
@@ -134,16 +116,37 @@ export class CellUi extends Component {
     }
   }
 
-  getTooltipHtmlContent(oddsForPiece = 0.0) {
-    if (oddsForPiece <= 0.0) {
+  getOddsBadgeHtmlContent(oddsForPiece = 0.0) {
+    const formatted = formatWinOddsPercent(oddsForPiece);
+    if (formatted === null) {
+      return '';
+    }
+    const tone = getOddsTone(oddsForPiece);
+    return html`<div class=${`battle-odds-badge odds-${tone}`}>${formatted}</div>`;
+  }
+
+  getTooltipHtmlContent(
+    oddsForPiece = 0.0,
+    { isTopRow = false, isLeftEdge = false, isRightEdge = false } = {}
+  ) {
+    const formatted = formatWinOddsPercent(oddsForPiece);
+    if (formatted === null) {
       return '';
     }
 
+    const containerClasses = ['battletooltip-container'];
+    if (isTopRow) {
+      containerClasses.push('tooltip-below');
+    }
+    if (isLeftEdge) {
+      containerClasses.push('tooltip-left');
+    } else if (isRightEdge) {
+      containerClasses.push('tooltip-right');
+    }
+
     return html`
-<div class="battletooltip-container">
-<div class="battletooltip">
-${oddsForPiece*100}% odds of defeating this piece.
-</div>
+<div class=${containerClasses.join(' ')}>
+  <div class='battletooltip'>${formatted} win odds</div>
 </div>`;
   }
 
@@ -157,6 +160,9 @@ ${oddsForPiece*100}% odds of defeating this piece.
       isDstPiece = false,
       isSelected = false,
       isInvalidTarget = false,
+      isTopRow = false,
+      isLeftEdge = false,
+      isRightEdge = false,
       battleAnimation = null,
       isValidMovePosition = false,
       oddsForPiece = 0.0
@@ -165,8 +171,12 @@ ${oddsForPiece*100}% odds of defeating this piece.
   {
     const stdHtmlContent = this.getHtmlContentForPiece(piece);
     const battleClass = getBattleCellClass(battleAnimation, x, y);
-    const tooltipHtmlContent = this.getTooltipHtmlContent(oddsForPiece);
-    let htmlClass = 'square' +
+    const oddsBadgeHtmlContent = this.getOddsBadgeHtmlContent(oddsForPiece);
+    const tooltipHtmlContent = this.getTooltipHtmlContent(
+      oddsForPiece,
+      { isTopRow, isLeftEdge, isRightEdge }
+    );
+    const htmlClass = 'square' +
         ' ' + this.getHtmlClassForTurn(isSrcPiece, isDstPiece) +
         ' ' + this.getHtmlClassForSelection(isSelected) +
         ' ' + this.getHtmlClassForPosition(x, y) +
@@ -184,6 +194,7 @@ ${oddsForPiece*100}% odds of defeating this piece.
       class=${htmlClass}
       onClick=${() => onClick()}>
         ${htmlContent}
+        ${oddsBadgeHtmlContent}
         ${tooltipHtmlContent}
     </td>`;
   }
