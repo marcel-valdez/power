@@ -31,6 +31,7 @@ import { getDisplayRows, isBoardFlipped } from './boardOrientation.mjs';
 import { CpuSide, resolveSidesForCpuSide } from './sideSelector.mjs';
 import { DifficultyLevel, getDifficultyConfig } from './difficultySelector.mjs';
 import { OnlineStatus } from '../multiplayer/common.mjs';
+import { getStatusBarModel } from './uiHelpers.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
 
@@ -43,6 +44,7 @@ const DEFAULT_STATE = Object.freeze({
   src: null,
   dst: null,
   showHelp: false,
+  resultDismissed: false,
   currentSide: Side.WHITE,
   playerSide: Side.WHITE,
   opponentSide: Side.BLACK,
@@ -509,7 +511,8 @@ export class BoardUi extends Component {
     const cleanCurrentState = Object.assign({}, this.state, {
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     });
     const oldState = this.history.undo(
       cleanCurrentState,
@@ -534,7 +537,8 @@ export class BoardUi extends Component {
       difficulty: this.difficulty,
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     });
     this.setState(nextState);
     if (this.opponentSide !== null && this._isOpponentTurn(nextState)) {
@@ -551,7 +555,8 @@ export class BoardUi extends Component {
     const cleanCurrentState = Object.assign({}, this.state, {
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     });
     const restored = this.history.redo(cleanCurrentState);
     if (restored === null) {
@@ -573,7 +578,8 @@ export class BoardUi extends Component {
       difficulty: this.difficulty,
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     });
     this.setState(nextState);
     if (this.opponentSide !== null && this._isOpponentTurn(nextState)) {
@@ -725,7 +731,8 @@ export class BoardUi extends Component {
       selectedPos: null,
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     });
     const nextState = {
       board: newBoard,
@@ -735,7 +742,8 @@ export class BoardUi extends Component {
       currentSide: this.getNextSide(),
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     };
     const commitMove = () => {
       this.pushState(prevStateSnapshot);
@@ -785,7 +793,8 @@ export class BoardUi extends Component {
     const prevStateSnapshot = Object.assign({}, this.state, {
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     });
     const nextState = {
       board: newBoard,
@@ -795,7 +804,8 @@ export class BoardUi extends Component {
       currentSide: this.playerSide,
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     };
     const commitMove = () => {
       this.pushState(prevStateSnapshot);
@@ -849,6 +859,10 @@ export class BoardUi extends Component {
     this.updateState({ showHelp: !this.showHelp });
   }
 
+  dismissResultModal() {
+    this.updateState({ resultDismissed: true });
+  }
+
   resignGame() {
     if (this.board.gameStatus !== GameStatus.IN_PROGRESS) {
       return;
@@ -878,7 +892,8 @@ export class BoardUi extends Component {
       board: newBoard,
       invalidFeedback: null,
       invalidPos: null,
-      battleAnimation: null
+      battleAnimation: null,
+      resultDismissed: false
     });
   }
 
@@ -891,6 +906,7 @@ export class BoardUi extends Component {
       dst = [],
       currentSide = Side.WHITE,
       showHelp = false,
+      resultDismissed = false,
       playerSide = Side.WHITE,
       opponentSide = Side.BLACK,
       cpuSide = CpuSide.BLACK,
@@ -939,13 +955,14 @@ export class BoardUi extends Component {
     };
 
     const flipped = isBoardFlipped(playerSide);
-    const rows = getDisplayRows(board.getRows(), flipped)
-      .map(({ row = [], y = 0 }) =>
-        html`
+    const displayRows = getDisplayRows(board.getRows(), flipped);
+    const rows = displayRows.map(({ row = [], y = 0 }, rowIndex) =>
+      html`
 <${RowUi} key=${y}
           y=${y}
           row=${row}
           flipped=${flipped}
+          isTopRow=${rowIndex === 0}
           onClickPiece=${(pos = []) => this.clickPiece(pos)}
           isValidMovePositionFn=${isValidMovePositionFn}
           oddsForPieceFn=${oddsForPieceFn}
@@ -956,6 +973,36 @@ export class BoardUi extends Component {
           battleAnimation=${battleAnimation} />`);
 
     const isOnline = cpuSide === CpuSide.ONLINE;
+    const showPromotion = isOnline
+      ? (onlineStatus === OnlineStatus.PLAYING &&
+          board.gameStatus === GameStatus.IN_PROGRESS &&
+          !pendingOnlineMove &&
+          (board.pendingPromotion || pendingPromotionMove !== null))
+      : board.pendingPromotion;
+
+    const statusModel = getStatusBarModel({
+      gameStatus: board.gameStatus,
+      currentSide,
+      playerSide,
+      opponentSide,
+      pendingPromotion: Boolean(showPromotion),
+      isBattleAnimating: battleAnimation !== null,
+      isOnline,
+      onlineStatus,
+      pendingOnlineMove,
+      onlineMessage
+    });
+
+    const statusIndicator = statusModel.isThinking
+      ? html`<span class='status-spinner' aria-hidden='true'></span>`
+      : html`<span
+          class=${`status-turn-dot ${statusModel.side === Side.WHITE ? 'side-white' : (statusModel.side === Side.BLACK ? 'side-black' : 'side-draw')}`}
+          aria-hidden='true'></span>`;
+
+    const thinkingOverlay = (!isOnline && statusModel.isThinking)
+      ? html`<${EngineThinkingModal} />`
+      : null;
+
     const feedbackBanner = invalidFeedback
       ? html`<div class='invalid-move-banner' role='alert'>${invalidFeedback}</div>`
       : null;
@@ -968,10 +1015,12 @@ export class BoardUi extends Component {
           board.gameStatus !== GameStatus.IN_PROGRESS) {
         const message = onlineMessage || this._formatOnlineResult(board.gameStatus);
         onlineStatusBar = html`
-<div class='invalid-move-banner-container'>
-  <div class='invalid-move-banner' role='status'>${message}</div>
-  <button class='btn' type='button' onClick=${() => this.findNewOnlineMatch()}>Find New Match</button>
-  <button class='btn' type='button' onClick=${() => this.leaveOnlineMode()}>Back to Local</button>
+<div class='online-status-bar' role='status'>
+  <div class='invalid-move-banner'>${message}</div>
+  <div class='online-actions'>
+    <button class='btn' type='button' onClick=${() => this.findNewOnlineMatch()}>Find New Match</button>
+    <button class='btn' type='button' onClick=${() => this.leaveOnlineMode()}>Back to Local</button>
+  </div>
 </div>`;
       } else if (onlineStatus === OnlineStatus.PLAYING) {
         const sideLabel = playerSide === Side.WHITE ? 'White' : 'Black';
@@ -990,50 +1039,66 @@ export class BoardUi extends Component {
     }
 
     let boardUi = html`
-<div class='board-container'>
-  <table class='power-table'>${rows}</table>
-</div>
-<div class='invalid-move-banner-container'>
-  ${feedbackBanner}
-</div>
-${onlineStatusBar}
-<${BottomToolbar}
-    resetGame=${() => this.resetState()}
-    undoLastMove=${() => this.undoLastMove()}
-    redoLastMove=${() => this.redoLastMove()}
-    undoDisabled=${isOnline}
-    canRedo=${!isOnline && this.canRedo}
-    resignGame=${() => this.resignGame()}
-    toggleHelp=${() => this.toggleHelpMessage()}
-    cpuSide=${cpuSide}
-    onCpuSideChange=${(side) => this.selectCpuSide(side)}
-    difficulty=${difficulty}
-    onDifficultyChange=${(level) => this.selectDifficulty(level)}
-/>`;
-
-    const showPromotion = isOnline
-      ? (onlineStatus === OnlineStatus.PLAYING &&
-          board.gameStatus === GameStatus.IN_PROGRESS &&
-          !pendingOnlineMove &&
-          (board.pendingPromotion || pendingPromotionMove !== null))
-      : board.pendingPromotion;
+<div class='game-shell'>
+  <div class=${`status-bar status-${statusModel.tone}`} role='status' aria-live='polite'>
+    <div class='status-bar-main'>
+      ${statusIndicator}
+      <span class='status-label'>${statusModel.label}</span>
+    </div>
+    <span class='status-meta'>${statusModel.meta}</span>
+  </div>
+  <div class='board-stage'>
+    <div class='board-container'>
+      <table class='power-table' aria-label='Power game board'>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    ${thinkingOverlay}
+  </div>
+  <div class='invalid-move-banner-container'>
+    ${feedbackBanner}
+  </div>
+  ${onlineStatusBar}
+  <${BottomToolbar}
+      resetGame=${() => this.resetState()}
+      undoLastMove=${() => this.undoLastMove()}
+      redoLastMove=${() => this.redoLastMove()}
+      canUndo=${!isOnline && this.canUndo}
+      undoDisabled=${isOnline}
+      canRedo=${!isOnline && this.canRedo}
+      resignGame=${() => this.resignGame()}
+      canResign=${board.gameStatus === GameStatus.IN_PROGRESS && (!isOnline || onlineStatus === OnlineStatus.PLAYING)}
+      toggleHelp=${() => this.toggleHelpMessage()}
+      cpuSide=${cpuSide}
+      onCpuSideChange=${(side) => this.selectCpuSide(side)}
+      difficulty=${difficulty}
+      onDifficultyChange=${(level) => this.selectDifficulty(level)}
+  />
+</div>`;
 
     if (showHelp === true) {
       boardUi = html`
 ${boardUi}
-<${HelpModal} onClick${() => this.toggleHelpMessage()}/>
+<${HelpModal} onClose=${() => this.toggleHelpMessage()} />
 `;
     } else if (isOnline &&
       (onlineStatus === OnlineStatus.CONNECTING || onlineStatus === OnlineStatus.SEARCHING)) {
       boardUi = html`
 ${boardUi}
-<div class='modal thinking' role='status'>
-  ${onlineMessage || 'Searching for opponent...'}<br/>
-  <button class='btn' type='button' onClick=${() => this.leaveOnlineMode()}>Cancel</button>
+<div class='modal-backdrop'>
+  <div class='modal online-wait-modal' role='dialog' aria-modal='true' aria-label='Matchmaking status'>
+    <div class='online-status-text'>${onlineMessage || 'Searching for opponent...'}</div>
+    <div class='online-waiting-indicator' aria-hidden='true'><span class='online-spinner'></span></div>
+    <button class='btn' type='button' onClick=${() => this.leaveOnlineMode()}>Cancel</button>
+  </div>
 </div>`;
-    } else if (board.gameStatus !== GameStatus.IN_PROGRESS) {
+    } else if (board.gameStatus !== GameStatus.IN_PROGRESS && !resultDismissed) {
       boardUi = html`${boardUi}
-<${GameEndedModal} gameStatus=${board.gameStatus} />`;
+<${GameEndedModal}
+  gameStatus=${board.gameStatus}
+  onReset=${() => isOnline ? this.findNewOnlineMatch() : this.resetState()}
+  onClose=${() => this.dismissResultModal()}
+/>`;
     } else if (showPromotion) {
       boardUi = html`
 ${boardUi}
@@ -1041,11 +1106,6 @@ ${boardUi}
   side=${isOnline ? playerSide : this.getNextSide()}
   onClick=${(type) => this.setPromotion(type)}
 />`;
-    } else if (!isOnline && currentSide === opponentSide && battleAnimation === null) {
-      boardUi = html`
-${boardUi}
-<${EngineThinkingModal} />
-`;
     }
 
     return boardUi;

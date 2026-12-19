@@ -4,12 +4,13 @@ import {html, Component} from '../ui/renderer.mjs';
 
 
 export class ResignButton extends Component {
-  render({ onClick = () => {} }, { }) {
+  render({ onClick = () => {}, disabled = false }, { }) {
     return html`
-  <button
-    class='btn'
-    type='button'
-    title='Forfeit the game.'
-    onClick=${onClick}>Resign</button>`;
+<button
+  class='btn'
+  type='button'
+  title='Forfeit the game.'
+  disabled=${disabled}
+  onClick=${onClick}>Resign</button>`;
   }
 }
