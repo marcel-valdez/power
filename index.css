@@ -154,6 +154,11 @@ h1, h2, h3 {
   font-weight: 400;
 }
 
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .modal {
   position: absolute;
   float: left;
