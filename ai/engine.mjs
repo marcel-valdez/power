@@ -47,6 +47,38 @@ import {SearchBoard, fromBoard} from '../ai/searchBoard.mjs';
 // so total |score| < 404 << 600.
 const VALUE_MIN = -600;
 const VALUE_MAX = 600;
+const DRAW_RISK_HALF_MOVE_THRESHOLD = 34;
+
+export const drawContemptScore = (board, playingSide) => {
+  let matDiff = 0;
+  const rows = board.getRows();
+  for (let y = 0; y < rows.length; y++) {
+    const row = rows[y];
+    for (let x = 0; x < row.length; x++) {
+      const piece = row[x];
+      if (piece === null || piece === undefined) {
+        continue;
+      }
+      let base = 0;
+      if (piece.type === PieceType.PAWN) {
+        base = 1.0;
+      } else if (piece.type === PieceType.KNIGHT) {
+        base = 2.5;
+      } else if (piece.type === PieceType.ROOK) {
+        base = 5.0;
+      }
+      if (base !== 0) {
+        const powMult = 1 + 0.2 * (piece.power || 0);
+        const val = base * (powMult < 0.25 ? 0.25 : powMult);
+        matDiff += piece.side === playingSide ? val : -val;
+      }
+    }
+  }
+  const raw = -0.15 - 0.35 * matDiff;
+  if (raw < -4.0) return -4.0;
+  if (raw > 3.0) return 3.0;
+  return raw;
+};
 
 const TARGET_PIECE_VALUES = Object.freeze({
   [PieceType.KING]: 10,
@@ -608,9 +640,12 @@ export function Engine({
       h1 = _hashBuf[0];
       h2 = _hashBuf[1];
     }
+    const rootDrawRisk = (searchBoard instanceof SearchBoard) &&
+      (searchBoard._hasRepRisk || searchBoard.halfMoveClock >= DRAW_RISK_HALF_MOVE_THRESHOLD);
     _probeOutPacked.packedMove = NO_PACKED_MOVE;
     _probeOutPacked.bound = 0;
-    if (_tt.probePacked(h1, h2, curSide, toDepthKey(depthLimit), _probeOutPacked) &&
+    if (!rootDrawRisk &&
+        _tt.probePacked(h1, h2, curSide, toDepthKey(depthLimit), _probeOutPacked) &&
         _probeOutPacked.bound === TT_BOUND.EXACT &&
         isCachedPackedMoveLegal(searchBoard, _probeOutPacked.packedMove, curSide, depth)) {
       this.cacheHits++;
@@ -685,11 +720,15 @@ export function Engine({
     }
 
     const remainingDepth = Math.max(0, Math.min(MAX_TT_DEPTH, depthLimit - depth));
-    if (board.gameStatus !== GameStatus.IN_PROGRESS || depth > depthLimit) {
+    const isSearchRep = depth > 0 && board._isSearchRep === true;
+    if (board.gameStatus !== GameStatus.IN_PROGRESS || isSearchRep || depth > depthLimit) {
       searchCtx.lastBound = TT_BOUND.EXACT;
       if (depth === searchCtx.rootDepth) {
         searchCtx.rootBestPacked = NO_PACKED_MOVE;
         searchCtx.rootRemainingDepth = remainingDepth;
+      }
+      if (board.gameStatus === GameStatus.DRAW || isSearchRep) {
+        return drawContemptScore(board, playingSide);
       }
       return evaluate(board, playingSide);
     }
@@ -697,9 +736,11 @@ export function Engine({
     const depthKey = toDepthKey(remainingDepth);
     let h1;
     let h2;
+    let isDrawRisk = false;
     if (board instanceof SearchBoard) {
       h1 = board._h1;
       h2 = board._h2;
+      isDrawRisk = board._hasRepRisk || board.halfMoveClock >= DRAW_RISK_HALF_MOVE_THRESHOLD;
     } else {
       computeBoardHashParts(board, _hashBuf);
       h1 = _hashBuf[0];
@@ -709,7 +750,7 @@ export function Engine({
     _probeOutPacked.bound = 0;
     const ttHit = _tt.probePacked(h1, h2, curSide, depthKey, _probeOutPacked);
     const ttPacked = _probeOutPacked.packedMove;
-    if (ttHit && isCachedPackedMoveLegal(board, ttPacked, curSide, depth)) {
+    if (!isDrawRisk && ttHit && isCachedPackedMoveLegal(board, ttPacked, curSide, depth)) {
       const ttBound = _probeOutPacked.bound;
       const ttRemainingDepth = fromDepthKey(_probeOutPacked.depth);
       if (ttBound === TT_BOUND.EXACT) {
@@ -798,7 +839,9 @@ export function Engine({
       bound = TT_BOUND.EXACT;
     }
 
-    _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
+    if (!isDrawRisk) {
+      _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
+    }
     searchCtx.lastBound = bound;
     if (depth === searchCtx.rootDepth) {
       searchCtx.rootBestPacked = bestPacked;
