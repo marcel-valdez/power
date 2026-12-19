@@ -309,6 +309,8 @@ const gameEndedValue = (gameStatus, side) => {
     return side === Side.WHITE ? winScore : -winScore;
   } else if (gameStatus === GameStatus.BLACK_WON) {
     return side === Side.BLACK ? winScore : -winScore;
+  } else if (gameStatus === GameStatus.DRAW) {
+    return 0;
   } else {
     throw new BoardEvaluationError(
       `Invalid terminal game status: ${gameStatus}`);

@@ -196,16 +196,62 @@ function movePiece(squares, src, dst) {
   };
 }
 
+function encodePiece(piece) {
+  if (piece === null || piece === undefined) {
+    return null;
+  }
+
+  return [piece.type, piece.side, piece.power, Boolean(piece.canCastle)];
+}
+
+function encodeCell(cell) {
+  if (Array.isArray(cell)) {
+    return cell.map(encodePiece);
+  }
+
+  return encodePiece(cell);
+}
+
+function computePositionKey(squares, enPassant = null, sideToMove = Side.WHITE) {
+  return JSON.stringify({
+    s: squares.map(encodeCell),
+    e: enPassant ? [enPassant.x, enPassant.y, enPassant.side] : null,
+    t: sideToMove
+  });
+}
+
 const DEFAULT_BOARD_STATE = {
   squares: STARTING_BOARD,
   enPassant: null,
   promotion: null,
-  gameStatus: GameStatus.IN_PROGRESS
+  gameStatus: GameStatus.IN_PROGRESS,
+  sideToMove: Side.WHITE,
+  positionHistory: null
 };
 
 function Board(state = DEFAULT_BOARD_STATE) {
 
-  const _state = Object.freeze(Object.assign({}, DEFAULT_BOARD_STATE, state));
+  const baseState = Object.assign({}, DEFAULT_BOARD_STATE, state);
+  const sideToMove = baseState.sideToMove || Side.WHITE;
+  let positionHistory = baseState.positionHistory;
+  if (positionHistory === null || typeof positionHistory === 'undefined') {
+    if (baseState.gameStatus === GameStatus.IN_PROGRESS &&
+        baseState.promotion === null) {
+      const initialKey = computePositionKey(
+        baseState.squares,
+        baseState.enPassant,
+        sideToMove
+      );
+      positionHistory = { [initialKey]: 1 };
+    } else {
+      positionHistory = {};
+    }
+  }
+
+  const _state = Object.freeze(Object.assign({}, baseState, {
+    sideToMove,
+    positionHistory: Object.freeze(Object.assign({}, positionHistory))
+  }));
 
   Object.defineProperty(this, 'enPassant', {
     get() { return _state.enPassant; }
@@ -217,6 +263,14 @@ function Board(state = DEFAULT_BOARD_STATE) {
 
   Object.defineProperty(this, 'gameStatus', {
     get() { return _state.gameStatus; }
+  });
+
+  Object.defineProperty(this, 'sideToMove', {
+    get() { return _state.sideToMove; }
+  });
+
+  Object.defineProperty(this, 'positionHistory', {
+    get() { return _state.positionHistory; }
   });
 
   this.getRow = (rowIdx) => {
@@ -364,6 +418,31 @@ function Board(state = DEFAULT_BOARD_STATE) {
     return this.copy({ squares: castledSquares, enPassant });
   };
 
+  const completeTurn = (nextBoard, movingSide) => {
+    if (nextBoard.gameStatus !== GameStatus.IN_PROGRESS ||
+        nextBoard.pendingPromotion) {
+      return nextBoard;
+    }
+
+    const nextSide = movingSide === Side.WHITE ? Side.BLACK : Side.WHITE;
+    const key = computePositionKey(
+      nextBoard.getRows(),
+      nextBoard.enPassant,
+      nextSide
+    );
+    const nextCount = (_state.positionHistory[key] || 0) + 1;
+    const nextHistory = Object.freeze(
+      Object.assign({}, _state.positionHistory, { [key]: nextCount })
+    );
+    const gameStatus = nextCount >= 3 ? GameStatus.DRAW : GameStatus.IN_PROGRESS;
+
+    return nextBoard.copy({
+      sideToMove: nextSide,
+      positionHistory: nextHistory,
+      gameStatus
+    });
+  };
+
   this.makeMove = (src, dst, predefinedOutcome = EngineOutcome.NONE) => {
     const [x1, y1] = src;
     const [x2, y2] = dst;
@@ -378,27 +457,41 @@ function Board(state = DEFAULT_BOARD_STATE) {
     }
 
     const moveType = srcPiece.computeMoveType(this, x2, y2);
+    let nextBoard;
     switch(moveType) {
     case MoveType.INVALID:
       utils.info(`Invalid move from (${src}) to (${dst})`);
       return this;
     case MoveType.ATTACK:
-      return doAttack(src, dst, predefinedOutcome);
+      nextBoard = doAttack(src, dst, predefinedOutcome);
+      break;
     case MoveType.MOVE:
-      return doMove(src, dst);
+      nextBoard = doMove(src, dst);
+      break;
     case MoveType.SACRIFICE:
-      return doSacrifice(src, dst);
+      nextBoard = doSacrifice(src, dst);
+      break;
     case MoveType.EN_PASSANT_ATTACK:
-      return doEnPassantAttack(src, dst, predefinedOutcome);
+      nextBoard = doEnPassantAttack(src, dst, predefinedOutcome);
+      break;
     case MoveType.PROMOTION:
-      return doPromotion(src, dst);
+      nextBoard = doPromotion(src, dst);
+      break;
     case MoveType.PROMOTION_ATTACK:
-      return doPromotionAttack(src, dst, predefinedOutcome);
+      nextBoard = doPromotionAttack(src, dst, predefinedOutcome);
+      break;
     case MoveType.CASTLE:
-      return doCastle(src, dst);
+      nextBoard = doCastle(src, dst);
+      break;
     default:
       throw `${moveType} is not supported.`;
     }
+
+    if (nextBoard === this) {
+      return this;
+    }
+
+    return completeTurn(nextBoard, srcPiece.side);
   };
 
   this.setPromotion = (pieceType = PieceType.ROOK) => {
@@ -421,10 +514,11 @@ function Board(state = DEFAULT_BOARD_STATE) {
 
     const newSquares =
           setPiece(_state.squares, promotedPiece, x, y);
-    return this.copy({
+    const nextBoard = this.copy({
       squares: newSquares,
       promotion: null
     });
+    return completeTurn(nextBoard, promotionSide);
   };
 
   this.copy = (copyState = null) => {
@@ -454,7 +548,9 @@ function Board(state = DEFAULT_BOARD_STATE) {
       squares,
       enPassant,
       promotion,
-      gameStatus: _state.gameStatus
+      gameStatus: _state.gameStatus,
+      sideToMove: _state.sideToMove,
+      positionHistory: Object.assign({}, _state.positionHistory)
     };
   };
 
@@ -480,7 +576,14 @@ const fromJsonCell = (cellState) => {
   }
 };
 
-Board.fromJson = ({ squares, enPassant, promotion, gameStatus }) => {
+Board.fromJson = ({
+  squares,
+  enPassant,
+  promotion,
+  gameStatus,
+  sideToMove,
+  positionHistory
+}) => {
   const bSquares = squares.map(
     (row) => row.map(cell => fromJsonCell(cell)));
   const bEnPassant = fromJsonCell(enPassant);
@@ -490,12 +593,15 @@ Board.fromJson = ({ squares, enPassant, promotion, gameStatus }) => {
     squares: bSquares,
     enPassant: bEnPassant,
     promotion: bPromotion,
-    gameStatus
+    gameStatus,
+    sideToMove,
+    positionHistory
   });
 };
 
 export {
   Board,
+  computePositionKey,
   computeWinOdds,
   computeSacrificePower,
   computePieceWinOdds,

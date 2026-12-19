@@ -31,6 +31,7 @@ const PieceType = Object.freeze({
 const GameStatus = Object.freeze({
   WHITE_WON: 'WHITE_WON',
   BLACK_WON: 'BLACK_WON',
+  DRAW: 'DRAW',
   IN_PROGRESS: 'IN_PROGRESS'
 });
 

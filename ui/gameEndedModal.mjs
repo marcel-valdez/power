@@ -11,6 +11,8 @@ export class GameEndedModal extends Component {
       message = '♔ White won!';
     } else if (gameStatus === GameStatus.BLACK_WON) {
       message = '♚ Black Won!';
+    } else if (gameStatus === GameStatus.DRAW) {
+      message = '🤝 Draw!';
     } else {
       throw `Invalid game status for modal: ${gameStatus}`;
     }

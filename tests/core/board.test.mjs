@@ -3,7 +3,8 @@
 import {
   Board,
   computeWinOdds,
-  computeSacrificePower
+  computeSacrificePower,
+  computePositionKey
 } from '../../core/board.mjs';
 import {Rook} from '../../core/rook.mjs';
 import {King} from '../../core/king.mjs';
@@ -381,6 +382,11 @@ addTest('Can serialize to JSON', () => {
   const knight = new Knight();
   const rook = new Rook({ side: Side.BLACK });
   const king = new King();
+  const squares = [
+    [null, pawn, null],
+    [rook, null, king]
+  ];
+  const initialKey = computePositionKey(squares, knight, Side.WHITE);
   const expected = {
     gameStatus: GameStatus.IN_PROGRESS,
     squares: [
@@ -388,13 +394,12 @@ addTest('Can serialize to JSON', () => {
       [ rook.toJson(), null, king.toJson() ],
     ],
     enPassant: knight.toJson(),
-    promotion: null
+    promotion: null,
+    sideToMove: Side.WHITE,
+    positionHistory: { [initialKey]: 1 }
   };
   const board = new Board({
-    squares: [
-      [null, pawn, null],
-      [rook, null, king]
-    ],
+    squares,
     enPassant: knight,
     promotion: null
   });
@@ -454,4 +459,302 @@ addTest('Can serialize and deserialize and serialize back', () => {
   const actual = Board.fromJson(jsonBoard);
   // then
   assert.deepEquals(actual, board);
+});
+
+addTest('Threefold repetition triggers DRAW and two occurrences stay IN_PROGRESS', () => {
+  // given
+  let board = new Board();
+  // Cycle 1: move white and black knights out and back
+  board = board.makeMove([1, 7], [1, 5]); // W out
+  board = board.makeMove([1, 0], [1, 2]); // B out
+  board = board.makeMove([1, 5], [1, 7]); // W back
+  board = board.makeMove([1, 2], [1, 0]); // B back -> 2nd occurrence
+  // then
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(
+    board.positionHistory[computePositionKey(board.getRows(), board.enPassant, Side.WHITE)],
+    2
+  );
+
+  // when - Cycle 2: repeat again -> 3rd occurrence
+  board = board.makeMove([1, 7], [1, 5]); // W out (2nd time)
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+  board = board.makeMove([1, 0], [1, 2]); // B out (2nd time)
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+  board = board.makeMove([1, 5], [1, 7]); // W back (2nd time)
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+  board = board.makeMove([1, 2], [1, 0]); // B back -> 3rd occurrence
+  // then
+  assert.equals(board.gameStatus, GameStatus.DRAW);
+});
+
+addTest('Invalid move does not increment repetition count', () => {
+  // given
+  const board = new Board();
+  // when - attempt invalid move (moving from empty square)
+  const sameBoard = board.makeMove([2, 3], [2, 4]);
+  const sameBoard2 = sameBoard.makeMove([2, 3], [2, 4]);
+  // then
+  assert.areSame(sameBoard2, board);
+  assert.equals(sameBoard2.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(
+    sameBoard2.positionHistory[computePositionKey(board.getRows(), board.enPassant, Side.WHITE)],
+    1
+  );
+});
+
+addTest('computePositionKey distinguishes power, enPassant, canCastle, and sideToMove', () => {
+  const mkBoard = (piece, enPassant = null) =>
+    new Board({ squares: [[piece, null]], enPassant });
+
+  const keyPow0 = computePositionKey(
+    mkBoard(new Knight({ position: [0, 0], power: 0 })).getRows(),
+    null,
+    Side.WHITE
+  );
+  const keyPowNeg1 = computePositionKey(
+    mkBoard(new Knight({ position: [0, 0], power: -1 })).getRows(),
+    null,
+    Side.WHITE
+  );
+  const keyPowNeg2 = computePositionKey(
+    mkBoard(new Knight({ position: [0, 0], power: -2 })).getRows(),
+    null,
+    Side.WHITE
+  );
+  const keyPow5 = computePositionKey(
+    mkBoard(new Knight({ position: [0, 0], power: 5 })).getRows(),
+    null,
+    Side.WHITE
+  );
+  assert.notEquals(keyPow0, keyPowNeg1);
+  assert.notEquals(keyPowNeg1, keyPowNeg2);
+  assert.notEquals(keyPow0, keyPow5);
+
+  const epWhite = new Pawn({ position: [0, 0], side: Side.WHITE });
+  const epBlack = new Pawn({ position: [0, 0], side: Side.BLACK });
+  const epWhiteMoved = new Pawn({ position: [1, 0], side: Side.WHITE });
+  const rows = [[epWhite, null]];
+  assert.notEquals(
+    computePositionKey(rows, null, Side.WHITE),
+    computePositionKey(rows, epWhite, Side.WHITE)
+  );
+  assert.notEquals(
+    computePositionKey(rows, epWhite, Side.WHITE),
+    computePositionKey(rows, epBlack, Side.WHITE)
+  );
+  assert.notEquals(
+    computePositionKey(rows, epWhite, Side.WHITE),
+    computePositionKey(rows, epWhiteMoved, Side.WHITE)
+  );
+
+  const rookCanCastle = [[new Rook({ position: [0, 0], canCastle: true }), null]];
+  const rookCannotCastle = [[new Rook({ position: [0, 0], canCastle: false }), null]];
+  assert.notEquals(
+    computePositionKey(rookCanCastle, null, Side.WHITE),
+    computePositionKey(rookCannotCastle, null, Side.WHITE)
+  );
+
+  assert.notEquals(
+    computePositionKey(rows, null, Side.WHITE),
+    computePositionKey(rows, null, Side.BLACK)
+  );
+});
+
+addTest('Moving a castling-eligible piece back does not falsely match initial canCastle position', () => {
+  // given
+  let board = new Board({
+    squares: [
+      [new Rook({ position: [0, 0], side: Side.WHITE, canCastle: true }), null],
+      [null, null],
+      [new Rook({ position: [0, 2], side: Side.BLACK, canCastle: true }), null],
+      [null, null],
+    ]
+  });
+  // First out-and-back loses canCastle on both rooks, so count at origin is 1, not 2
+  board = board.makeMove([0, 0], [1, 0]);
+  board = board.makeMove([0, 2], [1, 2]);
+  board = board.makeMove([1, 0], [0, 0]);
+  board = board.makeMove([1, 2], [0, 2]);
+  const keyAfterLoss = computePositionKey(board.getRows(), board.enPassant, Side.WHITE);
+  assert.equals(board.positionHistory[keyAfterLoss], 1);
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+
+  // Second out-and-back reaches count 2 (still IN_PROGRESS, NOT DRAW!)
+  board = board.makeMove([0, 0], [1, 0]);
+  board = board.makeMove([0, 2], [1, 2]);
+  board = board.makeMove([1, 0], [0, 0]);
+  board = board.makeMove([1, 2], [0, 2]);
+  assert.equals(board.positionHistory[keyAfterLoss], 2);
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+
+  // Third out-and-back via alternate squares avoids repeating the intermediate [1, 0] position first,
+  // so the origin position itself reaches count 3 -> DRAW
+  board = board.makeMove([0, 0], [0, 1]);
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+  board = board.makeMove([0, 2], [0, 3]);
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+  board = board.makeMove([0, 1], [0, 0]);
+  assert.equals(board.gameStatus, GameStatus.IN_PROGRESS);
+  board = board.makeMove([0, 3], [0, 2]);
+  assert.equals(board.positionHistory[keyAfterLoss], 3);
+  assert.equals(board.gameStatus, GameStatus.DRAW);
+});
+
+addTest('Same board with opposite sideToMove does not trigger DRAW', () => {
+  // given
+  const squares = [
+    [new Knight({ position: [0, 0], side: Side.WHITE }), null],
+  ];
+  const blackToMoveKey = computePositionKey(squares, null, Side.BLACK);
+  const board = new Board({
+    squares,
+    sideToMove: Side.WHITE,
+    positionHistory: { [blackToMoveKey]: 2 }
+  });
+  // when - move away and return as BLACK's turn next? No: moving white piece makes nextSide=BLACK
+  const away = board.makeMove([0, 0], [1, 0]);
+  assert.equals(away.sideToMove, Side.BLACK);
+  assert.equals(away.gameStatus, GameStatus.IN_PROGRESS);
+  // White moves back; nextSide is BLACK again, matching blackToMoveKey -> 3rd occurrence
+  const back = away.makeMove([1, 0], [0, 0]);
+  assert.equals(back.gameStatus, GameStatus.DRAW);
+
+  // Contrast: if seeded history had WHITE to move twice, returning with BLACK to move stays IN_PROGRESS
+  const whiteToMoveKey = computePositionKey(squares, null, Side.WHITE);
+  const diffSideBoard = new Board({
+    squares,
+    sideToMove: Side.WHITE,
+    positionHistory: { [whiteToMoveKey]: 2 }
+  });
+  const backDiffSide = diffSideBoard.makeMove([0, 0], [1, 0]).makeMove([1, 0], [0, 0]);
+  assert.equals(backDiffSide.sideToMove, Side.BLACK);
+  assert.equals(backDiffSide.gameStatus, GameStatus.IN_PROGRESS);
+});
+
+addTest('Promotion pending state is not recorded, completed promotion is recorded', () => {
+  // given
+  const pawn = new Pawn({ position: [0, 1], side: Side.WHITE });
+  const board = new Board({
+    squares: [
+      [null],
+      [pawn],
+    ]
+  });
+  const initialKey = computePositionKey(board.getRows(), null, Side.WHITE);
+  // when
+  const pendingBoard = board.makeMove([0, 1], [0, 0]);
+  // then - pending promotion position is not recorded
+  assert.equals(pendingBoard.pendingPromotion, true);
+  assert.deepEquals(pendingBoard.positionHistory, { [initialKey]: 1 });
+
+  // when - complete promotion
+  const promotedBoard = pendingBoard.setPromotion(PieceType.KNIGHT);
+  const promotedKey = computePositionKey(promotedBoard.getRows(), null, Side.BLACK);
+  // then
+  assert.equals(promotedBoard.pendingPromotion, false);
+  assert.equals(promotedBoard.sideToMove, Side.BLACK);
+  assert.equals(promotedBoard.positionHistory[promotedKey], 1);
+});
+
+addTest('toJson and fromJson preserve repetition history across draw detection', () => {
+  // given
+  let board = new Board();
+  board = board.makeMove([1, 7], [1, 5]);
+  board = board.makeMove([1, 0], [1, 2]);
+  board = board.makeMove([1, 5], [1, 7]);
+  board = board.makeMove([1, 2], [1, 0]); // 2nd occurrence
+  board = board.makeMove([1, 7], [1, 5]);
+  board = board.makeMove([1, 0], [1, 2]);
+  board = board.makeMove([1, 5], [1, 7]);
+
+  // when - round-trip serialize/deserialize before the drawing move
+  const restored = Board.fromJson(JSON.parse(JSON.stringify(board.toJson())));
+  const finalBoard = restored.makeMove([1, 2], [1, 0]); // 3rd occurrence
+
+  // then
+  assert.equals(restored.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(finalBoard.gameStatus, GameStatus.DRAW);
+});
+
+addTest('fromJson falls back cleanly when legacy JSON omits positionHistory and sideToMove', () => {
+  // given
+  const pawn = new Pawn({ position: [0, 0], side: Side.WHITE });
+  const legacyJson = {
+    gameStatus: GameStatus.IN_PROGRESS,
+    squares: [[pawn.toJson()]],
+    enPassant: null,
+    promotion: null
+  };
+  // when
+  const board = Board.fromJson(legacyJson);
+  const expectedKey = computePositionKey(board.getRows(), null, Side.WHITE);
+  // then
+  assert.equals(board.sideToMove, Side.WHITE);
+  assert.deepEquals(board.positionHistory, { [expectedKey]: 1 });
+});
+
+addTest('Power differences prevent false threefold draw', () => {
+  // given
+  const initialSquares = [
+    [new Knight({ position: [0, 0], side: Side.WHITE, power: 0 }), null],
+  ];
+  const weakerSquares = [
+    [new Knight({ position: [0, 0], side: Side.WHITE, power: -1 }), null],
+  ];
+  const initialKey = computePositionKey(initialSquares, null, Side.BLACK);
+  const board = new Board({
+    squares: weakerSquares,
+    sideToMove: Side.WHITE,
+    positionHistory: { [initialKey]: 2 }
+  });
+  // when - move away and return with power -1 (different from power 0)
+  const returned = board.makeMove([0, 0], [1, 0]).makeMove([1, 0], [0, 0]);
+  // then
+  assert.equals(returned.gameStatus, GameStatus.IN_PROGRESS);
+});
+
+addTest('En passant differences prevent false threefold draw', () => {
+  // given - board with identical piece layout whose history has enPassant set twice
+  const whiteKnight = new Knight({ position: [0, 0], side: Side.WHITE });
+  const blackPawn = new Pawn({ position: [0, 4], side: Side.BLACK });
+  const squares = [
+    [whiteKnight, null],
+    [null, null],
+    [null, null],
+    [null, null],
+    [blackPawn, null],
+  ];
+  const keyWithEp = computePositionKey(squares, blackPawn, Side.BLACK);
+  const board = new Board({
+    squares,
+    enPassant: null,
+    sideToMove: Side.WHITE,
+    positionHistory: { [keyWithEp]: 2 }
+  });
+  // when - move knight away and back with enPassant cleared
+  const returned = board.makeMove([0, 0], [1, 0]).makeMove([1, 0], [0, 0]);
+  // then - does not collide with the enPassant-bearing history entry
+  assert.equals(returned.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(returned.positionHistory[keyWithEp], 2);
+
+  // Verify a pawn double-step records enPassant in the position key
+  const pawnStart = new Board({
+    squares: [
+      [null],
+      [new Pawn({ position: [0, 1], side: Side.BLACK })],
+      [null],
+      [null],
+    ]
+  });
+  const afterDoubleStep = pawnStart.makeMove([0, 1], [0, 3]);
+  const doubleStepKey = computePositionKey(
+    afterDoubleStep.getRows(),
+    afterDoubleStep.enPassant,
+    Side.WHITE
+  );
+  const keyWithoutEp = computePositionKey(afterDoubleStep.getRows(), null, Side.WHITE);
+  assert.notEquals(doubleStepKey, keyWithoutEp);
+  assert.equals(afterDoubleStep.positionHistory[doubleStepKey], 1);
+  assert.equals(afterDoubleStep.positionHistory[keyWithoutEp], undefined);
 });
