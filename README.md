@@ -42,7 +42,7 @@ turn and the sacrificed piece goes away. The King can't sacrifice anyone.
     wins the battle, then the enemy moves 1 square diagonally forwards as if it had done a normal
     attack.
   - It can only sacrifice an ally that is directly next to it in diagonal.
-  - If it reaches the other end of the board, it can be converted into a Knight or Rook.
+  - If it reaches the other end of the board (by moving, attacking, or sacrificing an ally), it is converted into a Knight or Rook with 0 power (resetting any positive or negative power).
 
 - **Knight (♘)**:
   - It can move one square in any direction.

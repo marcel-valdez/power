@@ -972,3 +972,47 @@ addTest('toJson and fromJson preserve halfMoveClock across round-trip and draw a
   assert.equals(finalBoard.halfMoveClock, 40);
   assert.equals(finalBoard.gameStatus, GameStatus.DRAW);
 });
+
+addTest('Sacrificing an ally onto the promotion rank promotes pawn with 0 power', () => {
+  const pawnPowers = [-2, -1, 0, 1, 2];
+  const allyPowers = [-1, 0, 2];
+  const promoChoices = [PieceType.ROOK, PieceType.KNIGHT];
+
+  for (const side of [Side.WHITE, Side.BLACK]) {
+    const startY = side === Side.WHITE ? 1 : 6;
+    const promoY = side === Side.WHITE ? 0 : 7;
+    const nextSide = side === Side.WHITE ? Side.BLACK : Side.WHITE;
+
+    for (const pawnPower of pawnPowers) {
+      for (const allyPower of allyPowers) {
+        const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+        squares[startY][1] = new Pawn({ position: [1, startY], side, power: pawnPower });
+        squares[promoY][0] = new Rook({ position: [0, promoY], side, power: allyPower, canCastle: true });
+        squares[promoY][2] = new King({ position: [2, promoY], side, power: 0, canCastle: false });
+
+        const board = new Board({ squares, sideToMove: side, halfMoveClock: 10 });
+
+        // Friendly king on promotion rank cannot be sacrificed.
+        const rejectedKing = board.makeMove([1, startY], [2, promoY]);
+        assert.areSame(rejectedKing, board, `${side} king sacrifice rejected`);
+        assert.equals(rejectedKing.pendingPromotion, false);
+
+        const pending = board.makeMove([1, startY], [0, promoY]);
+        assert.equals(pending.pendingPromotion, true, `${side} p=${pawnPower} ally=${allyPower} pending`);
+        assert.equals(pending.sideToMove, side, 'turn does not advance before choosing promotion');
+
+        for (const promoType of promoChoices) {
+          const promoted = pending.setPromotion(promoType);
+          const piece = promoted.getPieceAt(0, promoY);
+          assert.equals(promoted.pendingPromotion, false);
+          assert.equals(promoted.halfMoveClock, 0);
+          assert.equals(promoted.sideToMove, nextSide);
+          assert.isNull(promoted.getPieceAt(1, startY));
+          assert.equals(piece.type, promoType, `${side} p=${pawnPower} ally=${allyPower} type`);
+          assert.equals(piece.side, side);
+          assert.equals(piece.power, 0, `${side} p=${pawnPower} ally=${allyPower} power reset to 0`);
+        }
+      }
+    }
+  }
+});

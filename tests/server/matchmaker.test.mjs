@@ -2,6 +2,7 @@
 import { addTest, assert } from '../../tests/test_framework.mjs';
 import { Board } from '../../core/board.mjs';
 import { Pawn } from '../../core/pawn.mjs';
+import { Knight } from '../../core/knight.mjs';
 import { King } from '../../core/king.mjs';
 import { GameStatus, PieceType, Side } from '../../core/power.common.mjs';
 import utils from '../../core/utils.mjs';
@@ -220,6 +221,33 @@ addTest('Handles promotion and rejects missing or invalid promotion choice', () 
   });
   assert.equals(promoted.board.pendingPromotion, false);
   assert.equals(promoted.board.getPieceAt(0, 0).type, PieceType.ROOK);
+  assert.equals(promoted.board.sideToMove, Side.BLACK);
+});
+
+addTest('Promotes pawn to 0 power when sacrificing an ally onto the promotion rank', () => {
+  const target = new Matchmaker();
+  const board = makeEmptyBoard([
+    new Pawn({ position: [1, 1], side: Side.WHITE, power: -2 }),
+    new Knight({ position: [0, 0], side: Side.WHITE, power: 2 }),
+    new King({ position: [2, 7], side: Side.WHITE }),
+    new King({ position: [2, 0], side: Side.BLACK })
+  ]);
+  const origMatch = { id: 'promo-sac', board, white: 'w', black: 'b' };
+  target._updateMatch(origMatch);
+
+  assert.isNull(target.performUserAction('promo-sac', { playerId: 'w', src: [1, 1], dst: [0, 0] }));
+  assert.areSame(target.getMatch('promo-sac'), origMatch);
+
+  const promoted = target.performUserAction('promo-sac', {
+    playerId: 'w',
+    src: [1, 1],
+    dst: [0, 0],
+    promotion: PieceType.ROOK
+  });
+  assert.equals(promoted.board.pendingPromotion, false);
+  assert.equals(promoted.board.getPieceAt(0, 0).type, PieceType.ROOK);
+  assert.equals(promoted.board.getPieceAt(0, 0).power, 0);
+  assert.isNull(promoted.board.getPieceAt(1, 1));
   assert.equals(promoted.board.sideToMove, Side.BLACK);
 });
 

@@ -802,3 +802,32 @@ addTest('SearchBoard._isSearchRep detects 2-fold cycles back to root or intermed
   assert.equals(cycleToPly1.gameStatus, GameStatus.IN_PROGRESS);
   assert.equals(cycleToPly1._isSearchRep, true, '4-ply cycle back to ply 1 sets _isSearchRep');
 });
+
+addTest('SearchBoard: exact parity when pawn sacrifices ally Rook onto promotion rank', () => {
+  for (const pawnPower of [-2, 2]) {
+    const board = createBoardWithPieces([
+      new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+      new Pawn({ side: Side.WHITE, position: [1, 1], power: pawnPower }),
+      new Rook({ side: Side.WHITE, position: [0, 0], power: 2, canCastle: true }),
+      new King({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: false }),
+    ], { sideToMove: Side.WHITE, halfMoveClock: 7 });
+
+    const sb = fromBoard(board);
+    const action = { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION };
+    assert.equals(sb.getPieceAt(1, 1).computeMoveType(sb, 0, 0), MoveType.PROMOTION);
+
+    const cPending = board.makeMove([1, 1], [0, 0]);
+    const sPending = sb.applyAction(action);
+    assertParity(cPending, sPending, `pawnPower=${pawnPower} pending`);
+
+    for (const promoType of [PieceType.ROOK, PieceType.KNIGHT]) {
+      const cPromoted = cPending.setPromotion(promoType);
+      const sTwoStep = sPending.setPromotion(promoType);
+      const sOneStep = sb.applyAction(action, EngineOutcome.NONE, promoType);
+      assertParity(cPromoted, sTwoStep, `pawnPower=${pawnPower} 2-step ${promoType}`);
+      assertParity(cPromoted, sOneStep, `pawnPower=${pawnPower} 1-step ${promoType}`);
+      assert.equals(sOneStep.getPieceAt(0, 0).power, 0);
+      assert.equals(sOneStep.getPieceAt(0, 0).canCastle, false);
+    }
+  }
+});
