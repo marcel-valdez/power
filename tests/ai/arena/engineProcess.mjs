@@ -37,12 +37,28 @@ function formatFailureMessage(primaryMessage, stderrText) {
   return `${primaryMessage}\nstderr:\n${trimmedStderr}`;
 }
 
+const activeEngineProcesses = new Set();
+
+/**
+ * Force-kills every currently tracked live EngineProcess child process.
+ */
+function killAllActiveEngineProcesses() {
+  for (const child of activeEngineProcesses) {
+    try {
+      child.kill('SIGKILL');
+    } catch (_) {
+      // Child already exited.
+    }
+  }
+}
+
 class EngineProcess {
   constructor({
     repoRoot,
     side,
     maxDepth = 3,
     timeLimitMillis = 30000,
+    initTimeoutMs,
     maxHeapMb = DEFAULT_MAX_HEAP_MB,
     hostPath = DEFAULT_HOST_PATH,
   }) {
@@ -50,6 +66,7 @@ class EngineProcess {
     this.side = side;
     this.maxDepth = maxDepth;
     this.timeLimitMillis = timeLimitMillis;
+    this.initTimeoutMs = initTimeoutMs ?? (this.timeLimitMillis + 5000);
     this.maxHeapMb = maxHeapMb;
     this.hostPath = hostPath;
 
@@ -80,10 +97,12 @@ class EngineProcess {
     return FORFEIT_REASONS.CRASH;
   }
 
-  async start() {
+  async start({ initTimeoutMs } = {}) {
     if (this.child && !this.exited) {
       return;
     }
+
+    const effectiveInitTimeoutMs = initTimeoutMs ?? this.initTimeoutMs;
 
     this.stderrBuffer = '';
     this.exited = false;
@@ -95,6 +114,7 @@ class EngineProcess {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     this.child = child;
+    activeEngineProcesses.add(child);
 
     child.stdout?.resume();
     child.stderr?.on('data', (chunk) => {
@@ -105,19 +125,45 @@ class EngineProcess {
     });
 
     this.closePromise = new Promise((resolve) => {
-      child.once('close', (code, signal) => {
+      let finished = false;
+      let exitFallbackTimer = null;
+
+      const finish = (code, signal) => {
+        if (finished) return;
+        finished = true;
+        if (exitFallbackTimer !== null) {
+          clearTimeout(exitFallbackTimer);
+          exitFallbackTimer = null;
+        }
+        activeEngineProcesses.delete(child);
         this.exited = true;
         this.exitInfo = { code, signal };
         resolve({ code, signal });
+      };
+
+      child.once('exit', (code, signal) => {
+        activeEngineProcesses.delete(child);
+        // On Node 26, calling child.disconnect() before SIGKILL can drop 'close'
+        // after 'exit'; fall back after a short grace window so stop() never hangs.
+        if (!finished && exitFallbackTimer === null) {
+          exitFallbackTimer = setTimeout(() => finish(code, signal), ERROR_CLOSE_WAIT_MS);
+        }
       });
+
+      child.once('close', finish);
     });
 
     await new Promise((resolve, reject) => {
       let settled = false;
       let pendingError = null;
+      let initTimeoutTimer = null;
       let forceRejectTimer = null;
 
       const cleanup = () => {
+        if (initTimeoutTimer !== null) {
+          clearTimeout(initTimeoutTimer);
+          initTimeoutTimer = null;
+        }
         if (forceRejectTimer !== null) {
           clearTimeout(forceRejectTimer);
           forceRejectTimer = null;
@@ -148,6 +194,10 @@ class EngineProcess {
         } else if (msg.type === 'error') {
           pendingError = msg.message || 'Engine initialization failed';
           this.lastError = pendingError;
+          if (initTimeoutTimer !== null) {
+            clearTimeout(initTimeoutTimer);
+            initTimeoutTimer = null;
+          }
           if (forceRejectTimer === null) {
             forceRejectTimer = setTimeout(() => {
               this._killHard(child);
@@ -171,21 +221,50 @@ class EngineProcess {
       child.on('error', onChildError);
       child.once('close', onClose);
 
-      child.send(
-        {
-          type: 'init',
-          repoRoot: this.repoRoot,
-          side: this.side,
-          maxDepth: this.maxDepth,
-          timeLimitMillis: this.timeLimitMillis,
-        },
-        (err) => {
-          if (err && !settled) {
-            pendingError = pendingError || err.message || String(err);
-            this.lastError = pendingError;
+      if (
+        typeof effectiveInitTimeoutMs === 'number' &&
+        Number.isFinite(effectiveInitTimeoutMs) &&
+        effectiveInitTimeoutMs > 0
+      ) {
+        initTimeoutTimer = setTimeout(() => {
+          if (settled || forceRejectTimer !== null) return;
+          const msg = `Engine init timed out after ${effectiveInitTimeoutMs} ms`;
+          this.lastError = msg;
+          this._killHard(child);
+          settleReject(new Error(formatFailureMessage(msg, this.stderrBuffer)));
+        }, effectiveInitTimeoutMs);
+      }
+
+      if (!child.connected) {
+        const msg = 'Engine IPC channel is disconnected during init';
+        this.lastError = msg;
+        this._killHard(child);
+        settleReject(new Error(formatFailureMessage(msg, this.stderrBuffer)));
+        return;
+      }
+
+      try {
+        child.send(
+          {
+            type: 'init',
+            repoRoot: this.repoRoot,
+            side: this.side,
+            maxDepth: this.maxDepth,
+            timeLimitMillis: this.timeLimitMillis,
+          },
+          (err) => {
+            if (err && !settled) {
+              pendingError = pendingError || err.message || String(err);
+              this.lastError = pendingError;
+            }
           }
-        }
-      );
+        );
+      } catch (err) {
+        const msg = err?.message || String(err);
+        this.lastError = msg;
+        this._killHard(child);
+        settleReject(new Error(formatFailureMessage(msg, this.stderrBuffer)));
+      }
     }).catch(async (err) => {
       await this.stop();
       throw err;
@@ -333,7 +412,26 @@ class EngineProcess {
         }, moveTimeoutMs);
       }
 
+      const failImmediately = (err) => {
+        if (settled) return;
+        pendingError = pendingError || err?.stack || err?.message || String(err);
+        this.lastError = pendingError;
+        if (timeoutTimer !== null) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        this._killHard(child);
+        const errorText = formatFailureMessage(pendingError, this.stderrBuffer);
+        settle({
+          ok: false,
+          forfeitReason: this._classifyFailure(errorText),
+          error: errorText,
+          wallMs: performance.now() - wallStart,
+        });
+      };
+
       if (!child.connected) {
+        failImmediately(new Error('Engine IPC channel is disconnected'));
         return;
       }
 
@@ -345,8 +443,7 @@ class EngineProcess {
           }
         });
       } catch (err) {
-        pendingError = pendingError || err?.message || String(err);
-        this.lastError = pendingError;
+        failImmediately(err);
       }
     });
   }
@@ -387,4 +484,4 @@ class EngineProcess {
   }
 }
 
-export { FORFEIT_REASONS, EngineProcess };
+export { FORFEIT_REASONS, EngineProcess, killAllActiveEngineProcesses };

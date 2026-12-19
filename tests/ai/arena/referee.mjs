@@ -234,6 +234,7 @@ async function playGame({
     side: candidateSide,
     maxDepth,
     timeLimitMillis,
+    initTimeoutMs: moveTimeoutMs,
     maxHeapMb,
   });
   const baselineProc = createProcess({
@@ -241,6 +242,7 @@ async function playGame({
     side: baselineSide,
     maxDepth,
     timeLimitMillis,
+    initTimeoutMs: moveTimeoutMs,
     maxHeapMb,
   });
 

@@ -1,6 +1,6 @@
 // jshint esversion: 8
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +15,10 @@ import {
   evaluatePerformanceImprovement,
   evaluateStageVerdict,
 } from './arena/verdict.mjs';
-import { EngineProcess, FORFEIT_REASONS } from './arena/engineProcess.mjs';
+import {
+  EngineProcess,
+  FORFEIT_REASONS,
+} from './arena/engineProcess.mjs';
 import {
   canonicalBoardKey,
   playGame,
@@ -1597,10 +1600,10 @@ addTest('runPerfSuite runs sequentially with warmup excluded, computes trial med
   assert.equals(Math.abs(result.wallRatio - expectedTimeRatio) < 1e-9, true);
   assert.equals(Math.abs(result.cpuRatio - expectedTimeRatio) < 1e-9, true);
 
-  // peakRssRatio: WHITE median cand=80/base=100 (0.8), BLACK median cand=120/base=200 (0.6) -> mean = 0.7
-  assert.equals(Math.abs(result.peakRssRatio - 0.7) < 1e-9, true);
+  // peakRssRatio: candidatePeakRssBytes (100) / baselinePeakRssBytes (150) = 2/3
   assert.equals(result.candidatePeakRssBytes, 100);
   assert.equals(result.baselinePeakRssBytes, 150);
+  assert.equals(Math.abs(result.peakRssRatio - (100 / 150)) < 1e-9, true);
 
   // Baseline heapUsedBytes samples (12 total): [50,50,50,50,50,50,50,60,70,80,900,900] -> median 50
   assert.equals(result.baselineMedianHeapUsedBytes, 50);
@@ -1748,9 +1751,10 @@ addTest('runPerfSuite substitutes moveTimeoutMs (and maxHeapMb on OOM) for Basel
   assert.equals(Math.abs(result.wallRatio - expectedTimeRatio) < 1e-9, true);
   assert.equals(Math.abs(result.cpuRatio - expectedTimeRatio) < 1e-9, true);
 
-  // WHITE RSS: base stayed 10MB (timeout does not substitute maxHeapMb) -> ratio 1.0
-  // BLACK RSS: base substituted with 64MB (OOM) -> ratio 10/64
-  const expectedRssRatio = (1.0 + (10 * 1024 * 1024) / expectedOomRss) / 2;
+  // WHITE RSS: cand 10MB, base 10MB (timeout does not substitute maxHeapMb)
+  // BLACK RSS: cand 10MB, base 64MB (OOM substitutes maxHeapMb)
+  // peakRssRatio = mean(cand)=10MB / mean(base)=37MB
+  const expectedRssRatio = (10 * 1024 * 1024) / (((10 * 1024 * 1024) + expectedOomRss) / 2);
   assert.equals(Math.abs(result.peakRssRatio - expectedRssRatio) < 1e-9, true);
 });
 
@@ -2277,4 +2281,321 @@ addTest('formatSummaryReport and buildJsonReport mark smoke runs and handle null
   assert.equals(smokeJson.exitCode, EXIT_CODES.INCONCLUSIVE);
   assert.equals(smokeJson.verdict, 'SMOKE ONLY — NO GATE VERDICT');
   assert.equals(typeof JSON.stringify(smokeJson), 'string');
+});
+
+// ---------------------------------------------------------------------------
+// Final review fix-wave regression tests
+// ---------------------------------------------------------------------------
+
+addTest('killAllActiveEngineProcesses force-kills tracked active child processes', async () => {
+  const host = createMockHost([
+    'process.on("message", (msg) => {',
+    '  if (msg.type === "init") {',
+    '    process.send({ type: "ready" });',
+    '  }',
+    '});',
+  ].join('\n'));
+
+  const engineProcessUrl = new URL('./arena/engineProcess.mjs', import.meta.url).href;
+  const script = [
+    `import { EngineProcess, killAllActiveEngineProcesses } from ${JSON.stringify(engineProcessUrl)};`,
+    `const proc = new EngineProcess({`,
+    `  repoRoot: ${JSON.stringify(host.dir)},`,
+    `  side: 'WHITE',`,
+    `  maxDepth: 1,`,
+    `  timeLimitMillis: 5000,`,
+    `  maxHeapMb: 64,`,
+    `  hostPath: ${JSON.stringify(host.hostPath)},`,
+    `});`,
+    `await proc.start();`,
+    `if (proc.exited) throw new Error('expected child to be alive before killAll');`,
+    `const closePromise = proc.closePromise;`,
+    `const t0 = performance.now();`,
+    `killAllActiveEngineProcesses();`,
+    `const exit = await closePromise;`,
+    `const elapsed = performance.now() - t0;`,
+    `await proc.stop();`,
+    `console.log(JSON.stringify({ exited: proc.exited, signal: exit.signal, elapsed }));`,
+  ].join('\n');
+
+  try {
+    const stdout = await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['--input-type=module', '-e', script], (err, out, stderr) => {
+        if (err) {
+          reject(new Error(`${err.message}\n${stderr}`));
+          return;
+        }
+        resolve(out);
+      });
+    });
+
+    const result = JSON.parse(stdout.trim());
+    assert.equals(result.exited, true);
+    assert.equals(result.signal, 'SIGKILL');
+    assert.equals(result.elapsed < 500, true);
+  } finally {
+    host.cleanup();
+  }
+});
+
+addTest('EngineProcess surfaces unserializable BigInt and circular actions as immediate FORFEIT_CRASH', async () => {
+  const bigIntRepo = createMockRepo({
+    engineSource: [
+      'export function createEngine() {',
+      '  return {',
+      '    computeMove() {',
+      '      return { score: 0, depth: 1, action: { bad: 1n } };',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const bigIntProc = new EngineProcess({
+    repoRoot: bigIntRepo.repoRoot,
+    side: 'WHITE',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+  });
+
+  try {
+    await bigIntProc.start();
+    const start = performance.now();
+    const res = await bigIntProc.computeMove({}, { moveTimeoutMs: 5000 });
+    const elapsed = performance.now() - start;
+
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.CRASH);
+    assert.equals(elapsed < 500, true);
+    assert.equals(/bigint/i.test(res.error), true);
+  } finally {
+    await bigIntProc.stop();
+    bigIntRepo.cleanup();
+  }
+
+  const circularRepo = createMockRepo({
+    engineSource: [
+      'export function createEngine() {',
+      '  return {',
+      '    computeMove() {',
+      '      const action = {};',
+      '      action.self = action;',
+      '      return { score: 0, depth: 1, action };',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'),
+  });
+
+  const circularProc = new EngineProcess({
+    repoRoot: circularRepo.repoRoot,
+    side: 'BLACK',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+  });
+
+  try {
+    await circularProc.start();
+    const start = performance.now();
+    const res = await circularProc.computeMove({}, { moveTimeoutMs: 5000 });
+    const elapsed = performance.now() - start;
+
+    assert.equals(res.ok, false);
+    assert.equals(res.forfeitReason, FORFEIT_REASONS.CRASH);
+    assert.equals(elapsed < 500, true);
+    assert.equals(/circular/i.test(res.error), true);
+  } finally {
+    await circularProc.stop();
+    circularRepo.cleanup();
+  }
+});
+
+addTest('EngineProcess.computeMove settles immediately as FORFEIT_CRASH when disconnected or child.send throws', async () => {
+  const host = createMockHost([
+    'process.on("message", (msg) => {',
+    '  if (msg.type === "init") {',
+    '    process.send({ type: "ready" });',
+    '  } else if (msg.type === "shutdown") {',
+    '    process.exit(0);',
+    '  }',
+    '});',
+  ].join('\n'));
+
+  const disconnectedProc = new EngineProcess({
+    repoRoot: host.dir,
+    side: 'WHITE',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+    hostPath: host.hostPath,
+  });
+
+  const throwingProc = new EngineProcess({
+    repoRoot: host.dir,
+    side: 'BLACK',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    maxHeapMb: 64,
+    hostPath: host.hostPath,
+  });
+
+  try {
+    await disconnectedProc.start();
+    disconnectedProc.child.disconnect();
+    const t0 = performance.now();
+    const discRes = await disconnectedProc.computeMove({}, { moveTimeoutMs: 5000 });
+    assert.equals(discRes.ok, false);
+    assert.equals(discRes.forfeitReason, FORFEIT_REASONS.CRASH);
+    assert.equals(performance.now() - t0 < 500, true);
+    assert.equals(/disconnect/i.test(discRes.error), true);
+
+    await throwingProc.start();
+    throwingProc.child.send = () => {
+      throw new TypeError('sync send failure');
+    };
+    const t1 = performance.now();
+    const throwRes = await throwingProc.computeMove({}, { moveTimeoutMs: 5000 });
+    assert.equals(throwRes.ok, false);
+    assert.equals(throwRes.forfeitReason, FORFEIT_REASONS.CRASH);
+    assert.equals(performance.now() - t1 < 500, true);
+    assert.equals(throwRes.error.includes('sync send failure'), true);
+  } finally {
+    await Promise.allSettled([disconnectedProc.stop(), throwingProc.stop()]);
+    host.cleanup();
+  }
+});
+
+addTest('EngineProcess.start rejects with timeout error and kills child when init hangs', async () => {
+  const host = createMockHost([
+    'process.on("message", () => {',
+    '  // Intentionally never reply ready.',
+    '});',
+  ].join('\n'));
+
+  const proc = new EngineProcess({
+    repoRoot: host.dir,
+    side: 'WHITE',
+    maxDepth: 1,
+    timeLimitMillis: 5000,
+    initTimeoutMs: 120,
+    maxHeapMb: 64,
+    hostPath: host.hostPath,
+  });
+
+  try {
+    const start = performance.now();
+    let caught = null;
+    try {
+      await proc.start();
+    } catch (err) {
+      caught = err;
+    }
+    const elapsed = performance.now() - start;
+
+    assert.equals(caught !== null, true);
+    assert.equals(/init timed out after 120 ms/i.test(caught.message), true);
+    assert.equals(elapsed < 1000, true);
+    assert.equals(proc.exited, true);
+    assert.equals(proc.exitInfo?.signal, 'SIGKILL');
+  } finally {
+    await proc.stop();
+    host.cleanup();
+  }
+});
+
+addTest('runPerfSuite failFastOnCandidateFailure stops immediately after first candidate failure and passes initTimeoutMs', async () => {
+  const pos1 = PERF_POSITIONS[0];
+  const pos2 = PERF_POSITIONS[1];
+  const seenCalls = [];
+  const initTimeouts = [];
+  const tracker = { activeCount: 0, maxActiveCount: 0, stops: 0 };
+
+  const createProcess = (opts) => {
+    initTimeouts.push(opts.initTimeoutMs);
+    return {
+      async start() {
+        tracker.activeCount++;
+        tracker.maxActiveCount = Math.max(tracker.maxActiveCount, tracker.activeCount);
+      },
+      async computeMove(boardJson) {
+        const match = [WARMUP_POSITION, pos1, pos2].find(
+          (p) => canonicalBoardKey(Board.fromJson(p.boardJson), Side.WHITE) ===
+            canonicalBoardKey(Board.fromJson(boardJson), Side.WHITE)
+        );
+        seenCalls.push(`${opts.repoRoot}:${opts.side}:${match.id}`);
+        if (opts.repoRoot === 'candidate' && opts.side === Side.WHITE && match.id === pos1.id) {
+          return {
+            ok: false,
+            forfeitReason: FORFEIT_REASONS.TIMEOUT,
+            error: 'candidate hung',
+            wallMs: 777,
+          };
+        }
+        return {
+          ok: true,
+          action: makeValidMoveFor(boardJson, opts.side),
+          wallMs: 50,
+          cpuTotalMs: 50,
+          peakRssBytes: 1000,
+          heapUsedBytes: 500,
+        };
+      },
+      async stop() {
+        tracker.activeCount--;
+        tracker.stops++;
+      },
+    };
+  };
+
+  const result = await runPerfSuite({
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    positions: [pos1, pos2],
+    warmupPosition: WARMUP_POSITION,
+    trials: 3,
+    moveTimeoutMs: 777,
+    maxHeapMb: 64,
+    failFastOnCandidateFailure: true,
+    createProcess,
+  });
+
+  assert.equals(result.reliability.candidateFailures.length, 1);
+  assert.equals(result.reliability.candidateFailures[0].positionId, pos1.id);
+  assert.equals(result.reliability.candidateFailures[0].forfeitReason, FORFEIT_REASONS.TIMEOUT);
+  assert.equals(tracker.activeCount, 0);
+  assert.equals(tracker.stops, 2);
+  assert.deepEquals(initTimeouts, [777, 777]);
+  assert.deepEquals(seenCalls, [
+    `baseline:${Side.WHITE}:${WARMUP_POSITION.id}`,
+    `baseline:${Side.WHITE}:${pos1.id}`,
+    `baseline:${Side.WHITE}:${pos2.id}`,
+    `candidate:${Side.WHITE}:${WARMUP_POSITION.id}`,
+    `candidate:${Side.WHITE}:${pos1.id}`,
+  ]);
+
+  const refereeInitTimeouts = [];
+  const board = makeBoardWithPieces([
+    whtKing(2, 7),
+    whtRook(0, 5),
+    blkKing(0, 0, -60),
+  ]);
+  await playGame({
+    gameId: 'init-timeout-check',
+    pairId: 1,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    moveTimeoutMs: 888,
+    initialBoard: board,
+    createProcess: (opts) => {
+      refereeInitTimeouts.push(opts.initTimeoutMs);
+      return createStubProcessFactory({
+        candidate: () => okMove([0, 5], [0, 0]),
+        baseline: () => okMove([0, 0], [1, 0]),
+      })(opts);
+    },
+  });
+  assert.deepEquals(refereeInitTimeouts, [888, 888]);
 });

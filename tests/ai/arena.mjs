@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES, evaluateStageVerdict } from './arena/verdict.mjs';
+import { killAllActiveEngineProcesses } from './arena/engineProcess.mjs';
 import { runPerfSuite } from './arena/perfSuite.mjs';
 import { WARMUP_POSITION, PERF_POSITIONS } from './arena/perfPositions.mjs';
 import { getGitContext, createBaselineWorktree } from './arena/worktree.mjs';
@@ -83,6 +84,7 @@ async function main() {
     }
     shuttingDown = true;
     console.error(`\nReceived ${signal}; cleaning up baseline worktree...`);
+    killAllActiveEngineProcesses();
     worktree.cleanup();
     process.exit(exitCode);
   };
@@ -106,6 +108,7 @@ async function main() {
         timeLimitMillis: config.timeLimitMillis,
         moveTimeoutMs: config.moveTimeoutMs,
         maxHeapMb: config.maxHeapMb,
+        failFastOnCandidateFailure: true,
       });
 
       const candidatePerfFailures = perfSuiteResult.reliability.candidateFailures.length;

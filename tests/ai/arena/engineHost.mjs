@@ -18,15 +18,33 @@ function sendMessage(payload, afterSend = null) {
   }
 
   try {
-    process.send(payload, () => {
+    process.send(payload, (err) => {
+      if (err && payload?.type !== 'error') {
+        sendFatalError(payload?.requestId ?? null, err);
+        return;
+      }
+      if (err && payload?.type === 'error') {
+        try {
+          process.stderr.write(`${payload.message || err?.stack || String(err)}\n`);
+        } catch (_) {
+          // Ignore stderr write failures during fatal exit.
+        }
+      }
       if (afterSend) {
         afterSend();
       }
     });
-  } catch (_) {
-    if (afterSend) {
-      afterSend();
+  } catch (err) {
+    if (payload?.type !== 'error') {
+      sendFatalError(payload?.requestId ?? null, err);
+      return;
     }
+    try {
+      process.stderr.write(`${payload.message || err?.stack || String(err)}\n`);
+    } catch (_) {
+      // Ignore stderr write failures during fatal exit.
+    }
+    process.exit(1);
   }
 }
 

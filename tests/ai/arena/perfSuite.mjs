@@ -169,6 +169,7 @@ async function runPerfSuite({
   timeLimitMillis = 30000,
   moveTimeoutMs = 35000,
   maxHeapMb = 512,
+  failFastOnCandidateFailure = false,
   createProcess = (opts) => new EngineProcess(opts),
 }) {
   const roots = {
@@ -206,6 +207,7 @@ async function runPerfSuite({
       side,
       maxDepth,
       timeLimitMillis,
+      initTimeoutMs: moveTimeoutMs,
       maxHeapMb,
     });
     await proc.start();
@@ -221,6 +223,7 @@ async function runPerfSuite({
     }
   };
 
+  suiteLoop:
   for (let trial = 1; trial <= trials; trial++) {
     for (const side of SIDES) {
       for (const engineKey of ENGINES) {
@@ -241,6 +244,9 @@ async function runPerfSuite({
                 forfeitReason: FORFEIT_REASONS.CRASH,
                 error,
               });
+              if (failFastOnCandidateFailure && engineKey === 'candidate') {
+                break suiteLoop;
+              }
               if (engineKey === 'baseline') {
                 recordBaselineFailureSubstitution(
                   bucketsByPosId.get(pos.id),
@@ -269,6 +275,9 @@ async function runPerfSuite({
                 forfeitReason: warmupRes?.forfeitReason || FORFEIT_REASONS.CRASH,
                 error: warmupRes?.error || 'Warmup move failed',
               });
+              if (failFastOnCandidateFailure && engineKey === 'candidate') {
+                break suiteLoop;
+              }
               if (positions.length > 0) {
                 try {
                   await respawn();
@@ -282,6 +291,9 @@ async function runPerfSuite({
                       forfeitReason: FORFEIT_REASONS.CRASH,
                       error,
                     });
+                    if (failFastOnCandidateFailure && engineKey === 'candidate') {
+                      break suiteLoop;
+                    }
                     if (engineKey === 'baseline') {
                       recordBaselineFailureSubstitution(
                         bucketsByPosId.get(pos.id),
@@ -304,6 +316,9 @@ async function runPerfSuite({
                   forfeitReason: check.forfeitReason,
                   error: check.error,
                 });
+                if (failFastOnCandidateFailure) {
+                  break suiteLoop;
+                }
               }
             }
           }
@@ -323,6 +338,9 @@ async function runPerfSuite({
                 forfeitReason,
                 error,
               });
+              if (failFastOnCandidateFailure && engineKey === 'candidate') {
+                break suiteLoop;
+              }
               if (engineKey === 'baseline') {
                 recordBaselineFailureSubstitution(bucket, side, forfeitReason, trialPeakState);
               }
@@ -340,6 +358,9 @@ async function runPerfSuite({
                       forfeitReason: FORFEIT_REASONS.CRASH,
                       error: respawnError,
                     });
+                    if (failFastOnCandidateFailure && engineKey === 'candidate') {
+                      break suiteLoop;
+                    }
                     if (engineKey === 'baseline') {
                       recordBaselineFailureSubstitution(
                         bucketsByPosId.get(remPos.id),
@@ -365,6 +386,9 @@ async function runPerfSuite({
                   forfeitReason: check.forfeitReason,
                   error: check.error,
                 });
+                if (failFastOnCandidateFailure) {
+                  break suiteLoop;
+                }
                 continue;
               }
             }
@@ -448,7 +472,6 @@ async function runPerfSuite({
 
   const candSideRssList = [];
   const baseSideRssList = [];
-  const sideRssRatios = [];
 
   for (const side of SIDES) {
     const candTrialsRss = trialPeakRssByEngineSide.candidate[side];
@@ -462,18 +485,22 @@ async function runPerfSuite({
     if (baseSideRss !== null) {
       baseSideRssList.push(baseSideRss);
     }
-    if (candSideRss !== null && baseSideRss !== null && baseSideRss > 0) {
-      sideRssRatios.push(candSideRss / baseSideRss);
-    }
   }
+
+  const candidatePeakRssBytes = mean(candSideRssList);
+  const baselinePeakRssBytes = mean(baseSideRssList);
+  const peakRssRatio =
+    candidatePeakRssBytes !== null && baselinePeakRssBytes !== null
+      ? candidatePeakRssBytes / Math.max(baselinePeakRssBytes, 1)
+      : null;
 
   return {
     reliability,
     wallRatio: wallRatios.length > 0 ? geometricMean(wallRatios) : null,
     cpuRatio: cpuRatios.length > 0 ? geometricMean(cpuRatios) : null,
-    peakRssRatio: mean(sideRssRatios),
-    candidatePeakRssBytes: mean(candSideRssList),
-    baselinePeakRssBytes: mean(baseSideRssList),
+    peakRssRatio,
+    candidatePeakRssBytes,
+    baselinePeakRssBytes,
     candidateMedianHeapUsedBytes:
       heapUsedSamples.candidate.length > 0 ? median(heapUsedSamples.candidate) : null,
     baselineMedianHeapUsedBytes:
