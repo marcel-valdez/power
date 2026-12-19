@@ -2010,6 +2010,16 @@ addTest('parseArenaArgs supports --smoke-games with capped concurrency', () => {
   assert.equals(cfgHighConc.concurrency <= 2, true);
 });
 
+addTest('parseArenaArgs defaults --move-timeout-ms to timeLimitMillis + 5000 and allows override', () => {
+  const derived = parseArenaArgs(['--time-limit-ms', '60000'], { cpuCount: 8 });
+  assert.equals(derived.timeLimitMillis, 60000);
+  assert.equals(derived.moveTimeoutMs, 65000);
+
+  const overridden = parseArenaArgs(['--time-limit-ms', '60000', '--move-timeout-ms', '70000'], { cpuCount: 8 });
+  assert.equals(overridden.timeLimitMillis, 60000);
+  assert.equals(overridden.moveTimeoutMs, 70000);
+});
+
 addTest('aggregateArenaPerf computes medians and separates timeouts from non-timeout forfeits', () => {
   const empty = aggregateArenaPerf([]);
   assert.equals(empty.candidateMedianWallMs, 0);

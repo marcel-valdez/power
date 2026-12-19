@@ -139,6 +139,13 @@ function parseArenaArgs(argv = [], { cpuCount = os.cpus().length } = {}) {
     throw new Error('--output must be a non-empty file path');
   }
 
+  const timeLimitMillis = values['time-limit-ms'] !== undefined
+    ? parsePositiveInt(values['time-limit-ms'], '--time-limit-ms')
+    : 30000;
+  const moveTimeoutMs = values['move-timeout-ms'] !== undefined
+    ? parsePositiveInt(values['move-timeout-ms'], '--move-timeout-ms')
+    : timeLimitMillis + 5000;
+
   return {
     baseline,
     stages,
@@ -149,12 +156,8 @@ function parseArenaArgs(argv = [], { cpuCount = os.cpus().length } = {}) {
     depth: values.depth !== undefined
       ? parsePositiveInt(values.depth, '--depth')
       : 3,
-    timeLimitMillis: values['time-limit-ms'] !== undefined
-      ? parsePositiveInt(values['time-limit-ms'], '--time-limit-ms')
-      : 30000,
-    moveTimeoutMs: values['move-timeout-ms'] !== undefined
-      ? parsePositiveInt(values['move-timeout-ms'], '--move-timeout-ms')
-      : 35000,
+    timeLimitMillis,
+    moveTimeoutMs,
     maxPlies: values['max-plies'] !== undefined
       ? parsePositiveInt(values['max-plies'], '--max-plies')
       : 200,

@@ -32,7 +32,7 @@ function printUsage() {
     '  --max-heap-mb <n>         V8 max old space size per engine process (default: 512)',
     '  --depth <n>               Search maxDepth (default: 3)',
     '  --time-limit-ms <n>       Engine soft move time limit ms (default: 30000)',
-    '  --move-timeout-ms <n>     Hard per-move IPC timeout ms (default: 35000)',
+    '  --move-timeout-ms <n>     Hard per-move IPC timeout ms (default: time-limit-ms + 5000)',
     '  --max-plies <n>           Draw cutoff ply limit (default: 200)',
     '  --repetition-limit <n>    Canonical repetition draw count (default: 3)',
     '  --perf-improve-pct <pct>  Required perf improvement percent (default: 10)',
