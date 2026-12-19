@@ -18,6 +18,7 @@ import {
 import {Cache} from '../ai/cache.mjs';
 import {genActions, evaluate} from '../ai/eval.mjs';
 import {computeBoardHash} from '../ai/boardHash.mjs';
+import {SearchBoard, fromBoard} from '../ai/searchBoard.mjs';
 
 /**
  * MinMax Power Engine.
@@ -71,12 +72,13 @@ export function Engine({
 
   const computePossibleBoards = (board, action) => {
     const { src, dst, type } = action;
+    const isSearchBoard = board instanceof SearchBoard;
 
     switch(type) {
     case MoveType.MOVE:
     case MoveType.CASTLE:
       return [{
-        boards: [board.makeMove(src, dst)],
+        boards: [isSearchBoard ? board.applyAction(action) : board.makeMove(src, dst)],
         odds: 1.0
       }];
     case MoveType.ATTACK: {
@@ -84,11 +86,15 @@ export function Engine({
         computePieceWinOdds(board.getPieceAt(...src), board.getPieceAt(...dst));
       return [
         {
-          boards: [board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN)],
+          boards: [isSearchBoard
+            ? board.applyAction(action, EngineOutcome.ALWAYS_WIN)
+            : board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN)],
           odds: attackWinOdds
         },
         {
-          boards: [board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE)],
+          boards: [isSearchBoard
+            ? board.applyAction(action, EngineOutcome.ALWAYS_LOSE)
+            : board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE)],
           odds: 1 - attackWinOdds
         }
       ];
@@ -102,11 +108,15 @@ export function Engine({
         computePieceWinOdds(attacker, enPassantPiece);
       return [
         {
-          boards: [board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN)],
+          boards: [isSearchBoard
+            ? board.applyAction(action, EngineOutcome.ALWAYS_WIN)
+            : board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN)],
           odds: attackWinOdds
         },
         {
-          boards: [board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE)],
+          boards: [isSearchBoard
+            ? board.applyAction(action, EngineOutcome.ALWAYS_LOSE)
+            : board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE)],
           odds: 1 - attackWinOdds
         }
       ];
@@ -114,6 +124,21 @@ export function Engine({
     case MoveType.PROMOTION_ATTACK: {
       const promoAttackWinOdds =
         computePieceWinOdds(board.getPieceAt(...src), board.getPieceAt(...dst));
+      if (isSearchBoard) {
+        return [
+          {
+            boards: [board.applyAction(action, EngineOutcome.ALWAYS_LOSE)],
+            odds: 1 - promoAttackWinOdds
+          },
+          {
+            boards: [
+              board.applyAction(action, EngineOutcome.ALWAYS_WIN, PieceType.ROOK),
+              board.applyAction(action, EngineOutcome.ALWAYS_WIN, PieceType.KNIGHT)
+            ],
+            odds: promoAttackWinOdds
+          }
+        ];
+      }
       const promoBoard = board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN);
       return [
         {
@@ -132,10 +157,21 @@ export function Engine({
     case MoveType.SACRIFICE:
       // only one possible board
       return [{
-        boards: [board.makeMove(src, dst)],
+        boards: [isSearchBoard ? board.applyAction(action) : board.makeMove(src, dst)],
         odds: 1.0
       }];
     case MoveType.PROMOTION: {
+      if (isSearchBoard) {
+        return [
+          {
+            boards: [
+              board.applyAction(action, EngineOutcome.NONE, PieceType.ROOK),
+              board.applyAction(action, EngineOutcome.NONE, PieceType.KNIGHT)
+            ],
+            odds: 1.0
+          }
+        ];
+      }
       const promotionPending = board.makeMove(src, dst);
       return [
         {
@@ -195,14 +231,16 @@ export function Engine({
     depth = 0) => {
 
     let timeLimit = 0;
+    let searchBoard = board;
     if (depth == 0) {
       this.cacheHits = 0;
       startTime = new Date();
       timeLimit = startTime + timeLimitMillis;
+      searchBoard = fromBoard(board) || board;
     }
 
-    const depthLimit = getDepthLimitForBoard(board);
-    return doComputeMove(board, state, depth, depthLimit, timeLimit);
+    const depthLimit = getDepthLimitForBoard(searchBoard);
+    return doComputeMove(searchBoard, state, depth, depthLimit, timeLimit);
   };
 
   const now = () => {
