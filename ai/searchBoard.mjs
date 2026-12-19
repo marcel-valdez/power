@@ -12,125 +12,164 @@ import {
   computePieceWinOdds,
   computeSacrificePower
 } from '../core/board.mjs';
+import {
+  EMPTY_HI,
+  EMPTY_LO,
+  EP_HI,
+  EP_LO,
+  PIECE_HI,
+  PIECE_LO,
+  PIECE_TYPE_HASH,
+  POWER_HI,
+  POWER_LO,
+  POWER_OFFSET,
+  SIDE_HASH,
+  SIDE_TO_MOVE_HI,
+  SIDE_TO_MOVE_LO,
+  STD_BOARD_BASE_H1,
+  STD_BOARD_BASE_H2,
+  mix32
+} from '../ai/boardHash.mjs';
 
 const BOARD_HEIGHT = 8;
 const BOARD_WIDTH = 5;
-
-const TYPE_CHAR = {
-  [PieceType.PAWN]: 'P',
-  [PieceType.KNIGHT]: 'N',
-  [PieceType.ROOK]: 'R',
-  [PieceType.KING]: 'K'
-};
 
 const VALID_SIDE = {
   [Side.WHITE]: true,
   [Side.BLACK]: true
 };
 
-const sideChar = (side) => (side === Side.WHITE ? 'W' : 'B');
+const _hBuf = new Uint32Array(2);
 
-const encodePieceKey = (piece) => {
+const xorRawPieceAt = (sq, type, side, rawPower, canCastle) => {
+  const pieceCode = PIECE_TYPE_HASH[type] |
+    (SIDE_HASH[side] << 2) |
+    (canCastle ? 8 : 0);
+  const pIdx = (sq << 4) | pieceCode;
+  _hBuf[0] ^= PIECE_HI[pIdx];
+  _hBuf[1] ^= PIECE_LO[pIdx];
+
+  const power = rawPower | 0;
+  if (power >= -32 && power <= 31) {
+    const powIdx = (sq << 6) | (power + POWER_OFFSET);
+    _hBuf[0] ^= POWER_HI[powIdx];
+    _hBuf[1] ^= POWER_LO[powIdx];
+  } else {
+    _hBuf[0] ^= mix32(sq * 37 + 3, power);
+    _hBuf[1] ^= mix32(sq * 71 + 19, power ^ 0x7feb352d);
+  }
+};
+
+const xorPieceAt = (sq, piece) => {
   if (piece === null) {
-    return '.';
+    _hBuf[0] ^= EMPTY_HI[sq];
+    _hBuf[1] ^= EMPTY_LO[sq];
+    return;
   }
-  return TYPE_CHAR[piece.type] +
-    sideChar(piece.side) +
-    piece.power +
-    (piece.canCastle ? '1' : '0');
+  xorRawPieceAt(sq, piece.type, piece.side, piece.power, piece.canCastle);
 };
 
-const encodeRowKey = (row) => (
-  encodePieceKey(row[0]) + ',' +
-  encodePieceKey(row[1]) + ',' +
-  encodePieceKey(row[2]) + ',' +
-  encodePieceKey(row[3]) + ',' +
-  encodePieceKey(row[4])
-);
-
-const encodeEnPassantKey = (enPassant) => {
-  if (enPassant === null) {
-    return '-';
+const xorRawEnPassant = (x, y, side) => {
+  const epSide = SIDE_HASH[side];
+  if (y >= 0 && y < BOARD_HEIGHT && x >= 0 && x < BOARD_WIDTH) {
+    const epIdx = ((y * BOARD_WIDTH + x) << 1) | epSide;
+    _hBuf[0] ^= EP_HI[epIdx];
+    _hBuf[1] ^= EP_LO[epIdx];
+  } else {
+    const epCoord = ((y & 0xFFFF) << 16) | ((x & 0x7FFF) << 1) | epSide;
+    _hBuf[0] ^= mix32(0x94d049bb, epCoord);
+    _hBuf[1] ^= mix32(0xbf58476d, epCoord ^ 0x369dea0f);
   }
-  return enPassant.x + ',' + enPassant.y + ',' + sideChar(enPassant.side);
 };
 
-const composePositionKey = (rowKeys, enPassant, sideToMove) => (
-  rowKeys[0] + '|' +
-  rowKeys[1] + '|' +
-  rowKeys[2] + '|' +
-  rowKeys[3] + '|' +
-  rowKeys[4] + '|' +
-  rowKeys[5] + '|' +
-  rowKeys[6] + '|' +
-  rowKeys[7] + '|' +
-  encodeEnPassantKey(enPassant) + '|' +
-  sideChar(sideToMove)
+const xorEnPassant = (ep) => {
+  if (ep !== null) {
+    xorRawEnPassant(ep.x, ep.y, ep.side);
+  }
+};
+
+const formatRepKey = (h1, h2) => (
+  (h1 >>> 0).toString(16).padStart(8, '0') + ':' +
+  (h2 >>> 0).toString(16).padStart(8, '0')
 );
+
+const insertRootHistory = (map, h1, h2, count) => {
+  const existing = map.get(h1);
+  let node = existing;
+  while (node !== undefined) {
+    if (node.h2 === h2) {
+      node.count += count;
+      return;
+    }
+    node = node.next;
+  }
+  map.set(h1, { h2, count, next: existing });
+};
 
 const isValidPieceTuple = (cell) => (
   Array.isArray(cell) &&
   cell.length === 4 &&
-  Object.prototype.hasOwnProperty.call(TYPE_CHAR, cell[0]) &&
+  Object.prototype.hasOwnProperty.call(PIECE_TYPE_HASH, cell[0]) &&
   Object.prototype.hasOwnProperty.call(VALID_SIDE, cell[1]) &&
   typeof cell[2] === 'number'
 );
 
-const convertCorePositionKey = (rawKey) => {
+const hashCorePositionKey = (rawKey) => {
   let parsed;
   try {
     parsed = JSON.parse(rawKey);
   } catch (e) {
-    return null;
+    return false;
   }
 
   if (parsed === null || typeof parsed !== 'object') {
-    return null;
+    return false;
   }
 
   const { s, e, t } = parsed;
   if (!Array.isArray(s) || s.length !== BOARD_HEIGHT) {
-    return null;
+    return false;
   }
   if (!Object.prototype.hasOwnProperty.call(VALID_SIDE, t)) {
-    return null;
+    return false;
   }
   if (e !== null) {
     if (!Array.isArray(e) || e.length !== 3 ||
         typeof e[0] !== 'number' || typeof e[1] !== 'number' ||
         !Object.prototype.hasOwnProperty.call(VALID_SIDE, e[2])) {
-      return null;
+      return false;
     }
   }
 
-  const rowKeys = new Array(BOARD_HEIGHT);
+  _hBuf[0] = STD_BOARD_BASE_H1;
+  _hBuf[1] = STD_BOARD_BASE_H2;
   for (let y = 0; y < BOARD_HEIGHT; y++) {
     const row = s[y];
     if (!Array.isArray(row) || row.length !== BOARD_WIDTH) {
-      return null;
+      return false;
     }
-    let rk = '';
+    const rowBase = y * BOARD_WIDTH;
     for (let x = 0; x < BOARD_WIDTH; x++) {
-      if (x > 0) {
-        rk += ',';
-      }
       const cell = row[x];
+      const sq = rowBase + x;
       if (cell === null) {
-        rk += '.';
+        _hBuf[0] ^= EMPTY_HI[sq];
+        _hBuf[1] ^= EMPTY_LO[sq];
       } else if (isValidPieceTuple(cell)) {
-        rk += TYPE_CHAR[cell[0]] +
-          sideChar(cell[1]) +
-          cell[2] +
-          (cell[3] ? '1' : '0');
+        xorRawPieceAt(sq, cell[0], cell[1], cell[2], Boolean(cell[3]));
       } else {
-        return null;
+        return false;
       }
     }
-    rowKeys[y] = rk;
   }
 
-  const ep = e === null ? null : { x: e[0], y: e[1], side: e[2] };
-  return composePositionKey(rowKeys, ep, t);
+  if (e !== null) {
+    xorRawEnPassant(e[0], e[1], e[2]);
+  }
+  const sideIdx = SIDE_HASH[t];
+  _hBuf[0] ^= SIDE_TO_MOVE_HI[sideIdx];
+  _hBuf[1] ^= SIDE_TO_MOVE_LO[sideIdx];
+  return true;
 };
 
 const isBasicValidMove = (piece, board, x, y) => {
@@ -359,9 +398,8 @@ const resolveAttackerWins = (attacker, defender, predefinedOutcome) => {
   return Math.random() < computePieceWinOdds(attacker, defender);
 };
 
-const cloneRowsAndKeysFor = (rows, rowKeys, y1, y2, y3 = -1) => {
+const cloneRowsFor = (rows, y1, y2, y3 = -1) => {
   const nextRows = rows.slice();
-  const nextRowKeys = rowKeys.slice();
   nextRows[y1] = nextRows[y1].slice();
   if (y2 !== y1) {
     nextRows[y2] = nextRows[y2].slice();
@@ -369,23 +407,23 @@ const cloneRowsAndKeysFor = (rows, rowKeys, y1, y2, y3 = -1) => {
   if (y3 >= 0 && y3 !== y1 && y3 !== y2) {
     nextRows[y3] = nextRows[y3].slice();
   }
-  return { nextRows, nextRowKeys };
+  return nextRows;
 };
 
-const updateRowKeysFor = (nextRows, nextRowKeys, y1, y2, y3 = -1) => {
-  nextRowKeys[y1] = encodeRowKey(nextRows[y1]);
-  if (y2 !== y1) {
-    nextRowKeys[y2] = encodeRowKey(nextRows[y2]);
-  }
-  if (y3 >= 0 && y3 !== y1 && y3 !== y2) {
-    nextRowKeys[y3] = encodeRowKey(nextRows[y3]);
-  }
+const setCell = (nextRows, x, y, newPiece) => {
+  const row = nextRows[y];
+  const oldPiece = row[x];
+  const sq = y * BOARD_WIDTH + x;
+  xorPieceAt(sq, oldPiece);
+  xorPieceAt(sq, newPiece);
+  row[x] = newPiece;
 };
 
 export class SearchBoard {
   constructor(
     rows,
-    rowKeys,
+    h1,
+    h2,
     enPassant,
     gameStatus,
     sideToMove,
@@ -395,7 +433,8 @@ export class SearchBoard {
     promotion = null
   ) {
     this._rows = rows;
-    this._rowKeys = rowKeys;
+    this._h1 = h1 >>> 0;
+    this._h2 = h2 >>> 0;
     this.enPassant = enPassant;
     this.gameStatus = gameStatus;
     this.sideToMove = sideToMove;
@@ -411,8 +450,12 @@ export class SearchBoard {
 
   get positionHistory() {
     const history = {};
-    for (const [key, count] of this._rootHistory.entries()) {
-      history[key] = count;
+    for (const [h1, rootNode] of this._rootHistory.entries()) {
+      let cur = rootNode;
+      while (cur !== undefined) {
+        history[formatRepKey(h1, cur.h2)] = cur.count;
+        cur = cur.next;
+      }
     }
     const chain = [];
     let node = this._historyNode;
@@ -421,7 +464,7 @@ export class SearchBoard {
       node = node.prev;
     }
     for (let i = chain.length - 1; i >= 0; i--) {
-      history[chain[i].key] = chain[i].count;
+      history[formatRepKey(chain[i].h1, chain[i].h2)] = chain[i].count;
     }
     return history;
   }
@@ -449,22 +492,37 @@ export class SearchBoard {
     return x >= 0 && y >= 0 && y < BOARD_HEIGHT && x < BOARD_WIDTH;
   }
 
-  _lookupCount(key) {
+  _lookupCount(h1, h2) {
     let node = this._historyNode;
     while (node !== null) {
-      if (node.key === key) {
+      if (node.h1 === h1 && node.h2 === h2) {
         return node.count;
       }
       node = node.prev;
     }
-    return this._rootHistory.get(key) || 0;
+    let rootNode = this._rootHistory.get(h1);
+    while (rootNode !== undefined) {
+      if (rootNode.h2 === h2) {
+        return rootNode.count;
+      }
+      rootNode = rootNode.next;
+    }
+    return 0;
   }
 
-  _completeTurn(nextRows, nextRowKeys, enPassant, gameStatus, promotion, movingSide, resetHalfMoveClock) {
+  _completeTurn(nextRows, enPassant, gameStatus, promotion, movingSide, resetHalfMoveClock) {
+    if (this.enPassant !== enPassant) {
+      xorEnPassant(this.enPassant);
+      xorEnPassant(enPassant);
+    }
+    const nextH1 = _hBuf[0];
+    const nextH2 = _hBuf[1];
+
     if (gameStatus !== GameStatus.IN_PROGRESS || promotion !== null) {
       return new SearchBoard(
         nextRows,
-        nextRowKeys,
+        nextH1,
+        nextH2,
         enPassant,
         gameStatus,
         this.sideToMove,
@@ -476,9 +534,11 @@ export class SearchBoard {
     }
 
     const nextSide = movingSide === Side.WHITE ? Side.BLACK : Side.WHITE;
-    const key = composePositionKey(nextRowKeys, enPassant, nextSide);
-    const nextCount = this._lookupCount(key) + 1;
-    const nextHistoryNode = { key, count: nextCount, prev: this._historyNode };
+    const nextSideIdx = SIDE_HASH[nextSide];
+    const repH1 = (nextH1 ^ SIDE_TO_MOVE_HI[nextSideIdx]) >>> 0;
+    const repH2 = (nextH2 ^ SIDE_TO_MOVE_LO[nextSideIdx]) >>> 0;
+    const nextCount = this._lookupCount(repH1, repH2) + 1;
+    const nextHistoryNode = { h1: repH1, h2: repH2, count: nextCount, prev: this._historyNode };
     const nextHalfMoveClock = resetHalfMoveClock ? 0 : this.halfMoveClock + 1;
     const nextGameStatus = (nextCount >= 3 || nextHalfMoveClock >= DRAW_HALFMOVE_LIMIT)
       ? GameStatus.DRAW
@@ -486,7 +546,8 @@ export class SearchBoard {
 
     return new SearchBoard(
       nextRows,
-      nextRowKeys,
+      nextH1,
+      nextH2,
       enPassant,
       nextGameStatus,
       nextSide,
@@ -505,13 +566,13 @@ export class SearchBoard {
     const promotedType = pieceType === PieceType.ROOK ? PieceType.ROOK : PieceType.KNIGHT;
     const promotedPiece = new SearchPiece(promotedType, promotionSide, 0, x, y, false);
 
-    const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(this._rows, this._rowKeys, y, y);
-    nextRows[y][x] = promotedPiece;
-    updateRowKeysFor(nextRows, nextRowKeys, y, y);
+    _hBuf[0] = this._h1;
+    _hBuf[1] = this._h2;
+    const nextRows = cloneRowsFor(this._rows, y, y);
+    setCell(nextRows, x, y, promotedPiece);
 
     return this._completeTurn(
       nextRows,
-      nextRowKeys,
       this.enPassant,
       this.gameStatus,
       null,
@@ -521,15 +582,15 @@ export class SearchBoard {
   }
 
   _applyPromotionOutcome(srcPiece, x1, y1, x2, y2, enPassant, nextStatus, promotionType) {
-    const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(this._rows, this._rowKeys, y1, y2);
-    nextRows[y1][x1] = null;
+    _hBuf[0] = this._h1;
+    _hBuf[1] = this._h2;
+    const nextRows = cloneRowsFor(this._rows, y1, y2);
+    setCell(nextRows, x1, y1, null);
     if (promotionType !== null) {
       const promotedType = promotionType === PieceType.ROOK ? PieceType.ROOK : PieceType.KNIGHT;
-      nextRows[y2][x2] = new SearchPiece(promotedType, srcPiece.side, 0, x2, y2, false);
-      updateRowKeysFor(nextRows, nextRowKeys, y1, y2);
+      setCell(nextRows, x2, y2, new SearchPiece(promotedType, srcPiece.side, 0, x2, y2, false));
       return this._completeTurn(
         nextRows,
-        nextRowKeys,
         enPassant,
         nextStatus,
         null,
@@ -541,11 +602,9 @@ export class SearchBoard {
     const movedPawn = enPassant !== null
       ? enPassant
       : new SearchPiece(srcPiece.type, srcPiece.side, srcPiece.power, x2, y2, false);
-    nextRows[y2][x2] = movedPawn;
-    updateRowKeysFor(nextRows, nextRowKeys, y1, y2);
+    setCell(nextRows, x2, y2, movedPawn);
     return this._completeTurn(
       nextRows,
-      nextRowKeys,
       enPassant,
       nextStatus,
       movedPawn,
@@ -572,10 +631,11 @@ export class SearchBoard {
         y2,
         false
       );
-      const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(this._rows, this._rowKeys, y1, y2);
-      nextRows[y1][x1] = null;
-      nextRows[y2][x2] = movedPiece;
-      updateRowKeysFor(nextRows, nextRowKeys, y1, y2);
+      _hBuf[0] = this._h1;
+      _hBuf[1] = this._h2;
+      const nextRows = cloneRowsFor(this._rows, y1, y2);
+      setCell(nextRows, x1, y1, null);
+      setCell(nextRows, x2, y2, movedPiece);
 
       const enPassant =
         srcPiece.type === PieceType.PAWN && Math.abs(y1 - y2) === 2
@@ -584,7 +644,6 @@ export class SearchBoard {
       const resetsHalfMove = srcPiece.type === PieceType.PAWN;
       return this._completeTurn(
         nextRows,
-        nextRowKeys,
         enPassant,
         this.gameStatus,
         null,
@@ -611,15 +670,15 @@ export class SearchBoard {
         y2,
         false
       );
-      const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(this._rows, this._rowKeys, y1, y2);
-      nextRows[y1][x1] = null;
-      nextRows[y2][x2] = movedKing;
-      nextRows[y2][rookX] = movedRook;
-      updateRowKeysFor(nextRows, nextRowKeys, y1, y2);
+      _hBuf[0] = this._h1;
+      _hBuf[1] = this._h2;
+      const nextRows = cloneRowsFor(this._rows, y1, y2);
+      setCell(nextRows, x1, y1, null);
+      setCell(nextRows, x2, y2, movedKing);
+      setCell(nextRows, rookX, y2, movedRook);
 
       return this._completeTurn(
         nextRows,
-        nextRowKeys,
         null,
         this.gameStatus,
         null,
@@ -630,44 +689,44 @@ export class SearchBoard {
     case MoveType.ATTACK: {
       const defender = this._rows[y2][x2];
       const attackerWins = resolveAttackerWins(srcPiece, defender, predefinedOutcome);
-      const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(this._rows, this._rowKeys, y1, y2);
-      nextRows[y1][x1] = null;
+      _hBuf[0] = this._h1;
+      _hBuf[1] = this._h2;
+      const nextRows = cloneRowsFor(this._rows, y1, y2);
+      setCell(nextRows, x1, y1, null);
 
       let nextStatus = this.gameStatus;
       if (attackerWins) {
-        nextRows[y2][x2] = new SearchPiece(
+        setCell(nextRows, x2, y2, new SearchPiece(
           srcPiece.type,
           srcPiece.side,
           srcPiece.power - 1,
           x2,
           y2,
           false
-        );
+        ));
         if (defender.type === PieceType.KING) {
           nextStatus = srcPiece.side === Side.WHITE
             ? GameStatus.WHITE_WON
             : GameStatus.BLACK_WON;
         }
       } else {
-        nextRows[y2][x2] = new SearchPiece(
+        setCell(nextRows, x2, y2, new SearchPiece(
           defender.type,
           defender.side,
           defender.power - 1,
           x2,
           y2,
           false
-        );
+        ));
         if (srcPiece.type === PieceType.KING) {
           nextStatus = defender.side === Side.BLACK
             ? GameStatus.BLACK_WON
             : GameStatus.WHITE_WON;
         }
       }
-      updateRowKeysFor(nextRows, nextRowKeys, y1, y2);
 
       return this._completeTurn(
         nextRows,
-        nextRowKeys,
         null,
         nextStatus,
         null,
@@ -689,14 +748,14 @@ export class SearchBoard {
         y2,
         false
       );
-      const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(this._rows, this._rowKeys, y1, y2);
-      nextRows[y1][x1] = null;
-      nextRows[y2][x2] = sacrificedOnto;
-      updateRowKeysFor(nextRows, nextRowKeys, y1, y2);
+      _hBuf[0] = this._h1;
+      _hBuf[1] = this._h2;
+      const nextRows = cloneRowsFor(this._rows, y1, y2);
+      setCell(nextRows, x1, y1, null);
+      setCell(nextRows, x2, y2, sacrificedOnto);
 
       return this._completeTurn(
         nextRows,
-        nextRowKeys,
         null,
         this.gameStatus,
         null,
@@ -707,39 +766,33 @@ export class SearchBoard {
     case MoveType.EN_PASSANT_ATTACK: {
       const ep = this.enPassant;
       const attackerWins = resolveAttackerWins(srcPiece, ep, predefinedOutcome);
-      const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(
-        this._rows,
-        this._rowKeys,
-        y1,
-        y2,
-        ep.y
-      );
-      nextRows[y1][x1] = null;
+      _hBuf[0] = this._h1;
+      _hBuf[1] = this._h2;
+      const nextRows = cloneRowsFor(this._rows, y1, y2, ep.y);
+      setCell(nextRows, x1, y1, null);
       if (attackerWins) {
-        nextRows[ep.y][ep.x] = null;
-        nextRows[y2][x2] = new SearchPiece(
+        setCell(nextRows, ep.x, ep.y, null);
+        setCell(nextRows, x2, y2, new SearchPiece(
           srcPiece.type,
           srcPiece.side,
           srcPiece.power - 1,
           x2,
           y2,
           false
-        );
+        ));
       } else {
-        nextRows[ep.y][ep.x] = new SearchPiece(
+        setCell(nextRows, ep.x, ep.y, new SearchPiece(
           ep.type,
           ep.side,
           ep.power - 1,
           ep.x,
           ep.y,
           false
-        );
+        ));
       }
-      updateRowKeysFor(nextRows, nextRowKeys, y1, y2, ep.y);
 
       return this._completeTurn(
         nextRows,
-        nextRowKeys,
         null,
         this.gameStatus,
         null,
@@ -786,20 +839,20 @@ export class SearchBoard {
         );
       }
 
-      const { nextRows, nextRowKeys } = cloneRowsAndKeysFor(this._rows, this._rowKeys, y1, y2);
-      nextRows[y1][x1] = null;
-      nextRows[y2][x2] = new SearchPiece(
+      _hBuf[0] = this._h1;
+      _hBuf[1] = this._h2;
+      const nextRows = cloneRowsFor(this._rows, y1, y2);
+      setCell(nextRows, x1, y1, null);
+      setCell(nextRows, x2, y2, new SearchPiece(
         defender.type,
         defender.side,
         defender.power - 1,
         x2,
         y2,
         false
-      );
-      updateRowKeysFor(nextRows, nextRowKeys, y1, y2);
+      ));
       return this._completeTurn(
         nextRows,
-        nextRowKeys,
         null,
         this.gameStatus,
         null,
@@ -817,7 +870,7 @@ const toSearchPiece = (piece) => {
   if (piece === null || piece === undefined) {
     return null;
   }
-  if (!Object.prototype.hasOwnProperty.call(TYPE_CHAR, piece.type) ||
+  if (!Object.prototype.hasOwnProperty.call(PIECE_TYPE_HASH, piece.type) ||
       !Object.prototype.hasOwnProperty.call(VALID_SIDE, piece.side) ||
       typeof piece.power !== 'number' ||
       typeof piece.x !== 'number' ||
@@ -851,7 +904,6 @@ export const fromBoard = (board) => {
   }
 
   const rows = new Array(BOARD_HEIGHT);
-  const rowKeys = new Array(BOARD_HEIGHT);
   for (let y = 0; y < BOARD_HEIGHT; y++) {
     const rawRow = rawRows[y];
     if (!Array.isArray(rawRow) || rawRow.length !== BOARD_WIDTH) {
@@ -866,7 +918,6 @@ export const fromBoard = (board) => {
       row[x] = piece;
     }
     rows[y] = row;
-    rowKeys[y] = encodeRowKey(row);
   }
 
   const rawEnPassant = board.enPassant;
@@ -895,17 +946,28 @@ export const fromBoard = (board) => {
     for (let i = 0; i < keys.length; i++) {
       const rawKey = keys[i];
       const count = rawHistory[rawKey];
-      const compactKey = convertCorePositionKey(rawKey);
-      if (compactKey === null || typeof count !== 'number' || !Number.isFinite(count)) {
+      if (!hashCorePositionKey(rawKey) || typeof count !== 'number' || !Number.isFinite(count)) {
         return null;
       }
-      rootHistory.set(compactKey, (rootHistory.get(compactKey) || 0) + count);
+      insertRootHistory(rootHistory, _hBuf[0], _hBuf[1], count);
     }
   }
 
+  _hBuf[0] = STD_BOARD_BASE_H1;
+  _hBuf[1] = STD_BOARD_BASE_H2;
+  for (let y = 0; y < BOARD_HEIGHT; y++) {
+    const row = rows[y];
+    const rowBase = y * BOARD_WIDTH;
+    for (let x = 0; x < BOARD_WIDTH; x++) {
+      xorPieceAt(rowBase + x, row[x]);
+    }
+  }
+  xorEnPassant(enPassant);
+
   return new SearchBoard(
     rows,
-    rowKeys,
+    _hBuf[0],
+    _hBuf[1],
     enPassant,
     gameStatus,
     sideToMove,

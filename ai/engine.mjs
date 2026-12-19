@@ -654,9 +654,16 @@ export function Engine({
     this.cacheHits = 0;
     _tt.nextGeneration();
     const { curSide = playingSide } = state;
-    computeBoardHashParts(searchBoard, _hashBuf);
-    const h1 = _hashBuf[0];
-    const h2 = _hashBuf[1];
+    let h1;
+    let h2;
+    if (searchBoard instanceof SearchBoard) {
+      h1 = searchBoard._h1;
+      h2 = searchBoard._h2;
+    } else {
+      computeBoardHashParts(searchBoard, _hashBuf);
+      h1 = _hashBuf[0];
+      h2 = _hashBuf[1];
+    }
     _probeOut.action = null;
     _probeOut.bound = 0;
     if (_tt.probe(h1, h2, curSide, toDepthKey(depthLimit), _probeOut, true) &&
@@ -729,9 +736,16 @@ export function Engine({
     let { alpha = -Infinity, beta = Infinity, curSide = playingSide } = state;
     const remainingDepth = Math.max(0, Math.min(MAX_TT_DEPTH, depthLimit - depth));
     const depthKey = toDepthKey(remainingDepth);
-    computeBoardHashParts(board, _hashBuf);
-    const h1 = _hashBuf[0];
-    const h2 = _hashBuf[1];
+    let h1;
+    let h2;
+    if (board instanceof SearchBoard) {
+      h1 = board._h1;
+      h2 = board._h2;
+    } else {
+      computeBoardHashParts(board, _hashBuf);
+      h1 = _hashBuf[0];
+      h2 = _hashBuf[1];
+    }
     _probeOut.action = null;
     _probeOut.bound = 0;
     const ttHit = _tt.probe(h1, h2, curSide, depthKey, _probeOut, true);

@@ -5,14 +5,14 @@ import {
   Side
 } from '../core/power.common.mjs';
 
-const PIECE_TYPE_HASH = {
+export const PIECE_TYPE_HASH = {
   [PieceType.PAWN]: 0b00,
   [PieceType.KNIGHT]: 0b01,
   [PieceType.ROOK]: 0b10,
   [PieceType.KING]: 0b11
 };
 
-const SIDE_HASH = {
+export const SIDE_HASH = {
   [Side.WHITE]: 0b0,
   [Side.BLACK]: 0b1
 };
@@ -21,7 +21,7 @@ const BOARD_ROWS = 8;
 const BOARD_COLS = 5;
 const NUM_SQUARES = BOARD_ROWS * BOARD_COLS;
 const PIECE_SLOTS = 16; // type (2 bits) | side (1 bit) | canCastle (1 bit)
-const POWER_OFFSET = 32;
+export const POWER_OFFSET = 32;
 const POWER_SLOTS = 64; // power in [-32, 31] -> [0, 63]
 const MAX_ROWS_TABLE = 16;
 const MAX_ROW_LEN_TABLE = 8;
@@ -36,18 +36,18 @@ const nextUint32 = () => {
   return (t ^ (t >>> 14)) >>> 0;
 };
 
-const PIECE_HI = new Uint32Array(NUM_SQUARES * PIECE_SLOTS);
-const PIECE_LO = new Uint32Array(NUM_SQUARES * PIECE_SLOTS);
-const POWER_HI = new Uint32Array(NUM_SQUARES * POWER_SLOTS);
-const POWER_LO = new Uint32Array(NUM_SQUARES * POWER_SLOTS);
-const EMPTY_HI = new Uint32Array(NUM_SQUARES);
-const EMPTY_LO = new Uint32Array(NUM_SQUARES);
+export const PIECE_HI = new Uint32Array(NUM_SQUARES * PIECE_SLOTS);
+export const PIECE_LO = new Uint32Array(NUM_SQUARES * PIECE_SLOTS);
+export const POWER_HI = new Uint32Array(NUM_SQUARES * POWER_SLOTS);
+export const POWER_LO = new Uint32Array(NUM_SQUARES * POWER_SLOTS);
+export const EMPTY_HI = new Uint32Array(NUM_SQUARES);
+export const EMPTY_LO = new Uint32Array(NUM_SQUARES);
 const ROW_SHAPE_HI = new Uint32Array(BOARD_ROWS * MAX_ROW_LEN_TABLE);
 const ROW_SHAPE_LO = new Uint32Array(BOARD_ROWS * MAX_ROW_LEN_TABLE);
 const ROW_COUNT_HI = new Uint32Array(MAX_ROWS_TABLE + 1);
 const ROW_COUNT_LO = new Uint32Array(MAX_ROWS_TABLE + 1);
-const EP_HI = new Uint32Array(EP_SLOTS);
-const EP_LO = new Uint32Array(EP_SLOTS);
+export const EP_HI = new Uint32Array(EP_SLOTS);
+export const EP_LO = new Uint32Array(EP_SLOTS);
 
 for (let i = 0; i < PIECE_HI.length; i++) {
   PIECE_HI[i] = nextUint32();
@@ -74,7 +74,21 @@ for (let i = 0; i < EP_HI.length; i++) {
   EP_LO[i] = nextUint32();
 }
 
-const mix32 = (seed, value) => {
+// Allocated after existing tables so computeBoardHash() output stays unchanged.
+export const SIDE_TO_MOVE_HI = new Uint32Array([nextUint32(), nextUint32()]);
+export const SIDE_TO_MOVE_LO = new Uint32Array([nextUint32(), nextUint32()]);
+
+let stdBaseH1 = ROW_COUNT_HI[BOARD_ROWS];
+let stdBaseH2 = ROW_COUNT_LO[BOARD_ROWS];
+for (let r = 0; r < BOARD_ROWS; r++) {
+  const shapeIdx = (r << 3) | BOARD_COLS;
+  stdBaseH1 ^= ROW_SHAPE_HI[shapeIdx];
+  stdBaseH2 ^= ROW_SHAPE_LO[shapeIdx];
+}
+export const STD_BOARD_BASE_H1 = stdBaseH1 >>> 0;
+export const STD_BOARD_BASE_H2 = stdBaseH2 >>> 0;
+
+export const mix32 = (seed, value) => {
   let x = (seed ^ Math.imul(value | 0, 0x85ebca6b)) | 0;
   x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35) | 0;
   return (x ^ (x >>> 16)) >>> 0;
