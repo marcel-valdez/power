@@ -7,16 +7,26 @@ import { html, Component } from '../ui/renderer.mjs';
 export const CpuSide = Object.freeze({
   BLACK: Side.BLACK,
   WHITE: Side.WHITE,
-  NONE: 'NONE'
+  NONE: 'NONE',
+  ONLINE: 'ONLINE'
 });
 
 const CPU_SIDE_OPTIONS = Object.freeze([
   { value: CpuSide.BLACK, label: 'CPU: Black' },
   { value: CpuSide.WHITE, label: 'CPU: White' },
-  { value: CpuSide.NONE, label: 'CPU: None (2P)' }
+  { value: CpuSide.NONE, label: 'CPU: None (2P)' },
+  { value: CpuSide.ONLINE, label: 'Online (PvP)' }
 ]);
 
 export function resolveSidesForCpuSide(cpuSide) {
+  if (cpuSide === CpuSide.ONLINE) {
+    return {
+      cpuSide: CpuSide.ONLINE,
+      opponentSide: Side.BLACK,
+      playerSide: Side.WHITE
+    };
+  }
+
   if (cpuSide === CpuSide.NONE) {
     return {
       cpuSide: CpuSide.NONE,

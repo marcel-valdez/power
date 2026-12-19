@@ -30,6 +30,7 @@ import {
 import { getDisplayRows, isBoardFlipped } from './boardOrientation.mjs';
 import { CpuSide, resolveSidesForCpuSide } from './sideSelector.mjs';
 import { DifficultyLevel, getDifficultyConfig } from './difficultySelector.mjs';
+import { OnlineStatus } from '../multiplayer/common.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
 
@@ -49,44 +50,252 @@ const DEFAULT_STATE = Object.freeze({
   difficulty: DifficultyLevel.HARD,
   invalidFeedback: null,
   invalidPos: null,
-  battleAnimation: null
-});
-
-
-const multiplayerClient = MultiplayerClient({
-  onConnected: () => {
-    console.log('onConnected');
-  },
-  onDisconnected: () => {
-    console.log('onDisconnected');
-  },
-  onMatchStarted: () => {
-    console.log('onMatchStarted');
-  },
-  onBoardUpdate: () => {
-    // For promotions without attack, sacrifices and position movements
-    // We should update locally and then when we receive the state from
-    // the server we simply update, but rendering should look exactly the same.
-    console.log('onBoardUpdate');
-  }
+  battleAnimation: null,
+  onlineStatus: OnlineStatus.IDLE,
+  onlineMessage: null,
+  pendingOnlineMove: false,
+  pendingPromotionMove: null
 });
 
 
 export class BoardUi extends Component {
-  constructor() {
-    super();
+  constructor(props = {}) {
+    super(props);
     this.state = Object.assign({}, DEFAULT_STATE);
     this.history = new HistoryStack(DEFAULT_STATE);
     this._invalidFeedbackTimer = null;
     this._battleAnimationTimer = null;
-    this.engineClient = EngineClient({
+    this._lastAuthoritativeBoard = null;
+    this._onlineActive = false;
+    this.engineClient = props.engineClient || EngineClient({
       onEngineMove: (...data) => this.onEngineMove(...data)
     });
+    this.multiplayerClient = props.multiplayerClient || null;
   }
 
   componentWillUnmount() {
     this.clearInvalidFeedbackTimer();
     this.clearBattleAnimation();
+    this._disconnectOnline();
+  }
+
+  isOnlineMode() {
+    return this.cpuSide === CpuSide.ONLINE;
+  }
+
+  _getMultiplayerClient() {
+    if (!this.multiplayerClient) {
+      this.multiplayerClient = MultiplayerClient({
+        onConnected: () => this.onOnlineConnected(),
+        onDisconnected: () => this.onOnlineDisconnected(),
+        onConnectError: (message) => this.onOnlineConnectError(message),
+        onMatchStarted: (match) => this.onOnlineMatchStarted(match),
+        onBoardUpdate: (update) => this.onOnlineBoardUpdate(update),
+        onOpponentLeft: (info) => this.onOnlineOpponentLeft(info)
+      });
+    }
+    return this.multiplayerClient;
+  }
+
+  _disconnectOnline() {
+    this._onlineActive = false;
+    if (this.multiplayerClient) {
+      this.multiplayerClient.disconnect();
+    }
+  }
+
+  _formatOnlineResult(gameStatus) {
+    if (gameStatus === GameStatus.DRAW) {
+      return 'Draw!';
+    }
+    if (gameStatus === GameStatus.WHITE_WON) {
+      return this.playerSide === Side.WHITE ? 'You won!' : 'You lost.';
+    }
+    if (gameStatus === GameStatus.BLACK_WON) {
+      return this.playerSide === Side.BLACK ? 'You won!' : 'You lost.';
+    }
+    return '';
+  }
+
+  startOnlineMatchmaking() {
+    this.engineClient.ignoreIncomingMove();
+    this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
+    this._lastAuthoritativeBoard = null;
+    this._onlineActive = true;
+
+    const newBoard = new Board();
+    const initialState = Object.assign({}, DEFAULT_STATE, {
+      board: newBoard,
+      difficulty: this.difficulty,
+      cpuSide: CpuSide.ONLINE,
+      playerSide: Side.WHITE,
+      opponentSide: Side.BLACK,
+      currentSide: Side.WHITE,
+      onlineStatus: OnlineStatus.CONNECTING,
+      onlineMessage: 'Connecting to server...',
+      pendingOnlineMove: false,
+      pendingPromotionMove: null
+    });
+    this.history.reset(initialState);
+    this.updateState(initialState);
+
+    try {
+      this._getMultiplayerClient().connect();
+    } catch (e) {
+      this.updateState({
+        onlineStatus: OnlineStatus.ERROR,
+        onlineMessage: e && e.message ? e.message : 'Unable to connect to matchmaking server.'
+      });
+    }
+  }
+
+  findNewOnlineMatch() {
+    this.startOnlineMatchmaking();
+  }
+
+  leaveOnlineMode() {
+    this.selectCpuSide(CpuSide.BLACK);
+  }
+
+  onOnlineConnected() {
+    if (!this._onlineActive || !this.isOnlineMode() ||
+        this.state.onlineStatus !== OnlineStatus.CONNECTING) {
+      return;
+    }
+    this.updateState({
+      onlineStatus: OnlineStatus.SEARCHING,
+      onlineMessage: 'Searching for opponent...'
+    });
+    this._getMultiplayerClient().findMatch();
+  }
+
+  onOnlineConnectError(message) {
+    if (!this._onlineActive || !this.isOnlineMode()) {
+      return;
+    }
+    this.clearBattleAnimation();
+    this._lastAuthoritativeBoard = null;
+    this.updateState({
+      onlineStatus: OnlineStatus.ERROR,
+      onlineMessage: message || 'Unable to connect to matchmaking server.',
+      pendingOnlineMove: false,
+      pendingPromotionMove: null
+    });
+  }
+
+  onOnlineDisconnected() {
+    if (!this._onlineActive || !this.isOnlineMode()) {
+      return;
+    }
+    if (this.state.onlineStatus === OnlineStatus.OPPONENT_LEFT ||
+        this.state.onlineStatus === OnlineStatus.ERROR ||
+        this.board.gameStatus !== GameStatus.IN_PROGRESS) {
+      return;
+    }
+    this.clearBattleAnimation();
+    this._lastAuthoritativeBoard = null;
+    this.updateState({
+      onlineStatus: OnlineStatus.DISCONNECTED,
+      onlineMessage: 'Disconnected from server.',
+      pendingOnlineMove: false,
+      pendingPromotionMove: null
+    });
+  }
+
+  onOnlineMatchStarted(match) {
+    if (!this._onlineActive || !this.isOnlineMode() ||
+        (this.state.onlineStatus !== OnlineStatus.SEARCHING &&
+         this.state.onlineStatus !== OnlineStatus.CONNECTING)) {
+      return;
+    }
+    const { playerSide } = match || {};
+    if (playerSide !== Side.WHITE && playerSide !== Side.BLACK) {
+      return;
+    }
+    this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
+    this._lastAuthoritativeBoard = null;
+
+    const opponentSide = playerSide === Side.WHITE ? Side.BLACK : Side.WHITE;
+    const nextState = Object.assign({}, DEFAULT_STATE, {
+      board: new Board(),
+      difficulty: this.difficulty,
+      cpuSide: CpuSide.ONLINE,
+      playerSide,
+      opponentSide,
+      currentSide: Side.WHITE,
+      onlineStatus: OnlineStatus.PLAYING,
+      onlineMessage: null,
+      pendingOnlineMove: false,
+      pendingPromotionMove: null
+    });
+    this.history.reset(nextState);
+    this.updateState(nextState);
+  }
+
+  onOnlineBoardUpdate(data) {
+    if (!this._onlineActive || !this.isOnlineMode() ||
+        this.state.onlineStatus !== OnlineStatus.PLAYING ||
+        !data ||
+        !data.board) {
+      return;
+    }
+
+    this.clearInvalidFeedbackTimer();
+    const updatedBoard = Board.fromJson(data.board);
+    const { src = null, dst = null, resign = false, resignedSide = null } = data;
+    const comparisonBoard = this._lastAuthoritativeBoard || this.board;
+    this._lastAuthoritativeBoard = null;
+
+    const onlineMessage = resign
+      ? (resignedSide === this.playerSide ? 'You resigned.' : 'Opponent resigned.')
+      : (updatedBoard.gameStatus !== GameStatus.IN_PROGRESS
+        ? this._formatOnlineResult(updatedBoard.gameStatus)
+        : null);
+
+    const nextState = {
+      board: updatedBoard,
+      selectedPos: null,
+      src,
+      dst,
+      currentSide: updatedBoard.sideToMove,
+      invalidFeedback: null,
+      invalidPos: null,
+      battleAnimation: null,
+      pendingOnlineMove: false,
+      pendingPromotionMove: null,
+      onlineMessage
+    };
+
+    const battle = (!resign && src && dst)
+      ? detectBattle(comparisonBoard, updatedBoard, src, dst)
+      : null;
+
+    if (battle !== null) {
+      this.runBattleAnimation(battle, () => this.updateState(nextState));
+    } else {
+      this.updateState(nextState);
+    }
+  }
+
+  onOnlineOpponentLeft() {
+    if (!this._onlineActive || !this.isOnlineMode() ||
+        this.state.onlineStatus !== OnlineStatus.PLAYING ||
+        this.board.gameStatus !== GameStatus.IN_PROGRESS) {
+      return;
+    }
+    this.clearInvalidFeedbackTimer();
+    this.clearBattleAnimation();
+    this._lastAuthoritativeBoard = null;
+    this.updateState({
+      onlineStatus: OnlineStatus.OPPONENT_LEFT,
+      onlineMessage: 'Opponent disconnected.',
+      pendingOnlineMove: false,
+      pendingPromotionMove: null,
+      selectedPos: null,
+      battleAnimation: null
+    });
   }
 
   get playerSide() {
@@ -228,11 +437,21 @@ export class BoardUi extends Component {
   }
 
   resetState() {
+    if (this.isOnlineMode()) {
+      this.startOnlineMatchmaking();
+      return;
+    }
     this.engineClient.ignoreIncomingMove();
     this._startNewGame(resolveSidesForCpuSide(this.cpuSide));
   }
 
   selectCpuSide(cpuSide) {
+    if (cpuSide === CpuSide.ONLINE) {
+      this.startOnlineMatchmaking();
+      return;
+    }
+    this._disconnectOnline();
+    this._lastAuthoritativeBoard = null;
     const sides = resolveSidesForCpuSide(cpuSide);
     this.engineClient.ignoreIncomingMove();
     if (sides.cpuSide !== CpuSide.NONE) {
@@ -247,6 +466,15 @@ export class BoardUi extends Component {
   }
 
   selectDifficulty(level) {
+    if (this.isOnlineMode()) {
+      const config = getDifficultyConfig(level);
+      this.updateState({ difficulty: config.id });
+      this.engineClient.configure({
+        maxDepth: config.maxDepth,
+        timeLimitMillis: config.timeLimitMillis
+      });
+      return;
+    }
     const config = getDifficultyConfig(level);
     this.updateState({ difficulty: config.id });
     this.engineClient.configure({
@@ -273,6 +501,9 @@ export class BoardUi extends Component {
   }
 
   undoLastMove() {
+    if (this.isOnlineMode()) {
+      return;
+    }
     this.clearInvalidFeedbackTimer();
     this.clearBattleAnimation();
     const cleanCurrentState = Object.assign({}, this.state, {
@@ -312,6 +543,9 @@ export class BoardUi extends Component {
   }
 
   redoLastMove() {
+    if (this.isOnlineMode()) {
+      return;
+    }
     this.clearInvalidFeedbackTimer();
     this.clearBattleAnimation();
     const cleanCurrentState = Object.assign({}, this.state, {
@@ -352,6 +586,13 @@ export class BoardUi extends Component {
   }
 
   clickPiece(position = []) {
+    if (this.isOnlineMode() &&
+      (this.state.onlineStatus !== OnlineStatus.PLAYING ||
+       this.state.pendingOnlineMove ||
+       this.state.pendingPromotionMove !== null)) {
+      return;
+    }
+
     if (this.state.battleAnimation !== null ||
       this.board.pendingPromotion ||
       this.board.gameStatus !== GameStatus.IN_PROGRESS) {
@@ -429,10 +670,57 @@ export class BoardUi extends Component {
 
     this.clearInvalidFeedbackTimer();
 
-    // [pvp] TODO: Instead of this, send the move through the client
-    //             unless there is a pending promotion, then we do it
-    //             locally and once the promotion has been selected,
-    //             we issue the move to the server.
+    if (this.isOnlineMode()) {
+      const srcPiece = prevBoard.getPieceAt(srcPos[0], srcPos[1]);
+      const moveType = srcPiece.computeMoveType(prevBoard, targetPosition[0], targetPosition[1]);
+      this._lastAuthoritativeBoard = prevBoard;
+
+      if (moveType === MoveType.PROMOTION) {
+        this.updateState({
+          board: newBoard,
+          selectedPos: null,
+          src: srcPos,
+          dst: targetPosition,
+          invalidFeedback: null,
+          invalidPos: null,
+          pendingPromotionMove: { src: srcPos, dst: targetPosition }
+        });
+        return;
+      }
+
+      if (moveType === MoveType.PROMOTION_ATTACK) {
+        this.updateState({
+          selectedPos: null,
+          invalidFeedback: null,
+          invalidPos: null,
+          pendingPromotionMove: { src: srcPos, dst: targetPosition }
+        });
+        return;
+      }
+
+      if (moveType === MoveType.ATTACK || moveType === MoveType.EN_PASSANT_ATTACK) {
+        this.updateState({
+          selectedPos: null,
+          invalidFeedback: null,
+          invalidPos: null,
+          pendingOnlineMove: true
+        });
+      } else {
+        this.updateState({
+          board: newBoard,
+          selectedPos: null,
+          src: srcPos,
+          dst: targetPosition,
+          invalidFeedback: null,
+          invalidPos: null,
+          pendingOnlineMove: true
+        });
+      }
+
+      this._getMultiplayerClient().sendMove({ src: srcPos, dst: targetPosition });
+      return;
+    }
+
     const prevStateSnapshot = Object.assign({}, this.state, {
       selectedPos: null,
       invalidFeedback: null,
@@ -523,19 +811,31 @@ export class BoardUi extends Component {
   }
 
   opponentMove(board = this.board, side = this.opponentSide) {
-    if (side === null) {
+    if (side === null || this.isOnlineMode()) {
       return;
     }
-    // [pvp] TODO: Select engine or matchmaking client depending
-    //             on current state.
     this.engineClient.makeMove(board, side);
   }
 
   setPromotion(type = PieceType.ROOK) {
     this.clearInvalidFeedbackTimer();
+    if (this.isOnlineMode()) {
+      if (this.state.onlineStatus !== OnlineStatus.PLAYING ||
+          this.state.pendingOnlineMove ||
+          !this.state.pendingPromotionMove) {
+        return;
+      }
+      const { src, dst } = this.state.pendingPromotionMove;
+      this.updateState({
+        pendingPromotionMove: null,
+        pendingOnlineMove: true,
+        invalidFeedback: null,
+        invalidPos: null
+      });
+      this._getMultiplayerClient().sendMove({ src, dst, promotion: type });
+      return;
+    }
     const promotedBoard = this.board.setPromotion(type);
-    // [pvp] TODO: If we're in PvP mode, we should send the
-    // promotion decision and wait for an update.
     this.history.clearRedo();
     this.updateState({
       board: promotedBoard,
@@ -554,6 +854,15 @@ export class BoardUi extends Component {
       return;
     }
 
+    if (this.isOnlineMode()) {
+      if (this.state.onlineStatus !== OnlineStatus.PLAYING) {
+        return;
+      }
+      this.clearInvalidFeedbackTimer();
+      this._getMultiplayerClient().resign();
+      return;
+    }
+
     this.clearInvalidFeedbackTimer();
     this.clearBattleAnimation();
 
@@ -564,8 +873,6 @@ export class BoardUi extends Component {
 
     this.engineClient.ignoreIncomingMove();
     const newBoard = this.board.copy({ gameStatus: winner });
-    // [pvp] TODO: If we're in PvP mode, we should send a signal
-    // and update the board only if we get a board update back
     this.history.clearRedo();
     this.updateState({
       board: newBoard,
@@ -590,7 +897,11 @@ export class BoardUi extends Component {
       difficulty = DifficultyLevel.HARD,
       invalidFeedback = null,
       invalidPos = null,
-      battleAnimation = null
+      battleAnimation = null,
+      onlineStatus = OnlineStatus.IDLE,
+      onlineMessage = null,
+      pendingOnlineMove = false,
+      pendingPromotionMove = null
     }) {
 
     const isValidMovePositionFn = (x2, y2) => {
@@ -644,12 +955,35 @@ export class BoardUi extends Component {
           invalidPos=${invalidPos}
           battleAnimation=${battleAnimation} />`);
 
-          // [pvp] TODO: The undo button should be disabled or the
-          // undoLastMove method should do nothing when playing against
-          // another person.
+    const isOnline = cpuSide === CpuSide.ONLINE;
     const feedbackBanner = invalidFeedback
       ? html`<div class='invalid-move-banner' role='alert'>${invalidFeedback}</div>`
       : null;
+
+    let onlineStatusBar = null;
+    if (isOnline) {
+      if (onlineStatus === OnlineStatus.OPPONENT_LEFT ||
+          onlineStatus === OnlineStatus.DISCONNECTED ||
+          onlineStatus === OnlineStatus.ERROR ||
+          board.gameStatus !== GameStatus.IN_PROGRESS) {
+        const message = onlineMessage || this._formatOnlineResult(board.gameStatus);
+        onlineStatusBar = html`
+<div class='invalid-move-banner-container'>
+  <div class='invalid-move-banner' role='status'>${message}</div>
+  <button class='btn' type='button' onClick=${() => this.findNewOnlineMatch()}>Find New Match</button>
+  <button class='btn' type='button' onClick=${() => this.leaveOnlineMode()}>Back to Local</button>
+</div>`;
+      } else if (onlineStatus === OnlineStatus.PLAYING) {
+        const sideLabel = playerSide === Side.WHITE ? 'White' : 'Black';
+        const turnLabel = pendingOnlineMove
+          ? 'Sending move...'
+          : (currentSide === playerSide ? 'Your turn' : "Opponent's turn");
+        onlineStatusBar = html`
+<div class='invalid-move-banner-container' role='status'>
+  Playing as ${sideLabel} — ${turnLabel}
+</div>`;
+      }
+    }
 
     let boardUi = html`
 <div class='board-container'>
@@ -658,11 +992,13 @@ export class BoardUi extends Component {
 <div class='invalid-move-banner-container'>
   ${feedbackBanner}
 </div>
+${onlineStatusBar}
 <${BottomToolbar}
     resetGame=${() => this.resetState()}
     undoLastMove=${() => this.undoLastMove()}
     redoLastMove=${() => this.redoLastMove()}
-    canRedo=${this.canRedo}
+    undoDisabled=${isOnline}
+    canRedo=${!isOnline && this.canRedo}
     resignGame=${() => this.resignGame()}
     toggleHelp=${() => this.toggleHelpMessage()}
     cpuSide=${cpuSide}
@@ -671,24 +1007,44 @@ export class BoardUi extends Component {
     onDifficultyChange=${(level) => this.selectDifficulty(level)}
 />`;
 
+    const showPromotion = isOnline
+      ? (onlineStatus === OnlineStatus.PLAYING &&
+          board.gameStatus === GameStatus.IN_PROGRESS &&
+          !pendingOnlineMove &&
+          (board.pendingPromotion || pendingPromotionMove !== null))
+      : board.pendingPromotion;
+
     if (showHelp === true) {
       boardUi = html`
 ${boardUi}
 <${HelpModal} onClick${() => this.toggleHelpMessage()}/>
 `;
+    } else if (isOnline &&
+      (onlineStatus === OnlineStatus.CONNECTING || onlineStatus === OnlineStatus.SEARCHING)) {
+      boardUi = html`
+${boardUi}
+<div class='modal thinking' role='status'>
+  ${onlineMessage || 'Searching for opponent...'}<br/>
+  <button class='btn' type='button' onClick=${() => this.leaveOnlineMode()}>Cancel</button>
+</div>`;
     } else if (board.gameStatus !== GameStatus.IN_PROGRESS) {
       boardUi = html`${boardUi}
 <${GameEndedModal} gameStatus=${board.gameStatus} />`;
-    } else if (board.pendingPromotion) {
+    } else if (showPromotion) {
       boardUi = html`
 ${boardUi}
 <${PromotionUi}
-  side=${this.getNextSide()}
+  side=${isOnline ? playerSide : this.getNextSide()}
   onClick=${(type) => this.setPromotion(type)}
 />`;
-    } else if (currentSide === opponentSide && battleAnimation === null) {
-      // [pvp] TODO: Rename the modal to WaitForMoveModal and parameterize
-      //             the message displayed to the user based on the playing mode.
+    } else if (isOnline &&
+      onlineStatus === OnlineStatus.PLAYING &&
+      currentSide === opponentSide &&
+      battleAnimation === null) {
+      boardUi = html`
+${boardUi}
+<div class='modal thinking' role='status'>Waiting for opponent's move...</div>`;
+    } else if (!isOnline && currentSide === opponentSide && battleAnimation === null) {
       boardUi = html`
 ${boardUi}
 <${EngineThinkingModal} />
