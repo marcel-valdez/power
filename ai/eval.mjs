@@ -434,17 +434,24 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
           continue;
         }
         const target = frontRow[nx];
-        if (target !== null && target !== undefined && target.side !== side) {
-          let odds;
-          if (target.type === PieceType.PAWN) {
-            odds = 1.0;
-          } else if (target.type === PieceType.KING) {
-            odds = winOddsFast(0, target.power);
+        if (target !== null && target !== undefined) {
+          if (target.side === side) {
+            if (target.type !== PieceType.KING) {
+              canPromoQuiet = true;
+              break;
+            }
           } else {
-            odds = winOddsFast(power, target.power);
-          }
-          if (odds > bestPromoAttackOdds) {
-            bestPromoAttackOdds = odds;
+            let odds;
+            if (target.type === PieceType.PAWN) {
+              odds = 1.0;
+            } else if (target.type === PieceType.KING) {
+              odds = winOddsFast(0, target.power);
+            } else {
+              odds = winOddsFast(power, target.power);
+            }
+            if (odds > bestPromoAttackOdds) {
+              bestPromoAttackOdds = odds;
+            }
           }
         }
       }
@@ -725,7 +732,11 @@ const appendActionsForPiece = (board, piece, actions) => {
       if (target !== null && target !== undefined) {
         if (target.side === side) {
           if (target.type !== PieceType.KING) {
-            actions.push({ src: [x, y], dst: [nx, ny1], type: MoveType.SACRIFICE });
+            actions.push({
+              src: [x, y],
+              dst: [nx, ny1],
+              type: ny1 === promoY ? MoveType.PROMOTION : MoveType.SACRIFICE
+            });
           }
         } else {
           actions.push({
@@ -904,7 +915,8 @@ const genPackedActionsStd8x5 = (board, rows, side, outMoves) => {
           if (target !== null && target !== undefined) {
             if (target.side === side) {
               if (target.type !== PieceType.KING) {
-                outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | (ny1 * 5 + nx);
+                const tc = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.SACRIFICE;
+                outMoves[count++] = (tc << 12) | srcShift | (ny1 * 5 + nx);
               }
             } else {
               const tc = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
