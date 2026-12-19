@@ -51,17 +51,58 @@ const splitKey = (key) => {
   return [key[0] >>> 0, key[1] >>> 0];
 };
 
+// TranspositionTable stores a 6-bit depthKey in 0..63 where
+// depthKey = 63 - remainingDepth (clamped to [0, 63]).
+// With this inverted mapping:
+// - slotDepthKey <= queryDepthKey  iff  slotRemainingDepth >= queryRemainingDepth
+// - TT's smaller-depth replacement prefers entries with larger remainingDepth.
+const MAX_TT_DEPTH = 63;
+
+const toDepthKey = (remainingDepth) => {
+  const key = MAX_TT_DEPTH - remainingDepth;
+  if (key < 0) {
+    return 0;
+  }
+  if (key > MAX_TT_DEPTH) {
+    return MAX_TT_DEPTH;
+  }
+  return key;
+};
+
+const fromDepthKey = (depthKey) => MAX_TT_DEPTH - depthKey;
+
+const nowMs = () => performance.now();
+
+const actionsMatch = (a, b) => {
+  return a && b &&
+    a.type === b.type &&
+    a.src[0] === b.src[0] && a.src[1] === b.src[1] &&
+    a.dst[0] === b.dst[0] && a.dst[1] === b.dst[1];
+};
+
 const createSideCacheView = (tt, side) => ({
   get: (key) => {
     const [h1, h2] = splitKey(key);
-    return tt.get(h1, h2, side);
+    const entry = tt.get(h1, h2, side);
+    if (entry === null) {
+      return null;
+    }
+    return {
+      score: entry.score,
+      action: entry.action,
+      depth: entry.depth,
+      remainingDepth: fromDepthKey(entry.depth)
+    };
   },
   set: (key, result) => {
     if (!result) {
       return false;
     }
     const [h1, h2] = splitKey(key);
-    return tt.store(h1, h2, side, result.score, result.action, result.depth);
+    const depthKey = result.remainingDepth !== undefined
+      ? toDepthKey(result.remainingDepth)
+      : result.depth;
+    return tt.store(h1, h2, side, result.score, result.action, depthKey);
   },
   clear: () => tt.clearSide(side),
   totalSize: () => tt.size(side)
@@ -244,21 +285,27 @@ export function Engine({
    * Evaluates multiple boards and returns the one with the best value.
    */
   const computeBestBoard =
-        (boards, state, depth, depthLimit, timeLimit) => {
+        (boards, state, depth, depthLimit, searchCtx) => {
           checkNotNullOrUndefined(boards);
           checkNotNullOrUndefined(state);
           checkNotNullOrUndefined(depth);
 
           if (boards.length === 1) {
-            return doComputeMove(boards[0], state, depth, depthLimit, timeLimit);
+            return doComputeMove(boards[0], state, depth, depthLimit, searchCtx);
           }
 
           const isMax = playingSide === state.curSide;
           let best = doComputeMove(
-            boards[0], state, depth, depthLimit, timeLimit);
+            boards[0], state, depth, depthLimit, searchCtx);
+          if (searchCtx.timedOut || best === null) {
+            return null;
+          }
           for (let i = 1; i < boards.length; i++) {
             const candidate = doComputeMove(
-              boards[i], state, depth, depthLimit, timeLimit);
+              boards[i], state, depth, depthLimit, searchCtx);
+            if (searchCtx.timedOut || candidate === null) {
+              return null;
+            }
             if ((isMax && candidate.score > best.score) ||
                 (!isMax && candidate.score < best.score)) {
               best = candidate;
@@ -302,34 +349,84 @@ export function Engine({
     state = { alpha: -1000, beta: 1000, curSide: playingSide },
     depth = 0) => {
 
-    let timeLimit = 0;
-    let searchBoard = board;
-    if (depth == 0) {
-      this.cacheHits = 0;
-      _tt.nextGeneration();
-      startTime = new Date();
-      timeLimit = startTime + timeLimitMillis;
-      searchBoard = fromBoard(board) || board;
+    const startMs = nowMs();
+    startTime = startMs;
+    const searchBoard = depth === 0 ? (fromBoard(board) || board) : board;
+    const depthLimit = getDepthLimitForBoard(searchBoard);
+    const searchCtx = {
+      deadlineMs: startMs + timeLimitMillis,
+      timedOut: false,
+      nodes: 0,
+      enforceDeadline: true
+    };
+
+    if (depth !== 0) {
+      const result = doComputeMove(
+        searchBoard, state, depth, depthLimit, searchCtx, null);
+      endTime = nowMs();
+      return result;
     }
 
-    const depthLimit = getDepthLimitForBoard(searchBoard);
-    return doComputeMove(searchBoard, state, depth, depthLimit, timeLimit);
+    this.cacheHits = 0;
+    _tt.nextGeneration();
+    const { curSide = playingSide } = state;
+    computeBoardHashParts(searchBoard, _hashBuf);
+    const h1 = _hashBuf[0];
+    const h2 = _hashBuf[1];
+    if (_tt.probe(h1, h2, curSide, toDepthKey(depthLimit), _probeOut, true) &&
+        isCachedActionLegal(searchBoard, _probeOut.action, curSide, depth)) {
+      this.cacheHits++;
+      endTime = nowMs();
+      return {
+        score: _probeOut.score,
+        action: _probeOut.action,
+        depth: 0,
+        remainingDepth: fromDepthKey(_probeOut.depth)
+      };
+    }
+
+    let pvAction = null;
+    let completedResult = null;
+    let firstIterResult = null;
+    for (let iterDepth = 0; iterDepth <= depthLimit; iterDepth++) {
+      if (iterDepth > 0 && nowMs() >= searchCtx.deadlineMs) {
+        break;
+      }
+      searchCtx.timedOut = false;
+      searchCtx.enforceDeadline = iterDepth > 0;
+
+      const iterResult = doComputeMove(
+        searchBoard, state, depth, iterDepth, searchCtx, pvAction);
+      if (iterDepth === 0) {
+        firstIterResult = iterResult;
+      }
+
+      if (searchCtx.timedOut) {
+        break;
+      }
+
+      if (iterResult && iterResult.action !== null) {
+        completedResult = iterResult;
+        pvAction = iterResult.action;
+      } else if (iterDepth === 0) {
+        break;
+      }
+    }
+
+    endTime = nowMs();
+    return completedResult !== null ? completedResult : firstIterResult;
   };
 
-  const now = () => {
-    return new Date();
-  };
+  const doComputeMove = (
+    board, state, depth, depthLimit, searchCtx, pvAction = null) => {
+    if (searchCtx.enforceDeadline &&
+        (++searchCtx.nodes & 511) === 0 &&
+        nowMs() >= searchCtx.deadlineMs) {
+      searchCtx.timedOut = true;
+      return null;
+    }
 
-  const reachedTotalTimeLimit = () => {
-    return ((now() - startTime) >= timeLimitMillis);
-  };
-
-  const doComputeMove = (board, state, depth, depthLimit, branchTimeLimit) => {
-    if (board.gameStatus !== GameStatus.IN_PROGRESS ||
-        depth > depthLimit ||
-        // This check isn't thread-safe
-        now() >= branchTimeLimit ||
-        reachedTotalTimeLimit()) {
+    if (board.gameStatus !== GameStatus.IN_PROGRESS || depth > depthLimit) {
       return {
         score: evaluate(board, playingSide),
         action: null,
@@ -338,47 +435,66 @@ export function Engine({
     }
 
     let { alpha = -1000, beta = 1000, curSide = playingSide } = state;
+    const remainingDepth = depthLimit - depth;
+    const depthKey = toDepthKey(remainingDepth);
     computeBoardHashParts(board, _hashBuf);
     const h1 = _hashBuf[0];
     const h2 = _hashBuf[1];
-    if (_tt.probe(h1, h2, curSide, depth, _probeOut, depth === 0) &&
+    if (_tt.probe(h1, h2, curSide, depthKey, _probeOut, depth === 0) &&
         isCachedActionLegal(board, _probeOut.action, curSide, depth)) {
       this.cacheHits++;
-      if (depth === 0) {
-        endTime = new Date();
-      }
       return {
         score: _probeOut.score,
         action: _probeOut.action,
-        depth: _probeOut.depth
+        depth,
+        remainingDepth: fromDepthKey(_probeOut.depth)
       };
     }
 
     const isMax = curSide === playingSide;
     const isMin = !isMax;
     const validActions = genActions(board, curSide);
+    if (validActions.length === 0) {
+      return {
+        score: evaluate(board, playingSide),
+        action: null,
+        depth,
+        remainingDepth
+      };
+    }
+
     shuffleArray(validActions);
+    if (pvAction && !actionsMatch(validActions[0], pvAction)) {
+      for (let i = 1; i < validActions.length; i++) {
+        if (actionsMatch(validActions[i], pvAction)) {
+          const tmp = validActions[0];
+          validActions[0] = validActions[i];
+          validActions[i] = tmp;
+          break;
+        }
+      }
+    }
+
     let bestScore = isMax ? -1000 : 1000;
     let bestAction = null;
-    for(let i = 0; i < validActions.length; i++) {
+    for (let i = 0; i < validActions.length; i++) {
       const possibilities =
             computePossibleBoards(board, validActions[i]);
       const nextState = { alpha, beta, curSide: nextSide(curSide) };
-      let actionTimeLimit = branchTimeLimit;
-      if (depth === 0) {
-        actionTimeLimit = now() + (branchTimeLimit / validActions.length);
-      }
 
       let score = 0;
       for (let j = 0; j < possibilities.length; j++) {
         const { boards, odds } = possibilities[j];
-        const { score: possibleScore } = computeBestBoard(
+        const bestBoardResult = computeBestBoard(
           boards,
           nextState,
           depth + 1,
           depthLimit,
-          actionTimeLimit);
-        score += possibleScore * odds;
+          searchCtx);
+        if (searchCtx.timedOut || bestBoardResult === null) {
+          return null;
+        }
+        score += bestBoardResult.score * odds;
       }
 
       if (isMax && bestScore < score) {
@@ -398,11 +514,12 @@ export function Engine({
       }
     }
 
-    const result = { score: bestScore, action: bestAction, depth };
-    _tt.store(h1, h2, curSide, bestScore, bestAction, depth);
-    if (depth === 0) {
-      endTime = new Date();
+    if (searchCtx.timedOut) {
+      return null;
     }
+
+    const result = { score: bestScore, action: bestAction, depth, remainingDepth };
+    _tt.store(h1, h2, curSide, bestScore, bestAction, depthKey);
     return result;
   };
 
