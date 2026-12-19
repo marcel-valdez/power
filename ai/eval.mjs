@@ -101,31 +101,35 @@ const getRookMovementMultiplier = (board, rook) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(rook);
 
-  const rookActions = genActionsForPiece(board, rook);
-  const actionsCount = rookActions.length;
-  const usefulAttackCount = rookActions.filter(
-    action => action.type === MoveType.ATTACK)
-    .map(({dst}) => dst)
-    .map(([x,y]) => {
-      const defender = board.getPieceAt(x, y);
+  const {x, y} = rook;
+  const isWhite = rook.side === Side.WHITE;
+  const pieceMoves = PIECE_MOVES[rook.type];
+  let actionsCount = 0;
+  let usefulAttackCount = 0;
+
+  for (let i = 0; i < pieceMoves.length; i++) {
+    const move = pieceMoves[i];
+    const x2 = x + move[0];
+    const y2 = y + (isWhite ? -move[1] : move[1]);
+    const type = rook.computeMoveType(board, x2, y2);
+    if (type === MoveType.INVALID) {
+      continue;
+    }
+
+    actionsCount++;
+    if (type === MoveType.ATTACK) {
+      const defender = board.getPieceAt(x2, y2);
       if (defender.type === PieceType.KING) {
-        return 4;
-      }
-
-      if (defender.type === PieceType.ROOK &&
+        usefulAttackCount += 4;
+      } else if (defender.type === PieceType.ROOK &&
           defender.power < rook.power) {
-        return (rook.power - defender.power) * 2;
-      }
-
-      if (defender.type === PieceType.KNIGHT &&
+        usefulAttackCount += (rook.power - defender.power) * 2;
+      } else if (defender.type === PieceType.KNIGHT &&
           defender.power < rook.power) {
-        return rook.power - defender.power;
+        usefulAttackCount += rook.power - defender.power;
       }
-
-      return 0;
-    })
-    .reduce((a, b) => a + b, 0);
-
+    }
+  }
 
   return (actionsCount + usefulAttackCount / 20.0) / 2.0;
 };
@@ -144,34 +148,37 @@ const getKnightMovementMultiplier = (board, knight) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(knight);
 
-  const actions = genActionsForPiece(board, knight);
-  const moveCount = actions.length;
-  const usefulAttackCount = actions
-    .filter((action) => action.type === MoveType.ATTACK)
-    .map(({dst}) => dst)
-    .map(([x,y]) => {
-      const defender = board.getPieceAt(x,y);
+  const {x, y} = knight;
+  const isWhite = knight.side === Side.WHITE;
+  const pieceMoves = PIECE_MOVES[knight.type];
+  let moveCount = 0;
+  let usefulAttackCount = 0;
+
+  for (let i = 0; i < pieceMoves.length; i++) {
+    const move = pieceMoves[i];
+    const x2 = x + move[0];
+    const y2 = y + (isWhite ? -move[1] : move[1]);
+    const type = knight.computeMoveType(board, x2, y2);
+    if (type === MoveType.INVALID) {
+      continue;
+    }
+
+    moveCount++;
+    if (type === MoveType.ATTACK) {
+      const defender = board.getPieceAt(x2, y2);
       if (defender.type === PieceType.ROOK) {
-        return 2 + (Math.max(0, knight.power - defender.power) * 3);
-      }
-
-      if (defender.type === PieceType.KING) {
-        return 4;
-      }
-
-      if (defender.type === PieceType.KNIGHT &&
+        usefulAttackCount += 2 + (Math.max(0, knight.power - defender.power) * 3);
+      } else if (defender.type === PieceType.KING) {
+        usefulAttackCount += 4;
+      } else if (defender.type === PieceType.KNIGHT &&
           defender.power < knight.power) {
-        return (knight.power - defender.power) * 2;
-      }
-
-      if (defender.type === PieceType.PAWN &&
+        usefulAttackCount += (knight.power - defender.power) * 2;
+      } else if (defender.type === PieceType.PAWN &&
           defender.power < knight.power) {
-        return knight.power - defender.power;
+        usefulAttackCount += knight.power - defender.power;
       }
-
-      return 0;
-    })
-    .reduce((a, b) => a + b, 0);
+    }
+  }
 
   return ((moveCount + usefulAttackCount) / 20.0) / 2.0;
 };
@@ -373,32 +380,42 @@ const gameEndedValue = (gameStatus, side) => {
   }
 };
 
-const genActionsForPiece = (board, piece) => {
+const appendActionsForPiece = (board, piece, actions) => {
   const {x, y} = piece;
+  const isWhite = piece.side === Side.WHITE;
   const pieceMoves = PIECE_MOVES[piece.type];
-  return pieceMoves
-    .map(([dx,dy]) => [
-      dx,
-      piece.side === Side.WHITE ? -dy : dy
-    ])
-    .map(([dx,dy]) => [x+dx, y+dy])
-    .map(([x2, y2]) => ({
-      src: [x, y],
-      dst: [x2, y2],
-      type: piece.computeMoveType(board, x2, y2)
-    }))
-    .filter((action) => action.type !== MoveType.INVALID);
+  for (let i = 0; i < pieceMoves.length; i++) {
+    const move = pieceMoves[i];
+    const x2 = x + move[0];
+    const y2 = y + (isWhite ? -move[1] : move[1]);
+    const type = piece.computeMoveType(board, x2, y2);
+    if (type !== MoveType.INVALID) {
+      actions.push({
+        src: [x, y],
+        dst: [x2, y2],
+        type
+      });
+    }
+  }
 };
 
 export const genActions = (board, side) => {
-  const sidePieces = board.getRows()
-    .flat(2)
-    .filter((piece) => piece !== null)
-    .filter((piece) => piece.side === side);
-
-  return sidePieces.map(
-    (piece) => genActionsForPiece(board, piece))
-    .flat(1);
+  const actions = [];
+  const rows = board.getRows();
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (Array.isArray(row)) {
+      for (let c = 0; c < row.length; c++) {
+        const piece = row[c];
+        if (piece !== null && piece !== undefined && piece.side === side) {
+          appendActionsForPiece(board, piece, actions);
+        }
+      }
+    } else if (row !== null && row !== undefined && row.side === side) {
+      appendActionsForPiece(board, row, actions);
+    }
+  }
+  return actions;
 };
 
 export const evaluate = (board, side) => {
@@ -409,11 +426,21 @@ export const evaluate = (board, side) => {
     return gameEndedValue(board.gameStatus, side);
   }
 
-  const boardValue = board.getRows()
-    .flat(2)
-    .filter(utils.isNotNullOrUndefined)
-    .map((piece) => getValueForPiece(board, side, piece))
-    .reduce((a, b) => a + b, 0);
+  let boardValue = 0;
+  const rows = board.getRows();
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (Array.isArray(row)) {
+      for (let c = 0; c < row.length; c++) {
+        const piece = row[c];
+        if (piece !== null && piece !== undefined) {
+          boardValue += getValueForPiece(board, side, piece);
+        }
+      }
+    } else if (row !== null && row !== undefined) {
+      boardValue += getValueForPiece(board, side, row);
+    }
+  }
 
   return roundToMillis(boardValue);
 };
