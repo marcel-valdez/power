@@ -12,6 +12,7 @@ export class RowUi extends Component {
       selectedPos = [],
       markedSrc = [],
       markedDst = [],
+      invalidPos = [],
       onClickPiece = (pos = []) => {},
       isValidMovePositionFn = (x, y) => false,
       oddsForPieceFn = (x, y) => 0.0
@@ -21,6 +22,7 @@ export class RowUi extends Component {
     const [selX = -1, selY = -1] = selectedPos || [];
     const [srcX = -1, srcY = -1] = markedSrc || [];
     const [dstX = -1, dstY = -1] = markedDst || [];
+    const [invX = -1, invY = -1] = invalidPos || [];
     const pieces = row.map((piece = null, x = 0) => html`<${CellUi}
     x=${x}
     y=${y}
@@ -28,6 +30,7 @@ export class RowUi extends Component {
     isSelected=${x === selX && y === selY}
     isSrcPiece=${x === srcX && y === srcY}
     isDstPiece=${x === dstX && y === dstY}
+    isInvalidTarget=${x === invX && y === invY}
     onClick=${() => onClickPiece([x, y])}
     isValidMovePosition=${isValidMovePositionFn(x, y)}
     oddsForPiece=${oddsForPieceFn(x, y)}

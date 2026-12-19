@@ -17,9 +17,15 @@ import { HelpModal } from '../ui/helpModal.mjs';
 import utils from '../core/utils.mjs';
 import { BottomToolbar } from './bottomToolbar.mjs';
 import { HistoryStack } from '../ui/historyStack.mjs';
+import {
+  getInvalidMoveReason,
+  getInvalidSelectionReason
+} from '../ui/invalidMoveFeedback.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
 
+
+const INVALID_FEEDBACK_DURATION_MS = 2500;
 
 const DEFAULT_STATE = Object.freeze({
   board: new Board(),
@@ -29,7 +35,9 @@ const DEFAULT_STATE = Object.freeze({
   showHelp: false,
   currentSide: Side.WHITE,
   playerSide: Side.WHITE,
-  opponentSide: Side.BLACK
+  opponentSide: Side.BLACK,
+  invalidFeedback: null,
+  invalidPos: null
 });
 
 
@@ -57,9 +65,14 @@ export class BoardUi extends Component {
     super();
     this.state = Object.assign({}, DEFAULT_STATE);
     this.history = new HistoryStack(DEFAULT_STATE);
+    this._invalidFeedbackTimer = null;
     this.engineClient = EngineClient({
       onEngineMove: (...data) => this.onEngineMove(...data)
     });
+  }
+
+  componentWillUnmount() {
+    this.clearInvalidFeedbackTimer();
   }
 
   get playerSide() {
@@ -115,7 +128,37 @@ export class BoardUi extends Component {
       Object.assign({}, this.state, update));
   }
 
+  clearInvalidFeedbackTimer() {
+    if (this._invalidFeedbackTimer !== null) {
+      clearTimeout(this._invalidFeedbackTimer);
+      this._invalidFeedbackTimer = null;
+    }
+  }
+
+  clearInvalidFeedback() {
+    this.clearInvalidFeedbackTimer();
+    if (this.state.invalidFeedback !== null || this.state.invalidPos !== null) {
+      this.updateState({ invalidFeedback: null, invalidPos: null });
+    }
+  }
+
+  showInvalidFeedback(message, pos) {
+    this.clearInvalidFeedbackTimer();
+    this.updateState({
+      invalidFeedback: message,
+      invalidPos: pos
+    });
+    this._invalidFeedbackTimer = setTimeout(() => {
+      this._invalidFeedbackTimer = null;
+      this.updateState({
+        invalidFeedback: null,
+        invalidPos: null
+      });
+    }, INVALID_FEEDBACK_DURATION_MS);
+  }
+
   resetState() {
+    this.clearInvalidFeedbackTimer();
     this.history.reset(DEFAULT_STATE);
     this.updateState(DEFAULT_STATE);
   }
@@ -131,30 +174,49 @@ export class BoardUi extends Component {
   }
 
   undoLastMove() {
+    this.clearInvalidFeedbackTimer();
+    const cleanCurrentState = Object.assign({}, this.state, {
+      invalidFeedback: null,
+      invalidPos: null
+    });
     const oldState = this.history.undo(
-      this.state,
+      cleanCurrentState,
       (state) => this._isOpponentTurn(state)
     );
     if (oldState === null) {
       utils.log('No more moves to undo.');
+      this.clearInvalidFeedback();
       return;
     }
 
     this.engineClient.ignoreIncomingMove();
-    this.setState(oldState);
+    this.setState(Object.assign({}, oldState, {
+      invalidFeedback: null,
+      invalidPos: null
+    }));
   }
 
   redoLastMove() {
-    const restored = this.history.redo(this.state);
+    this.clearInvalidFeedbackTimer();
+    const cleanCurrentState = Object.assign({}, this.state, {
+      invalidFeedback: null,
+      invalidPos: null
+    });
+    const restored = this.history.redo(cleanCurrentState);
     if (restored === null) {
       utils.log('No more moves to redo.');
+      this.clearInvalidFeedback();
       return;
     }
 
     this.engineClient.ignoreIncomingMove();
-    this.setState(restored);
-    if (this._isOpponentTurn(restored)) {
-      this.opponentMove(restored.board, this.opponentSide);
+    const nextState = Object.assign({}, restored, {
+      invalidFeedback: null,
+      invalidPos: null
+    });
+    this.setState(nextState);
+    if (this._isOpponentTurn(nextState)) {
+      this.opponentMove(nextState.board, this.opponentSide);
     }
   }
 
@@ -188,25 +250,54 @@ export class BoardUi extends Component {
     if (this.board.containsPieceAt(x, y)) {
       const selPiece = this.board.getPieceAt(x, y);
       if (selPiece.side === this.currentSide) {
-        this.updateState({ selectedPos });
-      } // else wrong piece color clicked
-    } // else the user clicked on an empty square
+        this.clearInvalidFeedbackTimer();
+        this.updateState({
+          selectedPos,
+          invalidFeedback: null,
+          invalidPos: null
+        });
+      } else {
+        const reason = getInvalidSelectionReason(
+          this.board,
+          selectedPos,
+          this.currentSide
+        );
+        if (reason !== null) {
+          this.showInvalidFeedback(reason, selectedPos);
+        }
+      }
+    } else {
+      this.clearInvalidFeedback();
+    }
   }
 
   movePiece(targetPosition = []) {
     if (targetPosition[0] === this.selectedPos[0] &&
       targetPosition[1] === this.selectedPos[1]) {
       // They clicked the same square, let's unselect the piece.
-      this.updateState({ selectedPos: null });
+      this.clearInvalidFeedbackTimer();
+      this.updateState({
+        selectedPos: null,
+        invalidFeedback: null,
+        invalidPos: null
+      });
       return;
     }
 
     const newBoard = this.board.makeMove(this.selectedPos, targetPosition);
     if (newBoard === this.board) {
       // the board did not change, this means the destination move
-      // is invalid, do nothing.
+      // is invalid, provide user feedback.
+      const reason = getInvalidMoveReason(
+        this.board,
+        this.selectedPos,
+        targetPosition
+      ) || 'Invalid move.';
+      this.showInvalidFeedback(reason, targetPosition);
       return;
     }
+
+    this.clearInvalidFeedbackTimer();
 
     // [pvp] TODO: Instead of this, send the move through the client
     //             unless there is a pending promotion, then we do it
@@ -217,11 +308,15 @@ export class BoardUi extends Component {
       selectedPos: null,
       src: this.selectedPos,
       dst: targetPosition,
-      currentSide: this.getNextSide()
+      currentSide: this.getNextSide(),
+      invalidFeedback: null,
+      invalidPos: null
     };
 
     this.pushState(Object.assign({}, this.state, {
-      selectedPos: null
+      selectedPos: null,
+      invalidFeedback: null,
+      invalidPos: null
     }));
     this.updateState(newState);
     if (newBoard.gameStatus === GameStatus.IN_PROGRESS &&
@@ -252,13 +347,19 @@ export class BoardUi extends Component {
    * @param move The move the opponent did. { [x1, y1], [x2, y2] }
    */
   onOpponentMove(newBoard, { src, dst }) {
-    this.pushState(this.state);
+    this.clearInvalidFeedbackTimer();
+    this.pushState(Object.assign({}, this.state, {
+      invalidFeedback: null,
+      invalidPos: null
+    }));
     this.updateState({
       board: newBoard,
       selectedPos: null,
       src: src,
       dst: dst,
-      currentSide: this.playerSide
+      currentSide: this.playerSide,
+      invalidFeedback: null,
+      invalidPos: null
     });
   }
 
@@ -269,11 +370,16 @@ export class BoardUi extends Component {
   }
 
   setPromotion(type = PieceType.ROOK) {
+    this.clearInvalidFeedbackTimer();
     const promotedBoard = this.board.setPromotion(type);
     // [pvp] TODO: If we're in PvP mode, we should send the
     // promotion decision and wait for an update.
     this.history.clearRedo();
-    this.updateState({ board: promotedBoard });
+    this.updateState({
+      board: promotedBoard,
+      invalidFeedback: null,
+      invalidPos: null
+    });
     this.opponentMove(promotedBoard, this.opponentSide);
   }
 
@@ -282,6 +388,7 @@ export class BoardUi extends Component {
   }
 
   resignGame() {
+    this.clearInvalidFeedbackTimer();
     const winner = this.opponentSide == Side.WHITE ?
       GameStatus.WHITE_WON : GameStatus.BLACK_WON;
 
@@ -289,7 +396,11 @@ export class BoardUi extends Component {
     // [pvp] TODO: If we're in PvP mode, we should send a signal
     // and update the board only if we get a board update back
     this.history.clearRedo();
-    this.updateState({ board: newBoard });
+    this.updateState({
+      board: newBoard,
+      invalidFeedback: null,
+      invalidPos: null
+    });
   }
 
   render(
@@ -302,7 +413,9 @@ export class BoardUi extends Component {
       currentSide = Side.WHITE,
       showHelp = false,
       playerSide = Side.WHITE,
-      opponentSide = Side.BLACK
+      opponentSide = Side.BLACK,
+      invalidFeedback = null,
+      invalidPos = null
     }) {
 
     const isValidMovePositionFn = (x2, y2) => {
@@ -349,14 +462,22 @@ export class BoardUi extends Component {
           oddsForPieceFn=${oddsForPieceFn}
           selectedPos=${selectedPos}
           markedSrc=${src}
-          markedDst=${dst} />`);
+          markedDst=${dst}
+          invalidPos=${invalidPos} />`);
 
           // [pvp] TODO: The undo button should be disabled or the
           // undoLastMove method should do nothing when playing against
           // another person.
+    const feedbackBanner = invalidFeedback
+      ? html`<div class='invalid-move-banner' role='alert'>${invalidFeedback}</div>`
+      : null;
+
     let boardUi = html`
 <div class='board-container'>
   <table class='power-table'>${rows}</table>
+</div>
+<div class='invalid-move-banner-container'>
+  ${feedbackBanner}
 </div>
 <${BottomToolbar}
     resetGame=${() => this.resetState()}

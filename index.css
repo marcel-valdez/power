@@ -84,6 +84,43 @@ h1, h2, h3 {
   border-color: green;
 }
 
+.power-table > .power-row > .square.invalid-move {
+  border-color: crimson;
+  background-color: rgba(220, 20, 60, 0.25);
+  animation: invalid-move-shake 0.35s ease-in-out;
+}
+
+.power-table > .power-row > .square.black-square.invalid-move {
+  background-color: rgba(220, 20, 60, 0.4);
+}
+
+@keyframes invalid-move-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-4px); }
+  40% { transform: translateX(4px); }
+  60% { transform: translateX(-3px); }
+  80% { transform: translateX(3px); }
+}
+
+.invalid-move-banner-container {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 36px;
+  margin-top: 8px;
+}
+
+.invalid-move-banner {
+  background-color: #fdecea;
+  color: #8a1c1c;
+  border: 1px solid #f5c2c0;
+  border-radius: 4px;
+  padding: 6px 14px;
+  font-size: 0.95em;
+  text-align: center;
+  pointer-events: none;
+}
+
 .power-table > .power-row > .square > .piece-power-container {
   position: relative;
   width: 0;

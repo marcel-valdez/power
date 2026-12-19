@@ -125,6 +125,14 @@ export class CellUi extends Component {
     }
   }
 
+  getHtmlClassForInvalidTarget(isInvalidTarget = false) {
+    if (isInvalidTarget) {
+      return 'invalid-move';
+    } else {
+      return '';
+    }
+  }
+
   getTooltipHtmlContent(oddsForPiece = 0.0) {
     if (oddsForPiece <= 0.0) {
       return '';
@@ -147,6 +155,7 @@ ${oddsForPiece*100}% odds of defeating this piece.
       isSrcPiece = false,
       isDstPiece = false,
       isSelected = false,
+      isInvalidTarget = false,
       isValidMovePosition = false,
       oddsForPiece = 0.0
     },
@@ -159,7 +168,8 @@ ${oddsForPiece*100}% odds of defeating this piece.
         ' ' + this.getHtmlClassForSelection(isSelected) +
         ' ' + this.getHtmlClassForPosition(x, y) +
         ' ' + this.getHtmlClassForPiece(piece) +
-        ' ' + this.getHtmlClassForMoveValidity(isValidMovePosition);
+        ' ' + this.getHtmlClassForMoveValidity(isValidMovePosition) +
+        ' ' + this.getHtmlClassForInvalidTarget(isInvalidTarget);
 
     const htmlContent = stdHtmlContent;
     return html`<td
