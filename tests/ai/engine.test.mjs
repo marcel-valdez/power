@@ -5,10 +5,20 @@ import {Board} from '../../core/board.mjs';
 import {Side, MoveType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
 import {Engine} from '../../ai/engine.mjs';
+import {genActions} from '../../ai/eval.mjs';
 import {computeBoardHash} from '../../ai/boardHash.mjs';
 import {
   blkPawn, blkKnight, blkRook, whtPawn, whtKing, blkKing
 } from '../../tests/power_test_utils.mjs';
+
+const isLegalAction = (board, side, action) => {
+  if (!action) return false;
+  return genActions(board, side).some((a) =>
+    a.type === action.type &&
+    a.src[0] === action.src[0] && a.src[1] === action.src[1] &&
+    a.dst[0] === action.dst[0] && a.dst[1] === action.dst[1]
+  );
+};
 
 
 addTest('Engine.computeMove: first move', () => {
@@ -166,4 +176,117 @@ addTest('Engine.computeMove: makes obvious moves.', () => {
 
     assert.equals(passCount > 5, true, 'Engine behaving too erratically');
   });
+});
+
+addTest('Engine.computeMove: respects tight time limit with iterative deepening.', () => {
+  const board = new Board();
+  const engine = new Engine({
+    maxDepth: 6,
+    playingSide: Side.WHITE,
+    timeLimitMillis: 50
+  });
+  utils.disableLogging();
+  const startMs = performance.now();
+  const result = engine.computeMove(board);
+  const elapsedMs = performance.now() - startMs;
+  const legal = isLegalAction(board, Side.WHITE, result && result.action);
+  utils.enableLogging();
+
+  assert.notNull(result);
+  assert.notNull(result.action);
+  assert.equals(legal, true);
+  assert.equals(elapsedMs < 500, true, `Expected elapsedMs < 500, got ${elapsedMs}`);
+  assert.equals(engine.lastDuration() >= 0, true);
+});
+
+addTest('Engine.computeMove: non-zero initial depth does not exit immediately.', () => {
+  const board = new Board();
+  const engine = new Engine({
+    maxDepth: 2,
+    playingSide: Side.WHITE,
+    timeLimitMillis: 5000
+  });
+  utils.disableLogging();
+  const result = engine.computeMove(
+    board,
+    { alpha: -1000, beta: 1000, curSide: Side.WHITE },
+    1);
+  const legal = isLegalAction(board, Side.WHITE, result && result.action);
+  utils.enableLogging();
+
+  assert.notNull(result);
+  assert.notNull(result.action);
+  assert.equals(result.depth, 1);
+  assert.equals(legal, true);
+});
+
+addTest('Engine.computeMove: timeout does not poison cache.', () => {
+  const board = new Board();
+  const timedEngine = new Engine({
+    maxDepth: 6,
+    playingSide: Side.WHITE,
+    timeLimitMillis: 15
+  });
+  utils.disableLogging();
+  const timedResult = timedEngine.computeMove(board);
+  utils.enableLogging();
+
+  assert.notNull(timedResult);
+  assert.notNull(timedResult.action);
+  assert.equals(timedResult.remainingDepth < 6, true);
+
+  const cachedRoot = timedEngine.whiteCache.get(computeBoardHash(board));
+  assert.notNull(cachedRoot);
+  assert.equals(cachedRoot.score, timedResult.score);
+  assert.deepEquals(cachedRoot.action, timedResult.action);
+  assert.equals(cachedRoot.remainingDepth, timedResult.remainingDepth);
+  assert.equals(cachedRoot.remainingDepth < 6, true);
+
+  const fullEngine = new Engine({
+    maxDepth: 3,
+    playingSide: Side.WHITE,
+    timeLimitMillis: 30000
+  });
+  utils.disableLogging();
+  const fullResult = fullEngine.computeMove(board);
+  utils.enableLogging();
+
+  assert.notNull(fullResult);
+  assert.notNull(fullResult.action);
+  assert.equals(fullResult.remainingDepth >= 3, true);
+});
+
+addTest('Engine.computeMove: enforces remainingDepth on TT cache hits.', () => {
+  const board = new Board();
+  const hash = computeBoardHash(board);
+  const legalAction = genActions(board, Side.WHITE)[0];
+  const engine = new Engine({ maxDepth: 1, playingSide: Side.WHITE });
+
+  // Cached with remainingDepth 0: iterDepth 0 may reuse it, but it must NOT satisfy depthLimit 1.
+  engine.whiteCache.set(hash, {
+    score: 123,
+    action: legalAction,
+    remainingDepth: 0
+  });
+  utils.disableLogging();
+  const missResult = engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(engine.cacheHits, 1);
+  assert.notEquals(missResult.score, 123);
+  assert.equals(missResult.remainingDepth, 1);
+
+  // Cached with remainingDepth 1: MUST satisfy a depthLimit 1 query.
+  engine.whiteCache.clear();
+  engine.whiteCache.set(hash, {
+    score: 456,
+    action: legalAction,
+    remainingDepth: 1
+  });
+  utils.disableLogging();
+  const hitResult = engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(engine.cacheHits, 1);
+  assert.equals(hitResult.score, 456);
+  assert.deepEquals(hitResult.action, legalAction);
+  assert.equals(hitResult.remainingDepth, 1);
 });
