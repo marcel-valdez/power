@@ -20,8 +20,12 @@ import {
   playPair,
   FORFEIT_REASONS as REFEREE_FORFEIT_REASONS,
 } from './arena/referee.mjs';
+import { WARMUP_POSITION, PERF_POSITIONS } from './arena/perfPositions.mjs';
+import { runPerfSuite } from './arena/perfSuite.mjs';
 import { Board } from '../../core/board.mjs';
-import { GameStatus, PieceType, Side } from '../../core/power.common.mjs';
+import { GameStatus, MoveType, PieceType, Side } from '../../core/power.common.mjs';
+import { genActions } from '../../ai/eval.mjs';
+import utils from '../../core/utils.mjs';
 import { Rook } from '../../core/rook.mjs';
 import { King } from '../../core/king.mjs';
 import {
@@ -1312,4 +1316,558 @@ addTest('playPair runs whiteGame and blackGame sequentially and computes candida
   assert.equals(tracker.events[3].type, 'stop');
   assert.equals(tracker.events[4].type, 'start');
   assert.equals(tracker.events[5].type, 'start');
+});
+
+function withQuietUtils(fn) {
+  const origWarn = utils.warn;
+  const origInfo = utils.info;
+  utils.warn = () => {};
+  utils.info = () => {};
+  try {
+    return fn();
+  } finally {
+    utils.warn = origWarn;
+    utils.info = origInfo;
+  }
+}
+
+function getAllPieces(board) {
+  return board.getRows().flat(2).filter((p) => p !== null);
+}
+
+addTest('perfPositions provides 12 distinct valid scored positions and 1 distinct warmup position', () => {
+  assert.equals(Array.isArray(PERF_POSITIONS), true);
+  assert.equals(PERF_POSITIONS.length, 12);
+
+  const allEntries = [WARMUP_POSITION, ...PERF_POSITIONS];
+  const ids = new Set();
+  const canonicalKeys = new Set();
+
+  for (const entry of allEntries) {
+    assert.equals(typeof entry.id, 'string');
+    assert.equals(entry.id.length > 0, true);
+    assert.equals(ids.has(entry.id), false, `duplicate id: ${entry.id}`);
+    ids.add(entry.id);
+
+    assert.equals(typeof entry.label, 'string');
+    assert.equals(entry.label.length > 0, true);
+    assert.equals(typeof entry.boardJson, 'object');
+
+    const board = Board.fromJson(entry.boardJson);
+    const rows = board.getRows();
+    assert.equals(rows.length, 8, `${entry.id} rows`);
+    for (const row of rows) {
+      assert.equals(row.length, 5, `${entry.id} cols`);
+    }
+    assert.equals(board.gameStatus, GameStatus.IN_PROGRESS, `${entry.id} IN_PROGRESS`);
+
+    const pieces = getAllPieces(board);
+    const whiteKings = pieces.filter((p) => p.type === PieceType.KING && p.side === Side.WHITE);
+    const blackKings = pieces.filter((p) => p.type === PieceType.KING && p.side === Side.BLACK);
+    assert.equals(whiteKings.length, 1, `${entry.id} white king count`);
+    assert.equals(blackKings.length, 1, `${entry.id} black king count`);
+
+    const key = canonicalBoardKey(board, Side.WHITE);
+    assert.equals(canonicalKeys.has(key), false, `duplicate board state: ${entry.id}`);
+    canonicalKeys.add(key);
+
+    const whiteActions = withQuietUtils(() => genActions(board, Side.WHITE));
+    const blackActions = withQuietUtils(() => genActions(board, Side.BLACK));
+    assert.equals(whiteActions.length > 0, true, `${entry.id} white legal actions`);
+    assert.equals(blackActions.length > 0, true, `${entry.id} black legal actions`);
+  }
+
+  // Spot-check key benchmark characteristics across the 12 scored positions.
+  const enPassantBoard = Board.fromJson(PERF_POSITIONS[2].boardJson);
+  assert.equals(enPassantBoard.enPassant !== null, true, 'pos 3 has enPassant');
+  const epActions = withQuietUtils(() => [
+    ...genActions(enPassantBoard, Side.WHITE),
+    ...genActions(enPassantBoard, Side.BLACK),
+  ]);
+  assert.equals(
+    epActions.some((a) => a.type === MoveType.EN_PASSANT_ATTACK),
+    true,
+    'pos 3 exposes EN_PASSANT_ATTACK'
+  );
+
+  const knightBoard = Board.fromJson(PERF_POSITIONS[3].boardJson);
+  const knightActions = withQuietUtils(() => [
+    ...genActions(knightBoard, Side.WHITE),
+    ...genActions(knightBoard, Side.BLACK),
+  ]);
+  assert.equals(
+    knightActions.some((a) => a.type === MoveType.SACRIFICE),
+    true,
+    'pos 4 exposes sacrifice move'
+  );
+
+  const castleBoard = Board.fromJson(PERF_POSITIONS[4].boardJson);
+  const castleActions = withQuietUtils(() => [
+    ...genActions(castleBoard, Side.WHITE),
+    ...genActions(castleBoard, Side.BLACK),
+  ]);
+  assert.equals(
+    castleActions.some((a) => a.type === MoveType.CASTLE),
+    true,
+    'pos 5 exposes CASTLE'
+  );
+
+  const powerPieces = getAllPieces(Board.fromJson(PERF_POSITIONS[5].boardJson));
+  assert.equals(powerPieces.some((p) => p.power === -1), true, 'pos 6 has power -1');
+  assert.equals(powerPieces.some((p) => p.power === -2), true, 'pos 6 has power -2');
+  assert.equals(powerPieces.some((p) => p.power === 1), true, 'pos 6 has power +1');
+
+  const promoBoard = Board.fromJson(PERF_POSITIONS[8].boardJson);
+  const whitePromo = withQuietUtils(() => genActions(promoBoard, Side.WHITE));
+  const blackPromo = withQuietUtils(() => genActions(promoBoard, Side.BLACK));
+  assert.equals(
+    whitePromo.some((a) => a.type === MoveType.PROMOTION || a.type === MoveType.PROMOTION_ATTACK),
+    true,
+    'pos 9 white promotion'
+  );
+  assert.equals(
+    blackPromo.some((a) => a.type === MoveType.PROMOTION || a.type === MoveType.PROMOTION_ATTACK),
+    true,
+    'pos 9 black promotion'
+  );
+
+  assert.equals(getAllPieces(Board.fromJson(PERF_POSITIONS[9].boardJson)).length, 11, 'pos 10 count');
+  assert.equals(getAllPieces(Board.fromJson(PERF_POSITIONS[10].boardJson)).length, 8, 'pos 11 count');
+  assert.equals(getAllPieces(Board.fromJson(PERF_POSITIONS[11].boardJson)).length, 5, 'pos 12 count');
+});
+
+function makeValidMoveFor(boardJson, side) {
+  const board = Board.fromJson(boardJson);
+  const actions = withQuietUtils(() => genActions(board, side));
+  return { src: actions[0].src, dst: actions[0].dst };
+}
+
+addTest('runPerfSuite runs sequentially with warmup excluded, computes trial medians, geo-mean ratios, and peakRssRatio', async () => {
+  const posA = PERF_POSITIONS[0];
+  const posB = PERF_POSITIONS[1];
+  const warmup = WARMUP_POSITION;
+
+  const tracker = { created: [], stops: [], events: [], activeCount: 0, maxActiveCount: 0 };
+  const callsByProcess = new Map();
+  const spawnCountByKey = new Map();
+
+  // Metrics keyed by [engine][side][posId] -> array of 3 trials (with huge outlier on trial 3).
+  const metrics = {
+    baseline: {
+      [Side.WHITE]: {
+        [posA.id]: [
+          { wallMs: 100, cpuTotalMs: 80, peakRssBytes: 100, heapUsedBytes: 50 },
+          { wallMs: 100, cpuTotalMs: 80, peakRssBytes: 100, heapUsedBytes: 60 },
+          { wallMs: 9000, cpuTotalMs: 8000, peakRssBytes: 900, heapUsedBytes: 900 },
+        ],
+        [posB.id]: [
+          { wallMs: 200, cpuTotalMs: 160, peakRssBytes: 100, heapUsedBytes: 70 },
+          { wallMs: 200, cpuTotalMs: 160, peakRssBytes: 100, heapUsedBytes: 80 },
+          { wallMs: 9000, cpuTotalMs: 8000, peakRssBytes: 900, heapUsedBytes: 900 },
+        ],
+      },
+      [Side.BLACK]: {
+        [posA.id]: [
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 200, heapUsedBytes: 50 },
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 200, heapUsedBytes: 50 },
+          { wallMs: 9000, cpuTotalMs: 8000, peakRssBytes: 900, heapUsedBytes: 50 },
+        ],
+        [posB.id]: [
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 200, heapUsedBytes: 50 },
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 200, heapUsedBytes: 50 },
+          { wallMs: 9000, cpuTotalMs: 8000, peakRssBytes: 900, heapUsedBytes: 50 },
+        ],
+      },
+    },
+    candidate: {
+      [Side.WHITE]: {
+        [posA.id]: [
+          { wallMs: 50, cpuTotalMs: 40, peakRssBytes: 80, heapUsedBytes: 30 },
+          { wallMs: 50, cpuTotalMs: 40, peakRssBytes: 80, heapUsedBytes: 40 },
+          { wallMs: 7000, cpuTotalMs: 6000, peakRssBytes: 700, heapUsedBytes: 700 },
+        ],
+        [posB.id]: [
+          { wallMs: 200, cpuTotalMs: 160, peakRssBytes: 80, heapUsedBytes: 50 },
+          { wallMs: 200, cpuTotalMs: 160, peakRssBytes: 80, heapUsedBytes: 60 },
+          { wallMs: 7000, cpuTotalMs: 6000, peakRssBytes: 700, heapUsedBytes: 700 },
+        ],
+      },
+      [Side.BLACK]: {
+        [posA.id]: [
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 120, heapUsedBytes: 30 },
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 120, heapUsedBytes: 30 },
+          { wallMs: 7000, cpuTotalMs: 6000, peakRssBytes: 700, heapUsedBytes: 30 },
+        ],
+        [posB.id]: [
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 120, heapUsedBytes: 30 },
+          { wallMs: 100, cpuTotalMs: 100, peakRssBytes: 120, heapUsedBytes: 30 },
+          { wallMs: 7000, cpuTotalMs: 6000, peakRssBytes: 700, heapUsedBytes: 30 },
+        ],
+      },
+    },
+  };
+
+  let nextId = 1;
+  const createProcess = (opts) => {
+    const id = nextId++;
+    const key = `${opts.repoRoot}:${opts.side}`;
+    const trialIdx = spawnCountByKey.get(key) || 0;
+    spawnCountByKey.set(key, trialIdx + 1);
+    const seenPositions = [];
+    callsByProcess.set(id, { key, trialIdx, seenPositions });
+    tracker.created.push({ id, ...opts });
+
+    return {
+      async start() {
+        tracker.activeCount++;
+        tracker.maxActiveCount = Math.max(tracker.maxActiveCount, tracker.activeCount);
+        tracker.events.push({ type: 'start', id, side: opts.side, repoRoot: opts.repoRoot });
+      },
+      async computeMove(boardJson) {
+        const match = [warmup, posA, posB].find(
+          (p) => canonicalBoardKey(Board.fromJson(p.boardJson), Side.WHITE) ===
+            canonicalBoardKey(Board.fromJson(boardJson), Side.WHITE)
+        );
+        seenPositions.push(match.id);
+        const action = makeValidMoveFor(boardJson, opts.side);
+
+        if (match.id === warmup.id) {
+          return {
+            ok: true,
+            action,
+            wallMs: 99999,
+            cpuTotalMs: 99999,
+            peakRssBytes: 50,
+            heapUsedBytes: 99999,
+          };
+        }
+
+        const sample = metrics[opts.repoRoot][opts.side][match.id][trialIdx];
+        return { ok: true, action, ...sample };
+      },
+      async stop() {
+        tracker.activeCount--;
+        tracker.stops.push({ id });
+        tracker.events.push({ type: 'stop', id, side: opts.side, repoRoot: opts.repoRoot });
+      },
+    };
+  };
+
+  const result = await runPerfSuite({
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    positions: [posA, posB],
+    warmupPosition: warmup,
+    trials: 3,
+    maxDepth: 2,
+    timeLimitMillis: 5000,
+    moveTimeoutMs: 5000,
+    maxHeapMb: 128,
+    createProcess,
+  });
+
+  // Fresh process per (engine, side, trial): 2 * 2 * 3 = 12, strictly sequential.
+  assert.equals(tracker.created.length, 12);
+  assert.equals(tracker.stops.length, 12);
+  assert.equals(tracker.maxActiveCount, 1);
+  assert.equals(tracker.activeCount, 0);
+
+  for (const procLog of callsByProcess.values()) {
+    assert.deepEquals(procLog.seenPositions, [warmup.id, posA.id, posB.id]);
+  }
+
+  assert.deepEquals(result.reliability.candidateFailures, []);
+  assert.deepEquals(result.reliability.baselineFailures, []);
+
+  // Ratios per (position, side): (0.5, 1.0, 1.0, 1.0) -> geometricMean = 0.5^(1/4)
+  const expectedTimeRatio = Math.pow(0.5, 0.25);
+  assert.equals(Math.abs(result.wallRatio - expectedTimeRatio) < 1e-9, true);
+  assert.equals(Math.abs(result.cpuRatio - expectedTimeRatio) < 1e-9, true);
+
+  // peakRssRatio: WHITE median cand=80/base=100 (0.8), BLACK median cand=120/base=200 (0.6) -> mean = 0.7
+  assert.equals(Math.abs(result.peakRssRatio - 0.7) < 1e-9, true);
+  assert.equals(result.candidatePeakRssBytes, 100);
+  assert.equals(result.baselinePeakRssBytes, 150);
+
+  // Baseline heapUsedBytes samples (12 total): [50,50,50,50,50,50,50,60,70,80,900,900] -> median 50
+  assert.equals(result.baselineMedianHeapUsedBytes, 50);
+  // Candidate heapUsedBytes samples (12 total): [30,30,30,30,30,30,30,40,50,60,700,700] -> median 30
+  assert.equals(result.candidateMedianHeapUsedBytes, 30);
+
+  assert.equals(result.perPosition.length, 2);
+});
+
+addTest('runPerfSuite guards zero-millisecond divisions when computing ratios', async () => {
+  const pos = PERF_POSITIONS[0];
+  const createProcess = (opts) => ({
+    async start() {},
+    async computeMove(boardJson) {
+      return {
+        ok: true,
+        action: makeValidMoveFor(boardJson, opts.side),
+        wallMs: 0,
+        cpuTotalMs: 0,
+        peakRssBytes: 1000,
+        heapUsedBytes: 500,
+      };
+    },
+    async stop() {},
+  });
+
+  const result = await runPerfSuite({
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    positions: [pos],
+    warmupPosition: WARMUP_POSITION,
+    trials: 1,
+    moveTimeoutMs: 5000,
+    maxHeapMb: 64,
+    createProcess,
+  });
+
+  assert.equals(result.wallRatio, 1);
+  assert.equals(result.cpuRatio, 1);
+  assert.equals(result.peakRssRatio, 1);
+  assert.equals(Number.isFinite(result.wallRatio), true);
+  assert.equals(Number.isFinite(result.cpuRatio), true);
+});
+
+addTest('runPerfSuite substitutes moveTimeoutMs (and maxHeapMb on OOM) for Baseline failures and respawns', async () => {
+  const pos1 = PERF_POSITIONS[0];
+  const pos2 = PERF_POSITIONS[1];
+  const maxHeapMb = 64;
+  const moveTimeoutMs = 500;
+  const expectedOomRss = maxHeapMb * 1024 * 1024;
+
+  const spawnCounts = new Map();
+  const seenByEngineSide = new Map();
+
+  const createProcess = (opts) => {
+    const key = `${opts.repoRoot}:${opts.side}`;
+    const spawnIdx = spawnCounts.get(key) || 0;
+    spawnCounts.set(key, spawnIdx + 1);
+    const seen = seenByEngineSide.get(key) || [];
+    seenByEngineSide.set(key, seen);
+
+    return {
+      async start() {},
+      async computeMove(boardJson) {
+        const match = [WARMUP_POSITION, pos1, pos2].find(
+          (p) => canonicalBoardKey(Board.fromJson(p.boardJson), Side.WHITE) ===
+            canonicalBoardKey(Board.fromJson(boardJson), Side.WHITE)
+        );
+        seen.push(match.id);
+        const action = makeValidMoveFor(boardJson, opts.side);
+
+        if (opts.repoRoot === 'baseline' && match.id === pos1.id && spawnIdx === 0) {
+          if (opts.side === Side.WHITE) {
+            return {
+              ok: false,
+              forfeitReason: FORFEIT_REASONS.TIMEOUT,
+              error: 'baseline timeout on pos1',
+              wallMs: moveTimeoutMs,
+            };
+          }
+          return {
+            ok: false,
+            forfeitReason: FORFEIT_REASONS.OOM,
+            error: 'baseline oom on pos1',
+            wallMs: 250,
+          };
+        }
+
+        return {
+          ok: true,
+          action,
+          wallMs: 100,
+          cpuTotalMs: 100,
+          peakRssBytes: 10 * 1024 * 1024,
+          heapUsedBytes: 5 * 1024 * 1024,
+        };
+      },
+      async stop() {},
+    };
+  };
+
+  const result = await runPerfSuite({
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    positions: [pos1, pos2],
+    warmupPosition: WARMUP_POSITION,
+    trials: 1,
+    moveTimeoutMs,
+    maxHeapMb,
+    createProcess,
+  });
+
+  // Both Baseline sides respawned after failing on pos1 so pos2 still ran.
+  assert.equals(spawnCounts.get(`baseline:${Side.WHITE}`), 2);
+  assert.equals(spawnCounts.get(`baseline:${Side.BLACK}`), 2);
+  assert.deepEquals(seenByEngineSide.get(`baseline:${Side.WHITE}`), [
+    WARMUP_POSITION.id,
+    pos1.id,
+    pos2.id,
+  ]);
+  assert.deepEquals(seenByEngineSide.get(`baseline:${Side.BLACK}`), [
+    WARMUP_POSITION.id,
+    pos1.id,
+    pos2.id,
+  ]);
+
+  assert.deepEquals(result.reliability.candidateFailures, []);
+  assert.equals(result.reliability.baselineFailures.length, 2);
+  assert.deepEquals(
+    result.reliability.baselineFailures.map((f) => ({
+      positionId: f.positionId,
+      side: f.side,
+      trial: f.trial,
+      forfeitReason: f.forfeitReason,
+    })),
+    [
+      { positionId: pos1.id, side: Side.WHITE, trial: 1, forfeitReason: FORFEIT_REASONS.TIMEOUT },
+      { positionId: pos1.id, side: Side.BLACK, trial: 1, forfeitReason: FORFEIT_REASONS.OOM },
+    ]
+  );
+
+  // pos1 substituted with moveTimeoutMs=500 -> cand/base = 100/500 = 0.2; pos2 = 100/100 = 1.0
+  // geoMean([0.2, 1.0, 0.2, 1.0]) = sqrt(0.2)
+  const expectedTimeRatio = Math.sqrt(0.2);
+  assert.equals(Math.abs(result.wallRatio - expectedTimeRatio) < 1e-9, true);
+  assert.equals(Math.abs(result.cpuRatio - expectedTimeRatio) < 1e-9, true);
+
+  // WHITE RSS: base stayed 10MB (timeout does not substitute maxHeapMb) -> ratio 1.0
+  // BLACK RSS: base substituted with 64MB (OOM) -> ratio 10/64
+  const expectedRssRatio = (1.0 + (10 * 1024 * 1024) / expectedOomRss) / 2;
+  assert.equals(Math.abs(result.peakRssRatio - expectedRssRatio) < 1e-9, true);
+});
+
+addTest('runPerfSuite records Candidate crash, timeout, null action, and illegal move without substitution', async () => {
+  const pos1 = PERF_POSITIONS[0]; // start
+  const pos2 = PERF_POSITIONS[8]; // promotion race (has white pawn promotion)
+
+  const cases = [
+    {
+      name: 'crash',
+      failPosId: pos1.id,
+      reply: () => ({ ok: false, forfeitReason: FORFEIT_REASONS.CRASH, error: 'boom' }),
+      expectedReason: FORFEIT_REASONS.CRASH,
+      expectRespawn: true,
+    },
+    {
+      name: 'timeout',
+      failPosId: pos1.id,
+      reply: () => ({ ok: false, forfeitReason: FORFEIT_REASONS.TIMEOUT, error: 'slow' }),
+      expectedReason: FORFEIT_REASONS.TIMEOUT,
+      expectRespawn: true,
+    },
+    {
+      name: 'null action',
+      failPosId: pos1.id,
+      reply: () => ({ ok: true, action: null, wallMs: 5, cpuTotalMs: 5, peakRssBytes: 100, heapUsedBytes: 50 }),
+      expectedReason: FORFEIT_REASONS.NULL_ACTION,
+      expectRespawn: false,
+    },
+    {
+      name: 'illegal move',
+      failPosId: pos1.id,
+      reply: () => ({
+        ok: true,
+        action: { src: [0, 7], dst: [1, 6] },
+        wallMs: 5,
+        cpuTotalMs: 5,
+        peakRssBytes: 100,
+        heapUsedBytes: 50,
+      }),
+      expectedReason: FORFEIT_REASONS.ILLEGAL_MOVE,
+      expectRespawn: false,
+    },
+    {
+      name: 'illegal promotion',
+      failPosId: pos2.id,
+      reply: (boardJson) => {
+        const promo = withQuietUtils(() =>
+          genActions(Board.fromJson(boardJson), Side.WHITE)
+        ).find((a) => a.type === MoveType.PROMOTION || a.type === MoveType.PROMOTION_ATTACK);
+        return {
+          ok: true,
+          action: { src: promo.src, dst: promo.dst, promotion: PieceType.KING },
+          wallMs: 5,
+          cpuTotalMs: 5,
+          peakRssBytes: 100,
+          heapUsedBytes: 50,
+        };
+      },
+      expectedReason: FORFEIT_REASONS.ILLEGAL_MOVE,
+      expectRespawn: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const tracker = { activeCount: 0, maxActiveCount: 0 };
+    const spawnCounts = new Map();
+
+    const createProcess = (opts) => {
+      const key = `${opts.repoRoot}:${opts.side}`;
+      const spawnIdx = spawnCounts.get(key) || 0;
+      spawnCounts.set(key, spawnIdx + 1);
+
+      return {
+        async start() {
+          tracker.activeCount++;
+          tracker.maxActiveCount = Math.max(tracker.maxActiveCount, tracker.activeCount);
+        },
+        async computeMove(boardJson) {
+          const match = [WARMUP_POSITION, pos1, pos2].find(
+            (p) => canonicalBoardKey(Board.fromJson(p.boardJson), Side.WHITE) ===
+              canonicalBoardKey(Board.fromJson(boardJson), Side.WHITE)
+          );
+          if (opts.repoRoot === 'candidate' && opts.side === Side.WHITE && match.id === tc.failPosId) {
+            return tc.reply(boardJson);
+          }
+          return {
+            ok: true,
+            action: makeValidMoveFor(boardJson, opts.side),
+            wallMs: 100,
+            cpuTotalMs: 100,
+            peakRssBytes: 1000,
+            heapUsedBytes: 500,
+          };
+        },
+        async stop() {
+          tracker.activeCount--;
+        },
+      };
+    };
+
+    const result = await runPerfSuite({
+      baselineRoot: 'baseline',
+      candidateRoot: 'candidate',
+      positions: [pos1, pos2],
+      warmupPosition: WARMUP_POSITION,
+      trials: 1,
+      moveTimeoutMs: 9999,
+      maxHeapMb: 64,
+      createProcess,
+    });
+
+    assert.equals(tracker.activeCount, 0, `${tc.name} activeCount`);
+    assert.equals(tracker.maxActiveCount, 1, `${tc.name} maxActiveCount`);
+    assert.equals(result.reliability.baselineFailures.length, 0, `${tc.name} baselineFailures`);
+    assert.equals(result.reliability.candidateFailures.length, 1, `${tc.name} candidateFailures`);
+    const failure = result.reliability.candidateFailures[0];
+    assert.equals(failure.positionId, tc.failPosId, `${tc.name} positionId`);
+    assert.equals(failure.side, Side.WHITE, `${tc.name} side`);
+    assert.equals(failure.trial, 1, `${tc.name} trial`);
+    assert.equals(failure.forfeitReason, tc.expectedReason, `${tc.name} reason`);
+    assert.equals(typeof failure.error, 'string', `${tc.name} error string`);
+
+    // Failing position must NOT be substituted (remaining 3 valid (pos, side) pairs all have ratio 1.0).
+    assert.equals(result.wallRatio, 1, `${tc.name} wallRatio excludes failure`);
+    assert.equals(result.cpuRatio, 1, `${tc.name} cpuRatio excludes failure`);
+    assert.equals(
+      spawnCounts.get(`candidate:${Side.WHITE}`),
+      tc.expectRespawn ? 2 : 1,
+      `${tc.name} respawn count`
+    );
+  }
 });
