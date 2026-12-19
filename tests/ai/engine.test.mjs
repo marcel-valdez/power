@@ -907,3 +907,35 @@ addTest('Engine scores 2-fold-in-search (_isSearchRep) nodes immediately with dr
   assert.equals(Math.abs(res.score - (-1.90)) < 1e-9, true, `expected -1.90 contempt score, got ${res.score}`);
   assert.equals(res.action, null);
 });
+
+addTest('Engine restores MutableSearchBoard cleanly after mid-search timeout', () => {
+  const board = new Board();
+  const smallBoard = new Board({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => {
+        if (x === 2 && y === 7) return whtKing(2, 7);
+        if (x === 0 && y === 5) return whtRook(0, 5);
+        if (x === 2 && y === 0) return blkKing(2, 0);
+        return null;
+      })
+    ),
+  });
+  const deepTimed = new Engine({ maxDepth: 6, playingSide: Side.WHITE, timeLimitMillis: 10 });
+  utils.disableLogging();
+  const timedRes = deepTimed.computeMove(board);
+  assert.equals(isLegalAction(board, Side.WHITE, timedRes.action), true);
+
+  // Follow-up computeMove on the same timed-out instance stays legal and uncorrupted.
+  const followUpSmall = deepTimed.computeMove(smallBoard);
+  assert.equals(isLegalAction(smallBoard, Side.WHITE, followUpSmall.action), true);
+
+  // Exact match on a fresh follow-up board vs a brand-new Engine.
+  const timed2 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  timed2.computeMove(board);
+  const afterPrev = timed2.computeMove(smallBoard);
+  const fresh2 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  const expected2 = fresh2.computeMove(smallBoard);
+  utils.enableLogging();
+  assert.equals(afterPrev.score, expected2.score);
+  assert.deepEquals(afterPrev.action, expected2.action);
+});
