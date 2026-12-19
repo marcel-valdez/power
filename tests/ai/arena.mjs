@@ -38,6 +38,8 @@ function printUsage() {
     '  --repetition-limit <n>    Canonical repetition draw count (default: 3)',
     '  --perf-improve-pct <pct>  Required perf improvement percent (default: 10)',
     '  --perf-trials <n>         Fixed-suite trials per side/engine (default: 3)',
+    '  --perf-depth <n>          Fixed-suite search maxDepth (default: --depth)',
+    '  --perf-time-limit-ms <n>  Fixed-suite soft move time limit ms (default: --time-limit-ms)',
     '  --no-perf-suite           Skip fixed-position performance suite',
     '  --output <path>           Write full JSON report to file',
     '  -h, --help                Show this help message',
@@ -97,16 +99,16 @@ async function main() {
     let perfSuiteResult = null;
 
     if (!config.noPerfSuite) {
-      console.log(`Running fixed-position performance suite (${config.perfTrials} trial(s), depth=${config.depth})...`);
+      console.log(`Running fixed-position performance suite (${config.perfTrials} trial(s), depth=${config.perfDepth}, timeLimitMs=${config.perfTimeLimitMillis})...`);
       perfSuiteResult = await runPerfSuite({
         baselineRoot: worktree.worktreePath,
         candidateRoot: REPO_ROOT,
         positions: PERF_POSITIONS,
         warmupPosition: WARMUP_POSITION,
         trials: config.perfTrials,
-        maxDepth: config.depth,
-        timeLimitMillis: config.timeLimitMillis,
-        moveTimeoutMs: config.moveTimeoutMs,
+        maxDepth: config.perfDepth,
+        timeLimitMillis: config.perfTimeLimitMillis,
+        moveTimeoutMs: config.perfMoveTimeoutMs,
         maxHeapMb: config.maxHeapMb,
         failFastOnCandidateFailure: true,
       });
