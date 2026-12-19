@@ -40,6 +40,7 @@ const VALID_SIDE = {
 };
 
 const _hBuf = new Uint32Array(2);
+const _keyInv = new Uint32Array(3); // [pieceCount, pawnH1, pawnH2]
 
 const xorRawPieceAt = (sq, type, side, rawPower, canCastle) => {
   const pieceCode = PIECE_TYPE_HASH[type] |
@@ -143,6 +144,9 @@ const hashCorePositionKey = (rawKey) => {
 
   _hBuf[0] = STD_BOARD_BASE_H1;
   _hBuf[1] = STD_BOARD_BASE_H2;
+  let pieceCount = 0;
+  let pawnH1 = 0;
+  let pawnH2 = 0;
   for (let y = 0; y < BOARD_HEIGHT; y++) {
     const row = s[y];
     if (!Array.isArray(row) || row.length !== BOARD_WIDTH) {
@@ -157,6 +161,12 @@ const hashCorePositionKey = (rawKey) => {
         _hBuf[1] ^= EMPTY_LO[sq];
       } else if (isValidPieceTuple(cell)) {
         xorRawPieceAt(sq, cell[0], cell[1], cell[2], Boolean(cell[3]));
+        pieceCount++;
+        if (cell[0] === PieceType.PAWN) {
+          const pIdx = (sq << 4) | (SIDE_HASH[cell[1]] << 2);
+          pawnH1 ^= PIECE_HI[pIdx];
+          pawnH2 ^= PIECE_LO[pIdx];
+        }
       } else {
         return false;
       }
@@ -169,6 +179,9 @@ const hashCorePositionKey = (rawKey) => {
   const sideIdx = SIDE_HASH[t];
   _hBuf[0] ^= SIDE_TO_MOVE_HI[sideIdx];
   _hBuf[1] ^= SIDE_TO_MOVE_LO[sideIdx];
+  _keyInv[0] = pieceCount;
+  _keyInv[1] = pawnH1 >>> 0;
+  _keyInv[2] = pawnH2 >>> 0;
   return true;
 };
 
@@ -247,6 +260,10 @@ const computePawnMoveType = (piece, board, x, y) => {
       return MoveType.INVALID;
     }
     if (target.side === piece.side) {
+      if ((y === 0 && piece.side === Side.WHITE) ||
+          (y === 7 && piece.side === Side.BLACK)) {
+        return MoveType.PROMOTION;
+      }
       return MoveType.SACRIFICE;
     }
     if ((y === 0 && piece.side === Side.WHITE) ||
@@ -430,7 +447,11 @@ export class SearchBoard {
     halfMoveClock,
     rootHistory,
     historyNode,
-    promotion = null
+    promotion = null,
+    hasRepRisk = false,
+    rootRepH1 = 0,
+    rootRepH2 = 0,
+    isSearchRep = false
   ) {
     this._rows = rows;
     this._h1 = h1 >>> 0;
@@ -442,6 +463,10 @@ export class SearchBoard {
     this._rootHistory = rootHistory;
     this._historyNode = historyNode;
     this._promotion = promotion;
+    this._hasRepRisk = hasRepRisk;
+    this._rootRepH1 = rootRepH1 >>> 0;
+    this._rootRepH2 = rootRepH2 >>> 0;
+    this._isSearchRep = isSearchRep;
   }
 
   get pendingPromotion() {
@@ -492,24 +517,6 @@ export class SearchBoard {
     return x >= 0 && y >= 0 && y < BOARD_HEIGHT && x < BOARD_WIDTH;
   }
 
-  _lookupCount(h1, h2) {
-    let node = this._historyNode;
-    while (node !== null) {
-      if (node.h1 === h1 && node.h2 === h2) {
-        return node.count;
-      }
-      node = node.prev;
-    }
-    let rootNode = this._rootHistory.get(h1);
-    while (rootNode !== undefined) {
-      if (rootNode.h2 === h2) {
-        return rootNode.count;
-      }
-      rootNode = rootNode.next;
-    }
-    return 0;
-  }
-
   _completeTurn(nextRows, enPassant, gameStatus, promotion, movingSide, resetHalfMoveClock) {
     if (this.enPassant !== enPassant) {
       xorEnPassant(this.enPassant);
@@ -529,7 +536,11 @@ export class SearchBoard {
         this.halfMoveClock,
         this._rootHistory,
         this._historyNode,
-        promotion
+        promotion,
+        this._hasRepRisk,
+        this._rootRepH1,
+        this._rootRepH2,
+        false
       );
     }
 
@@ -537,9 +548,37 @@ export class SearchBoard {
     const nextSideIdx = SIDE_HASH[nextSide];
     const repH1 = (nextH1 ^ SIDE_TO_MOVE_HI[nextSideIdx]) >>> 0;
     const repH2 = (nextH2 ^ SIDE_TO_MOVE_LO[nextSideIdx]) >>> 0;
-    const nextCount = this._lookupCount(repH1, repH2) + 1;
+    let prevCount = -1;
+    let inSearchCycle = false;
+    let node = this._historyNode;
+    while (node !== null) {
+      if (node.h1 === repH1 && node.h2 === repH2) {
+        prevCount = node.count;
+        inSearchCycle = true;
+        break;
+      }
+      node = node.prev;
+    }
+    if (prevCount < 0) {
+      prevCount = 0;
+      let rootNode = this._rootHistory.get(repH1);
+      while (rootNode !== undefined) {
+        if (rootNode.h2 === repH2) {
+          prevCount = rootNode.count;
+          break;
+        }
+        rootNode = rootNode.next;
+      }
+    }
+    if (!resetHalfMoveClock && !inSearchCycle &&
+        repH1 === this._rootRepH1 && repH2 === this._rootRepH2) {
+      inSearchCycle = true;
+    }
+    const nextCount = prevCount + 1;
     const nextHistoryNode = { h1: repH1, h2: repH2, count: nextCount, prev: this._historyNode };
     const nextHalfMoveClock = resetHalfMoveClock ? 0 : this.halfMoveClock + 1;
+    const nextHasRepRisk = resetHalfMoveClock ? false : (nextCount >= 2 || this._hasRepRisk);
+    const nextIsSearchRep = resetHalfMoveClock ? false : inSearchCycle;
     const nextGameStatus = (nextCount >= 3 || nextHalfMoveClock >= DRAW_HALFMOVE_LIMIT)
       ? GameStatus.DRAW
       : GameStatus.IN_PROGRESS;
@@ -554,7 +593,11 @@ export class SearchBoard {
       nextHalfMoveClock,
       this._rootHistory,
       nextHistoryNode,
-      null
+      null,
+      nextHasRepRisk,
+      this._rootRepH1,
+      this._rootRepH2,
+      nextIsSearchRep
     );
   }
 
@@ -615,10 +658,11 @@ export class SearchBoard {
 
   applyAction(action, predefinedOutcome = EngineOutcome.NONE, promotionType = null) {
     const { src, dst, type } = action;
-    const x1 = src[0];
-    const y1 = src[1];
-    const x2 = dst[0];
-    const y2 = dst[1];
+    return this.applyActionCoords(
+      src[0], src[1], dst[0], dst[1], type, predefinedOutcome, promotionType);
+  }
+
+  applyActionCoords(x1, y1, x2, y2, type, predefinedOutcome = EngineOutcome.NONE, promotionType = null) {
     const srcPiece = this._rows[y1][x1];
 
     switch (type) {
@@ -939,6 +983,38 @@ export const fromBoard = (board) => {
       : 0;
   const gameStatus = board.gameStatus || GameStatus.IN_PROGRESS;
 
+  _hBuf[0] = STD_BOARD_BASE_H1;
+  _hBuf[1] = STD_BOARD_BASE_H2;
+  let rootPieceCount = 0;
+  let rootPawnH1 = 0;
+  let rootPawnH2 = 0;
+  for (let y = 0; y < BOARD_HEIGHT; y++) {
+    const row = rows[y];
+    const rowBase = y * BOARD_WIDTH;
+    for (let x = 0; x < BOARD_WIDTH; x++) {
+      const piece = row[x];
+      const sq = rowBase + x;
+      xorPieceAt(sq, piece);
+      if (piece !== null) {
+        rootPieceCount++;
+        if (piece.type === PieceType.PAWN) {
+          const pIdx = (sq << 4) | (SIDE_HASH[piece.side] << 2);
+          rootPawnH1 ^= PIECE_HI[pIdx];
+          rootPawnH2 ^= PIECE_LO[pIdx];
+        }
+      }
+    }
+  }
+  xorEnPassant(enPassant);
+  const rootH1 = _hBuf[0];
+  const rootH2 = _hBuf[1];
+  const rootSideIdx = SIDE_HASH[sideToMove];
+  const rootRepH1 = (rootH1 ^ SIDE_TO_MOVE_HI[rootSideIdx]) >>> 0;
+  const rootRepH2 = (rootH2 ^ SIDE_TO_MOVE_LO[rootSideIdx]) >>> 0;
+  rootPawnH1 >>>= 0;
+  rootPawnH2 >>>= 0;
+
+  let rootHasTwofold = false;
   const rootHistory = new Map();
   const rawHistory = board.positionHistory;
   if (rawHistory !== null && rawHistory !== undefined && typeof rawHistory === 'object') {
@@ -949,31 +1025,30 @@ export const fromBoard = (board) => {
       if (!hashCorePositionKey(rawKey) || typeof count !== 'number' || !Number.isFinite(count)) {
         return null;
       }
+      if (count >= 2 &&
+          _keyInv[0] === rootPieceCount &&
+          _keyInv[1] === rootPawnH1 &&
+          _keyInv[2] === rootPawnH2) {
+        rootHasTwofold = true;
+      }
       insertRootHistory(rootHistory, _hBuf[0], _hBuf[1], count);
     }
   }
 
-  _hBuf[0] = STD_BOARD_BASE_H1;
-  _hBuf[1] = STD_BOARD_BASE_H2;
-  for (let y = 0; y < BOARD_HEIGHT; y++) {
-    const row = rows[y];
-    const rowBase = y * BOARD_WIDTH;
-    for (let x = 0; x < BOARD_WIDTH; x++) {
-      xorPieceAt(rowBase + x, row[x]);
-    }
-  }
-  xorEnPassant(enPassant);
-
   return new SearchBoard(
     rows,
-    _hBuf[0],
-    _hBuf[1],
+    rootH1,
+    rootH2,
     enPassant,
     gameStatus,
     sideToMove,
     halfMoveClock,
     rootHistory,
     null,
-    null
+    null,
+    rootHasTwofold,
+    rootRepH1,
+    rootRepH2,
+    false
   );
 };

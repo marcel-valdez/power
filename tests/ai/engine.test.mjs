@@ -1,13 +1,16 @@
 // jshint esversion: 6
 
 import utils from '../../core/utils.mjs';
-import {Board, computePieceWinOdds, EngineOutcome} from '../../core/board.mjs';
+import {Board, computePieceWinOdds, computePositionKey, EngineOutcome} from '../../core/board.mjs';
+import {King} from '../../core/king.mjs';
+import {Rook} from '../../core/rook.mjs';
 import {GameStatus, Side, MoveType, PieceType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
-import {Engine} from '../../ai/engine.mjs';
+import {Engine, drawContemptScore} from '../../ai/engine.mjs';
 import {TT_BOUND} from '../../ai/transpositionTable.mjs';
 import {genActions, evaluate} from '../../ai/eval.mjs';
 import {computeBoardHash} from '../../ai/boardHash.mjs';
+import {fromBoard} from '../../ai/searchBoard.mjs';
 import {
   blkPawn, blkKnight, blkRook, whtPawn, whtKnight, whtRook, whtKing, blkKing
 } from '../../tests/power_test_utils.mjs';
@@ -746,4 +749,161 @@ addTest('Engine.computeMove: enforces remainingDepth on TT cache hits.', () => {
   assert.equals(hitResult.score, 456);
   assert.deepEquals(hitResult.action, legalAction);
   assert.equals(hitResult.remainingDepth, 1);
+});
+
+addTest('B29 packed search path: matches across SearchBoard, raw Board, depth>0, promotions, en passant, and TT hits', () => {
+  // 1. SearchBoard vs raw 4x4 Board with promotion & en passant.
+  const epSquares = [
+    [blkKing(0, 0, 0), blkRook(1, 0, 0), null, null],
+    [whtPawn(0, 1, 0), null, null, null],
+    [null, blkPawn(1, 2, 0), whtPawn(2, 2, 1), null],
+    [null, null, whtKing(2, 3, 0), null]
+  ];
+  const rawBoard = new Board({ squares: epSquares, enPassant: [1, 1], sideToMove: Side.WHITE });
+  const engRaw = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const rRaw = engRaw.computeMove(rawBoard);
+  const rRawHit = engRaw.computeMove(rawBoard);
+  utils.enableLogging();
+  assert.equals(isLegalAction(rawBoard, Side.WHITE, rRaw.action), true);
+  assert.deepEquals(rRawHit.action, rRaw.action);
+  assert.equals(rRawHit.score, rRaw.score);
+  assert.equals(engRaw.cacheHits, 1);
+
+  // 2. Non-zero initial depth on SearchBoard with null-action TT hit stays valid.
+  const startBoard = new Board();
+  const sb = fromBoard(startBoard);
+  const engSub = new Engine({ maxDepth: 2, playingSide: Side.BLACK });
+  utils.disableLogging();
+  const subRes = engSub.computeMove(
+    sb, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  const subHit = engSub.computeMove(
+    sb, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  utils.enableLogging();
+  assert.equals(isLegalAction(startBoard, Side.BLACK, subRes.action), true);
+  assert.equals(subRes.depth, 1);
+  assert.equals(subRes.remainingDepth, 1);
+  assert.deepEquals(subHit.action, subRes.action);
+  assert.equals(subHit.score, subRes.score);
+  assert.equals(engSub.cacheHits, 1);
+
+  // 3. Standard 8x5 board starting position: SearchBoard matches Board directly.
+  const engA = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  const engB = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const resA = engA.computeMove(startBoard);
+  const resB = engB.computeMove(sb);
+  utils.enableLogging();
+  assert.equals(Object.is(resA.score, resB.score), true);
+  assert.deepEquals(resA.action, resB.action);
+});
+
+addTest('drawContemptScore scales with power-adjusted non-King material and clamps to [-4.0, 3.0]', () => {
+  const mkBoard = (squares, extra = {}) => new Board(Object.assign({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => squares.find((p) => p.x === x && p.y === y) || null)
+    ),
+  }, extra));
+  const approx = (actual, expected, msg) => {
+    assert.equals(Math.abs(actual - expected) < 1e-9, true, `${msg}: got ${actual}, expected ${expected}`);
+  };
+
+  approx(drawContemptScore(mkBoard([whtKing(2, 7), blkKing(2, 0)]), Side.WHITE), -0.15, 'equal');
+  approx(drawContemptScore(mkBoard([whtKing(2, 7), whtRook(0, 5), blkKing(2, 0)]), Side.WHITE), -1.90, 'up rook');
+  approx(drawContemptScore(mkBoard([whtKing(2, 7), whtPawn(1, 6), blkKing(2, 0)]), Side.WHITE), -0.50, 'up pawn');
+  approx(drawContemptScore(mkBoard([whtKing(2, 7), whtRook(0, 5, 1), blkRook(0, 1, 0), blkKing(2, 0)]), Side.WHITE), -0.50, 'equal material, white rook +1');
+  approx(drawContemptScore(mkBoard([whtKing(2, 7), whtRook(0, 5, -1), blkRook(0, 1, 0), blkKing(2, 0)]), Side.WHITE), 0.20, 'equal material, white rook -1');
+  approx(drawContemptScore(mkBoard([
+    whtKing(2, 7), whtRook(0, 5), whtRook(1, 5), whtRook(2, 5), blkKing(2, 0),
+  ]), Side.WHITE), -4.0, 'up huge clamped');
+  approx(drawContemptScore(mkBoard([whtKing(2, 7), blkKnight(2, 3), blkKing(2, 0)]), Side.WHITE), 0.725, 'down knight');
+  approx(drawContemptScore(mkBoard([whtKing(2, 7), blkRook(0, 5), blkKing(2, 0)]), Side.WHITE), 1.60, 'down rook');
+  approx(drawContemptScore(mkBoard([
+    whtKing(2, 7), blkRook(0, 5), blkRook(1, 5), blkRook(2, 5), blkKing(2, 0),
+  ]), Side.WHITE), 3.0, 'down huge clamped');
+
+  // ai/eval.mjs terminal DRAW score and WIN_SCORE = 184 remain untouched.
+  const drawBoard = mkBoard([whtKing(2, 7), blkKing(2, 0)], { gameStatus: GameStatus.DRAW });
+  assert.equals(evaluate(drawBoard, Side.WHITE), 0);
+  const winBoard = mkBoard([whtKing(2, 7)], { gameStatus: GameStatus.WHITE_WON });
+  assert.equals(evaluate(winBoard, Side.WHITE), 184);
+});
+
+addTest('Engine avoids 3-fold draw when ahead even with warm TT and seeks draw when down a Rook', () => {
+  const mkBoard = (pieces, extra = {}) => new Board(Object.assign({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => pieces.find((p) => p.x === x && p.y === y) || null)
+    ),
+  }, extra));
+
+  // Ahead by a Rook: warm the TT on the non-repeating position first, then mark its preferred move as 2-fold.
+  const aheadBoard = mkBoard([whtKing(2, 7), whtRook(0, 5), blkKing(2, 0)], { sideToMove: Side.WHITE });
+  const engAhead = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const warmRes = engAhead.computeMove(aheadBoard);
+  const warmNext = aheadBoard.makeMove(warmRes.action.src, warmRes.action.dst);
+  const aheadCurrentKey = computePositionKey(
+    aheadBoard.getRows(), aheadBoard.enPassant, aheadBoard.sideToMove);
+  const warmNextKey = computePositionKey(
+    warmNext.getRows(), warmNext.enPassant, warmNext.sideToMove);
+  const aheadTwofold = aheadBoard.copy({
+    positionHistory: { [aheadCurrentKey]: 1, [warmNextKey]: 2 },
+  });
+  const avoidRes = engAhead.computeMove(aheadTwofold);
+  utils.enableLogging();
+  assert.equals(isLegalAction(aheadTwofold, Side.WHITE, avoidRes.action), true);
+  assert.equals(
+    avoidRes.action.src[0] === warmRes.action.src[0] &&
+    avoidRes.action.src[1] === warmRes.action.src[1] &&
+    avoidRes.action.dst[0] === warmRes.action.dst[0] &&
+    avoidRes.action.dst[1] === warmRes.action.dst[1],
+    false,
+    'ahead engine must avoid the warmed TT move that now triggers 3-fold draw'
+  );
+  assert.equals(avoidRes.score > 0, true, `expected positive score avoiding draw, got ${avoidRes.score}`);
+
+  // Behind by a Rook: White King has immediate 3-fold draw move (2,7)->(1,7).
+  const behindBoard = mkBoard([whtKing(2, 7), blkKing(2, 0), blkRook(0, 5)], { sideToMove: Side.WHITE });
+  const drawNext = behindBoard.makeMove([2, 7], [1, 7]);
+  const behindCurrentKey = computePositionKey(
+    behindBoard.getRows(), behindBoard.enPassant, behindBoard.sideToMove);
+  const drawNextKey = computePositionKey(
+    drawNext.getRows(), drawNext.enPassant, drawNext.sideToMove);
+  const behindTwofold = behindBoard.copy({
+    positionHistory: { [behindCurrentKey]: 1, [drawNextKey]: 2 },
+  });
+  const engBehind = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const saveRes = engBehind.computeMove(behindTwofold);
+  utils.enableLogging();
+  assert.deepEquals(saveRes.action.src, [2, 7]);
+  assert.deepEquals(saveRes.action.dst, [1, 7]);
+  assert.equals(Math.abs(saveRes.score - 1.60) < 1e-9, true, `expected +1.60 draw save score, got ${saveRes.score}`);
+});
+
+addTest('Engine scores 2-fold-in-search (_isSearchRep) nodes immediately with drawContemptScore', () => {
+  const mkBoard = (pieces, extra = {}) => new Board(Object.assign({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => pieces.find((p) => p.x === x && p.y === y) || null)
+    ),
+  }, extra));
+  const baseBoard = mkBoard([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { sideToMove: Side.WHITE });
+  let cycleSb = fromBoard(baseBoard);
+  cycleSb = cycleSb.applyAction({ src: [0, 5], dst: [1, 5], type: MoveType.MOVE });
+  cycleSb = cycleSb.applyAction({ src: [2, 0], dst: [3, 0], type: MoveType.MOVE });
+  cycleSb = cycleSb.applyAction({ src: [1, 5], dst: [0, 5], type: MoveType.MOVE });
+  cycleSb = cycleSb.applyAction({ src: [3, 0], dst: [2, 0], type: MoveType.MOVE });
+  assert.equals(cycleSb.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(cycleSb._isSearchRep, true);
+
+  const engine = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const res = engine.computeMove(cycleSb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(Math.abs(res.score - (-1.90)) < 1e-9, true, `expected -1.90 contempt score, got ${res.score}`);
+  assert.equals(res.action, null);
 });

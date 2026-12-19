@@ -1,6 +1,8 @@
 // jshint esversion: 6
 
 import {Pawn} from '../../core/pawn.mjs';
+import {Knight} from '../../core/knight.mjs';
+import {Rook} from '../../core/rook.mjs';
 import {King} from '../../core/king.mjs';
 import {Side, MoveType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
@@ -482,4 +484,48 @@ addTest(
       // then
       MoveType.PROMOTION_ATTACK
     );
+  });
+
+addTest(
+  'Can identify sacrifice onto promotion rank as PROMOTION (white & black) and reject ally KING',
+  () => {
+    const makeBoard = (pieces) => ({
+      isWithinBoundaries: (x, y) => x >= 0 && y >= 0 && x < 5 && y < 8,
+      containsPieceAt: (x, y) => pieces.some((p) => p.x === x && p.y === y),
+      getPieceAt: (x, y) => pieces.find((p) => p.x === x && p.y === y) || null
+    });
+
+    const wPawn = new Pawn({ position: [1, 1], side: Side.WHITE });
+    const wBoard = makeBoard([
+      wPawn,
+      new Rook({ position: [0, 0], side: Side.WHITE }),
+      new Knight({ position: [2, 0], side: Side.WHITE })
+    ]);
+    assert.equals(wPawn.computeMoveType(wBoard, 0, 0), MoveType.PROMOTION);
+    assert.equals(wPawn.computeMoveType(wBoard, 2, 0), MoveType.PROMOTION);
+
+    const wPawnToAllyPawn = makeBoard([
+      wPawn,
+      new Pawn({ position: [0, 0], side: Side.WHITE }),
+      new King({ position: [2, 0], side: Side.WHITE })
+    ]);
+    assert.equals(wPawn.computeMoveType(wPawnToAllyPawn, 0, 0), MoveType.PROMOTION);
+    assert.equals(wPawn.computeMoveType(wPawnToAllyPawn, 2, 0), MoveType.INVALID);
+
+    const bPawn = new Pawn({ position: [1, 6], side: Side.BLACK });
+    const bBoard = makeBoard([
+      bPawn,
+      new Rook({ position: [0, 7], side: Side.BLACK }),
+      new Knight({ position: [2, 7], side: Side.BLACK })
+    ]);
+    assert.equals(bPawn.computeMoveType(bBoard, 0, 7), MoveType.PROMOTION);
+    assert.equals(bPawn.computeMoveType(bBoard, 2, 7), MoveType.PROMOTION);
+
+    const bPawnToAllyPawn = makeBoard([
+      bPawn,
+      new Pawn({ position: [0, 7], side: Side.BLACK }),
+      new King({ position: [2, 7], side: Side.BLACK })
+    ]);
+    assert.equals(bPawn.computeMoveType(bPawnToAllyPawn, 0, 7), MoveType.PROMOTION);
+    assert.equals(bPawn.computeMoveType(bPawnToAllyPawn, 2, 7), MoveType.INVALID);
   });

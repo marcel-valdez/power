@@ -667,3 +667,167 @@ addTest('SearchBoard: randomized differential test (>= 100 games) matches core/b
   );
   assert.equals(totalPlies >= 1000, true, `expected >= 1000 plies, got ${totalPlies}`);
 });
+
+addTest('SearchBoard._hasRepRisk tracks active 2-fold risk and clears on irreversible moves', () => {
+  // 1. Fresh starting board has no repetition risk.
+  const startSb = fromBoard(new Board());
+  assert.equals(startSb._hasRepRisk, false);
+
+  // 2. Active 2-fold matching root piece count and pawn layout sets _hasRepRisk = true.
+  const basePieces = [
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 6], power: 0 }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ];
+  const baseBoard = createBoardWithPieces(basePieces, { sideToMove: Side.WHITE });
+  const shiftedBoard = baseBoard.makeMove([0, 5], [1, 5]);
+  const shiftedKey = computePositionKey(
+    shiftedBoard.getRows(), shiftedBoard.enPassant, shiftedBoard.sideToMove);
+  const currentKey = computePositionKey(
+    baseBoard.getRows(), baseBoard.enPassant, baseBoard.sideToMove);
+  const activeTwofoldBoard = baseBoard.copy({
+    positionHistory: { [currentKey]: 1, [shiftedKey]: 2 },
+  });
+  assert.equals(fromBoard(activeTwofoldBoard)._hasRepRisk, true);
+
+  // 3. Stale 2-fold from before a capture (different piece count) must NOT trigger _hasRepRisk.
+  const preCaptureBoard = createBoardWithPieces([
+    ...basePieces,
+    new Pawn({ side: Side.BLACK, position: [4, 2], power: 0 }),
+  ], { sideToMove: Side.WHITE });
+  const preCaptureKey = computePositionKey(
+    preCaptureBoard.getRows(), preCaptureBoard.enPassant, preCaptureBoard.sideToMove);
+  const staleCaptureBoard = baseBoard.copy({
+    positionHistory: { [currentKey]: 1, [preCaptureKey]: 2 },
+  });
+  assert.equals(fromBoard(staleCaptureBoard)._hasRepRisk, false);
+
+  // 4. Stale 2-fold from before a pawn move (same piece count, different pawn square) must NOT trigger.
+  const prePawnBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 5], power: 0 }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { sideToMove: Side.WHITE });
+  const prePawnKey = computePositionKey(
+    prePawnBoard.getRows(), prePawnBoard.enPassant, prePawnBoard.sideToMove);
+  const stalePawnBoard = baseBoard.copy({
+    positionHistory: { [currentKey]: 1, [prePawnKey]: 2 },
+  });
+  assert.equals(fromBoard(stalePawnBoard)._hasRepRisk, false);
+
+  // 5. Repetition transitions during search: quiet cycle sets & preserves, irreversible resets.
+  let sb = fromBoard(baseBoard);
+  assert.equals(sb._hasRepRisk, false);
+  // White R (0,5)->(1,5), Black K (2,0)->(3,0), White R (1,5)->(0,5), Black K (3,0)->(2,0) => count 2!
+  sb = sb.applyAction({ src: [0, 5], dst: [1, 5], type: MoveType.MOVE });
+  assert.equals(sb._hasRepRisk, false);
+  sb = sb.applyAction({ src: [2, 0], dst: [3, 0], type: MoveType.MOVE });
+  sb = sb.applyAction({ src: [1, 5], dst: [0, 5], type: MoveType.MOVE });
+  sb = sb.applyAction({ src: [3, 0], dst: [2, 0], type: MoveType.MOVE });
+  assert.equals(sb._hasRepRisk, true, 'repeating root position to count 2 sets _hasRepRisk');
+
+  // Quiet reversible move preserves _hasRepRisk.
+  const afterQuiet = sb.applyAction({ src: [2, 7], dst: [3, 7], type: MoveType.MOVE });
+  assert.equals(afterQuiet._hasRepRisk, true, 'quiet reversible move preserves _hasRepRisk');
+
+  // Irreversible pawn push clears _hasRepRisk.
+  const afterPawnPush = sb.applyAction({ src: [1, 6], dst: [1, 4], type: MoveType.MOVE });
+  assert.equals(afterPawnPush._hasRepRisk, false, 'pawn move clears _hasRepRisk');
+
+  // Irreversible sacrifice clears _hasRepRisk.
+  const afterSac = sb.applyAction({ src: [0, 5], dst: [1, 6], type: MoveType.SACRIFICE });
+  assert.equals(afterSac._hasRepRisk, false, 'sacrifice clears _hasRepRisk');
+
+  // Irreversible capture clears _hasRepRisk.
+  const capBase = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new Rook({ side: Side.BLACK, position: [0, 2], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { sideToMove: Side.WHITE });
+  const capAlt = capBase.makeMove([2, 7], [3, 7]);
+  const capRiskBoard = capBase.copy({
+    positionHistory: {
+      [computePositionKey(capBase.getRows(), capBase.enPassant, capBase.sideToMove)]: 1,
+      [computePositionKey(capAlt.getRows(), capAlt.enPassant, capAlt.sideToMove)]: 2,
+    },
+  });
+  const capRiskSb = fromBoard(capRiskBoard);
+  assert.equals(capRiskSb._hasRepRisk, true);
+  const afterCapture = capRiskSb.applyAction(
+    { src: [0, 5], dst: [0, 2], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_WIN);
+  assert.equals(afterCapture._hasRepRisk, false, 'capture clears _hasRepRisk');
+});
+
+addTest('SearchBoard._isSearchRep detects 2-fold cycles back to root or intermediate search nodes', () => {
+  const baseBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 6], power: 0 }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { sideToMove: Side.WHITE });
+
+  // Fresh root has _isSearchRep === false.
+  const rootSb = fromBoard(baseBoard);
+  assert.equals(rootSb._isSearchRep, false);
+
+  // 4-ply cycle returning to root: gameStatus stays IN_PROGRESS (count 2), _isSearchRep === true.
+  let sb = rootSb.applyAction({ src: [0, 5], dst: [1, 5], type: MoveType.MOVE });
+  assert.equals(sb._isSearchRep, false);
+  const ply1Sb = sb;
+  sb = sb.applyAction({ src: [2, 0], dst: [3, 0], type: MoveType.MOVE });
+  sb = sb.applyAction({ src: [1, 5], dst: [0, 5], type: MoveType.MOVE });
+  const cycleToRoot = sb.applyAction({ src: [3, 0], dst: [2, 0], type: MoveType.MOVE });
+  assert.equals(cycleToRoot.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(cycleToRoot._isSearchRep, true, '4-ply cycle back to root sets _isSearchRep');
+  assert.equals(cycleToRoot._hasRepRisk, true);
+
+  // Non-repeating quiet move from a _isSearchRep node clears _isSearchRep while keeping _hasRepRisk.
+  const exitCycle = cycleToRoot.applyAction({ src: [2, 7], dst: [3, 7], type: MoveType.MOVE });
+  assert.equals(exitCycle._isSearchRep, false, 'non-repeating move clears _isSearchRep');
+  assert.equals(exitCycle._hasRepRisk, true, 'quiet move keeps _hasRepRisk');
+
+  // Irreversible pawn push from a _isSearchRep node clears both flags.
+  const irrevExit = cycleToRoot.applyAction({ src: [1, 6], dst: [1, 4], type: MoveType.MOVE });
+  assert.equals(irrevExit._isSearchRep, false);
+  assert.equals(irrevExit._hasRepRisk, false);
+
+  // 4-ply cycle returning to intermediate search node (ply 1 -> ply 5).
+  let mid = ply1Sb.applyAction({ src: [2, 0], dst: [3, 0], type: MoveType.MOVE });
+  mid = mid.applyAction({ src: [1, 5], dst: [2, 5], type: MoveType.MOVE });
+  mid = mid.applyAction({ src: [3, 0], dst: [2, 0], type: MoveType.MOVE });
+  const cycleToPly1 = mid.applyAction({ src: [2, 5], dst: [1, 5], type: MoveType.MOVE });
+  assert.equals(cycleToPly1.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(cycleToPly1._isSearchRep, true, '4-ply cycle back to ply 1 sets _isSearchRep');
+});
+
+addTest('SearchBoard: exact parity when pawn sacrifices ally Rook onto promotion rank', () => {
+  for (const pawnPower of [-2, 2]) {
+    const board = createBoardWithPieces([
+      new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+      new Pawn({ side: Side.WHITE, position: [1, 1], power: pawnPower }),
+      new Rook({ side: Side.WHITE, position: [0, 0], power: 2, canCastle: true }),
+      new King({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: false }),
+    ], { sideToMove: Side.WHITE, halfMoveClock: 7 });
+
+    const sb = fromBoard(board);
+    const action = { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION };
+    assert.equals(sb.getPieceAt(1, 1).computeMoveType(sb, 0, 0), MoveType.PROMOTION);
+
+    const cPending = board.makeMove([1, 1], [0, 0]);
+    const sPending = sb.applyAction(action);
+    assertParity(cPending, sPending, `pawnPower=${pawnPower} pending`);
+
+    for (const promoType of [PieceType.ROOK, PieceType.KNIGHT]) {
+      const cPromoted = cPending.setPromotion(promoType);
+      const sTwoStep = sPending.setPromotion(promoType);
+      const sOneStep = sb.applyAction(action, EngineOutcome.NONE, promoType);
+      assertParity(cPromoted, sTwoStep, `pawnPower=${pawnPower} 2-step ${promoType}`);
+      assertParity(cPromoted, sOneStep, `pawnPower=${pawnPower} 1-step ${promoType}`);
+      assert.equals(sOneStep.getPieceAt(0, 0).power, 0);
+      assert.equals(sOneStep.getPieceAt(0, 0).canCastle, false);
+    }
+  }
+});
