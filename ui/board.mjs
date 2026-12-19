@@ -975,12 +975,16 @@ export class BoardUi extends Component {
 </div>`;
       } else if (onlineStatus === OnlineStatus.PLAYING) {
         const sideLabel = playerSide === Side.WHITE ? 'White' : 'Black';
+        const isWaiting = pendingOnlineMove || currentSide !== playerSide;
         const turnLabel = pendingOnlineMove
           ? 'Sending move...'
           : (currentSide === playerSide ? 'Your turn' : "Opponent's turn");
         onlineStatusBar = html`
-<div class='invalid-move-banner-container' role='status'>
-  Playing as ${sideLabel} — ${turnLabel}
+<div class='online-status-bar' role='status'>
+  <div class='online-status-text'>Playing as ${sideLabel} — ${turnLabel}</div>
+  ${isWaiting
+    ? html`<div class='online-waiting-indicator' aria-label='Waiting for opponent'><span class='online-spinner' aria-hidden='true'></span></div>`
+    : null}
 </div>`;
       }
     }
@@ -1037,13 +1041,6 @@ ${boardUi}
   side=${isOnline ? playerSide : this.getNextSide()}
   onClick=${(type) => this.setPromotion(type)}
 />`;
-    } else if (isOnline &&
-      onlineStatus === OnlineStatus.PLAYING &&
-      currentSide === opponentSide &&
-      battleAnimation === null) {
-      boardUi = html`
-${boardUi}
-<div class='modal thinking' role='status'>Waiting for opponent's move...</div>`;
     } else if (!isOnline && currentSide === opponentSide && battleAnimation === null) {
       boardUi = html`
 ${boardUi}

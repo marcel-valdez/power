@@ -147,11 +147,26 @@ addTest('BoardUi Online PvP: match start as Black flips orientation and waits fo
   const engineMoves = engineCalls.filter((c) => c[0] === 'makeMove');
   assert.equals(engineMoves.length, 0);
 
-  // Render disables undo/redo and shows waiting modal instead of EngineThinkingModal
+  // Render disables undo/redo and shows spinner below status bar instead of a blocking modal
   const rendered = ui.render({}, ui.state);
   const toolbarNodes = findVNodes(rendered, (n) => n.type === BottomToolbar);
   assert.equals(toolbarNodes[0].props.undoDisabled, true);
   assert.equals(toolbarNodes[0].props.canRedo, false);
+  const modalNodes = findVNodes(
+    rendered,
+    (n) => n.props && typeof n.props.class === 'string' && n.props.class.includes('modal')
+  );
+  assert.equals(modalNodes.length, 0);
+  const statusBarNodes = findVNodes(
+    rendered,
+    (n) => n.props && typeof n.props.class === 'string' && n.props.class.includes('online-status-bar')
+  );
+  assert.equals(statusBarNodes.length, 1);
+  const spinnerNodes = findVNodes(
+    rendered,
+    (n) => n.props && typeof n.props.class === 'string' && n.props.class.includes('online-spinner')
+  );
+  assert.equals(spinnerNodes.length, 1);
 });
 
 addTest('BoardUi Online PvP: sends move and promotion, reconciles BOARD_UPDATE, runs battle animation', async () => {
@@ -160,6 +175,30 @@ addTest('BoardUi Online PvP: sends move and promotion, reconciles BOARD_UPDATE, 
   ui.selectCpuSide(CpuSide.ONLINE);
   ui.onOnlineConnected();
   ui.onOnlineMatchStarted({ playerSide: Side.WHITE });
+
+  // On player's own turn, status bar renders without spinner or modal
+  const whiteTurnRendered = ui.render({}, ui.state);
+  assert.equals(
+    findVNodes(
+      whiteTurnRendered,
+      (n) => n.props && typeof n.props.class === 'string' && n.props.class.includes('online-status-bar')
+    ).length,
+    1
+  );
+  assert.equals(
+    findVNodes(
+      whiteTurnRendered,
+      (n) => n.props && typeof n.props.class === 'string' && n.props.class.includes('online-spinner')
+    ).length,
+    0
+  );
+  assert.equals(
+    findVNodes(
+      whiteTurnRendered,
+      (n) => n.props && typeof n.props.class === 'string' && n.props.class.includes('modal')
+    ).length,
+    0
+  );
 
   // White plays [0,6] -> [0,5]
   ui.clickPiece([0, 6]);

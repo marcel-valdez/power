@@ -320,3 +320,37 @@ h1, h2, h3 {
 .knight-skip {
   color: blue;
 }
+
+.online-status-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 48px;
+  margin-top: 8px;
+}
+
+.online-status-text {
+  font-size: 0.95em;
+  text-align: center;
+}
+
+.online-waiting-indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.online-spinner {
+  width: 18px;
+  height: 18px;
+  border: 3px solid rgba(0, 0, 0, 0.15);
+  border-top-color: #4a6fa5;
+  border-radius: 50%;
+  animation: online-spin 0.8s linear infinite;
+}
+
+@keyframes online-spin {
+  to { transform: rotate(360deg); }
+}
