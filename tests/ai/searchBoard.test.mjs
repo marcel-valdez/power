@@ -9,7 +9,8 @@ import {GameStatus, MoveType, PieceType, Side} from '../../core/power.common.mjs
 import utils from '../../core/utils.mjs';
 import {computeBoardHash, computeBoardHashParts} from '../../ai/boardHash.mjs';
 import {evaluate, genActions} from '../../ai/eval.mjs';
-import {SearchBoard, fromBoard} from '../../ai/searchBoard.mjs';
+import {SearchBoard, MutableSearchBoard, fromBoard} from '../../ai/searchBoard.mjs';
+import {MOVE_TYPE_CODE} from '../../ai/transpositionTable.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
 
 utils.disableWarning();
@@ -830,4 +831,280 @@ addTest('SearchBoard: exact parity when pawn sacrifices ally Rook onto promotion
       assert.equals(sOneStep.getPieceAt(0, 0).canCastle, false);
     }
   }
+});
+
+const assertBoardStateParity = (sb, mb, context = '') => {
+  const prefix = context ? `[${context}] ` : '';
+  assert.equals(mb._h1, sb._h1, `${prefix}_h1`);
+  assert.equals(mb._h2, sb._h2, `${prefix}_h2`);
+  assert.equals(mb.gameStatus, sb.gameStatus, `${prefix}gameStatus`);
+  assert.equals(mb.sideToMove, sb.sideToMove, `${prefix}sideToMove`);
+  assert.equals(mb.halfMoveClock, sb.halfMoveClock, `${prefix}halfMoveClock`);
+  assert.equals(mb._hasRepRisk, sb._hasRepRisk, `${prefix}_hasRepRisk`);
+  assert.equals(mb._isSearchRep, sb._isSearchRep, `${prefix}_isSearchRep`);
+  if (sb.enPassant === null) {
+    assert.equals(mb.enPassant, null, `${prefix}enPassant should be null`);
+  } else {
+    assert.notNull(mb.enPassant, `${prefix}enPassant should be non-null`);
+    assert.equals(mb.enPassant.x, sb.enPassant.x, `${prefix}enPassant.x`);
+    assert.equals(mb.enPassant.y, sb.enPassant.y, `${prefix}enPassant.y`);
+    assert.equals(mb.enPassant.side, sb.enPassant.side, `${prefix}enPassant.side`);
+    assert.equals(mb.enPassant.type, sb.enPassant.type, `${prefix}enPassant.type`);
+    assert.equals(mb.enPassant.power, sb.enPassant.power, `${prefix}enPassant.power`);
+  }
+  const sRows = sb.getRows();
+  const mRows = mb.getRows();
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 5; x++) {
+      const sp = sRows[y][x];
+      const mp = mRows[y][x];
+      if (sp === null) {
+        assert.equals(mp, null, `${prefix}cell (${x},${y}) null`);
+      } else {
+        assert.notNull(mp, `${prefix}cell (${x},${y}) non-null`);
+        assert.equals(mp.type, sp.type, `${prefix}(${x},${y}).type`);
+        assert.equals(mp.side, sp.side, `${prefix}(${x},${y}).side`);
+        assert.equals(mp.power, sp.power, `${prefix}(${x},${y}).power`);
+        assert.equals(mp.x, sp.x, `${prefix}(${x},${y}).x`);
+        assert.equals(mp.y, sp.y, `${prefix}(${x},${y}).y`);
+        assert.equals(Boolean(mp.canCastle), Boolean(sp.canCastle), `${prefix}(${x},${y}).canCastle`);
+      }
+    }
+  }
+};
+
+addTest('MutableSearchBoard: exact make/unmake parity across all 7 move types and repetition flags', () => {
+  const mb = new MutableSearchBoard();
+  const checkMove = (board, action, outcome = EngineOutcome.NONE, promo = null, label = '') => {
+    const sb0 = fromBoard(board);
+    assert.equals(mb.loadFromBoard(board), true, `${label} loadFromBoard`);
+    assertBoardStateParity(sb0, mb, `${label} loaded`);
+    const sb1 = sb0.applyAction(action, outcome, promo);
+    mb.makeMoveCoords(
+      action.src[0], action.src[1], action.dst[0], action.dst[1],
+      MOVE_TYPE_CODE[action.type], outcome, promo
+    );
+    assertBoardStateParity(sb1, mb, `${label} after make`);
+    mb.unmakeMove();
+    assertBoardStateParity(sb0, mb, `${label} after unmake`);
+    assert.equals(mb._ply, 0, `${label} ply restored`);
+    assert.equals(mb._histLen, 0, `${label} histLen restored`);
+  };
+
+  // MOVE: quiet, single pawn push, double pawn push (enPassant)
+  const start = new Board();
+  checkMove(start, { src: [0, 6], dst: [0, 5], type: MoveType.MOVE }, EngineOutcome.NONE, null, 'single pawn');
+  checkMove(start, { src: [0, 6], dst: [0, 4], type: MoveType.MOVE }, EngineOutcome.NONE, null, 'double pawn');
+  checkMove(createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]), { src: [0, 5], dst: [1, 5], type: MoveType.MOVE }, EngineOutcome.NONE, null, 'quiet rook');
+
+  // CASTLE: White & Black, queenside & kingside
+  const castleW = createBoardWithPieces([
+    new Rook({ side: Side.WHITE, position: [0, 7], power: 0, canCastle: true }),
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: true }),
+    new Rook({ side: Side.WHITE, position: [4, 7], power: 0, canCastle: true }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: true }),
+  ]);
+  checkMove(castleW, { src: [2, 7], dst: [0, 7], type: MoveType.CASTLE }, EngineOutcome.NONE, null, 'W queenside');
+  checkMove(castleW, { src: [2, 7], dst: [4, 7], type: MoveType.CASTLE }, EngineOutcome.NONE, null, 'W kingside');
+  const castleB = createBoardWithPieces([
+    new Rook({ side: Side.BLACK, position: [0, 0], power: 0, canCastle: true }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: true }),
+    new Rook({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: true }),
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+  ], { sideToMove: Side.BLACK });
+  checkMove(castleB, { src: [2, 0], dst: [0, 0], type: MoveType.CASTLE }, EngineOutcome.NONE, null, 'B queenside');
+  checkMove(castleB, { src: [2, 0], dst: [4, 0], type: MoveType.CASTLE }, EngineOutcome.NONE, null, 'B kingside');
+
+  // SACRIFICE: keeps srcPiece.type with computeSacrificePower
+  const sacBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Knight({ side: Side.WHITE, position: [1, 5], power: 1, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [3, 5], power: -1, canCastle: true }),
+    new Pawn({ side: Side.WHITE, position: [2, 5], power: 0 }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]);
+  checkMove(sacBoard, { src: [3, 5], dst: [1, 5], type: MoveType.SACRIFICE }, EngineOutcome.NONE, null, 'sac R->N');
+  checkMove(sacBoard, { src: [3, 5], dst: [2, 5], type: MoveType.SACRIFICE }, EngineOutcome.NONE, null, 'sac R->P');
+
+  // ATTACK: win, lose, king capture, defender loses canCastle
+  const atkBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: true }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 1, canCastle: true }),
+    new Rook({ side: Side.BLACK, position: [0, 1], power: 0, canCastle: true }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: true }),
+  ]);
+  checkMove(atkBoard, { src: [0, 5], dst: [0, 1], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_WIN, null, 'atk win');
+  checkMove(atkBoard, { src: [0, 5], dst: [0, 1], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_LOSE, null, 'atk lose');
+  const kingAtkBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [2, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]);
+  checkMove(kingAtkBoard, { src: [2, 5], dst: [2, 0], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_WIN, null, 'atk king win');
+  checkMove(kingAtkBoard, { src: [2, 5], dst: [2, 0], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_LOSE, null, 'atk king lose');
+
+  // EN_PASSANT_ATTACK: win & lose
+  const epPawn = new Pawn({ side: Side.BLACK, position: [1, 3], power: 0 });
+  const epBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [0, 3], power: 0 }),
+    epPawn,
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { enPassant: epPawn, sideToMove: Side.WHITE });
+  checkMove(epBoard, { src: [0, 3], dst: [1, 2], type: MoveType.EN_PASSANT_ATTACK }, EngineOutcome.ALWAYS_WIN, null, 'ep win');
+  checkMove(epBoard, { src: [0, 3], dst: [1, 2], type: MoveType.EN_PASSANT_ATTACK }, EngineOutcome.ALWAYS_LOSE, null, 'ep lose');
+
+  // PROMOTION: 1-step & 2-step double-push preserving enPassant
+  const promoBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [0, 1], power: 2 }),
+    new Pawn({ side: Side.WHITE, position: [1, 2], power: -1 }),
+    new King({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: false }),
+  ]);
+  checkMove(promoBoard, { src: [0, 1], dst: [0, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.ROOK, 'promo1 R');
+  checkMove(promoBoard, { src: [0, 1], dst: [0, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.KNIGHT, 'promo1 N');
+  checkMove(promoBoard, { src: [1, 2], dst: [1, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.ROOK, 'promo2 R');
+  checkMove(promoBoard, { src: [1, 2], dst: [1, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.KNIGHT, 'promo2 N');
+
+  // PROMOTION via sacrificing a friendly Rook onto the promotion rank (white & black, R/N/null pending)
+  const promoSacW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 1], power: 2 }),
+    new Rook({ side: Side.WHITE, position: [0, 0], power: 2, canCastle: true }),
+    new King({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: false }),
+  ]);
+  checkMove(promoSacW, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.ROOK, 'promoSac W R');
+  checkMove(promoSacW, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.KNIGHT, 'promoSac W N');
+  checkMove(promoSacW, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, null, 'promoSac W null');
+  const promoSacB = createBoardWithPieces([
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.BLACK, position: [1, 6], power: -2 }),
+    new Rook({ side: Side.BLACK, position: [0, 7], power: 2, canCastle: true }),
+    new King({ side: Side.WHITE, position: [4, 7], power: 0, canCastle: false }),
+  ], { sideToMove: Side.BLACK });
+  checkMove(promoSacB, { src: [1, 6], dst: [0, 7], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.ROOK, 'promoSac B R');
+  checkMove(promoSacB, { src: [1, 6], dst: [0, 7], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.KNIGHT, 'promoSac B N');
+  checkMove(promoSacB, { src: [1, 6], dst: [0, 7], type: MoveType.PROMOTION }, EngineOutcome.NONE, null, 'promoSac B null');
+
+  // PROMOTION_ATTACK: win R/N, win vs King, lose vs non-Pawn, lose vs Pawn (promoType=null & R/N)
+  const promoAtkBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 1], power: 1 }),
+    new Rook({ side: Side.BLACK, position: [0, 0], power: 0, canCastle: true }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: true }),
+    new Pawn({ side: Side.BLACK, position: [3, 0], power: 0 }),
+    new Pawn({ side: Side.WHITE, position: [4, 1], power: 0 }),
+  ]);
+  checkMove(promoAtkBoard, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_WIN, PieceType.ROOK, 'pa win R');
+  checkMove(promoAtkBoard, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_WIN, PieceType.KNIGHT, 'pa win N');
+  checkMove(promoAtkBoard, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_LOSE, null, 'pa lose rook');
+  checkMove(promoAtkBoard, { src: [1, 1], dst: [2, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_WIN, PieceType.ROOK, 'pa win king');
+  checkMove(promoAtkBoard, { src: [1, 1], dst: [2, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_LOSE, null, 'pa lose king');
+  checkMove(promoAtkBoard, { src: [4, 1], dst: [3, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_LOSE, PieceType.ROOK, 'pa lose pawn R');
+  checkMove(promoAtkBoard, { src: [4, 1], dst: [3, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_LOSE, null, 'pa lose pawn null');
+
+  // Stale 2-fold filtering in loadFromBoard & 40-ply draw
+  const base = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 6], power: 0 }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { halfMoveClock: DRAW_HALFMOVE_LIMIT - 1 });
+  const preCap = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 6], power: 0 }),
+    new Pawn({ side: Side.BLACK, position: [4, 2], power: 0 }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]);
+  const staleB = base.copy({
+    positionHistory: {
+      [computePositionKey(base.getRows(), base.enPassant, base.sideToMove)]: 1,
+      [computePositionKey(preCap.getRows(), preCap.enPassant, preCap.sideToMove)]: 2,
+    },
+  });
+  checkMove(staleB, { src: [0, 5], dst: [1, 5], type: MoveType.MOVE }, EngineOutcome.NONE, null, '40-ply draw + stale 2-fold');
+});
+
+addTest('MutableSearchBoard: randomized recursive make/unmake differential fuzz (>= 50 trees, >= 1500 plies)', () => {
+  let seed = 0x51a7beef;
+  const rng = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const mb = new MutableSearchBoard();
+  let totalPlies = 0;
+
+  const explore = (sb, depth, ctx) => {
+    if (depth === 0 || sb.gameStatus !== GameStatus.IN_PROGRESS || sb.pendingPromotion) {
+      return;
+    }
+    const actions = genActions(sb, sb.sideToMove);
+    if (actions.length === 0) {
+      return;
+    }
+    const branchCount = Math.min(actions.length, depth >= 3 ? 2 : 3);
+    for (let i = 0; i < branchCount; i++) {
+      const action = actions[Math.floor(rng() * actions.length)];
+      const isStochastic = action.type === MoveType.ATTACK ||
+        action.type === MoveType.EN_PASSANT_ATTACK ||
+        action.type === MoveType.PROMOTION_ATTACK;
+      const isPromo = action.type === MoveType.PROMOTION ||
+        action.type === MoveType.PROMOTION_ATTACK;
+      const outcome = isStochastic
+        ? (rng() < 0.5 ? EngineOutcome.ALWAYS_WIN : EngineOutcome.ALWAYS_LOSE)
+        : EngineOutcome.NONE;
+      const promo = isPromo
+        ? (action.type === MoveType.PROMOTION_ATTACK && outcome === EngineOutcome.ALWAYS_LOSE
+          ? null
+          : (rng() < 0.5 ? PieceType.ROOK : PieceType.KNIGHT))
+        : null;
+
+      const sbNext = sb.applyAction(action, outcome, promo);
+      mb.makeMoveCoords(
+        action.src[0], action.src[1], action.dst[0], action.dst[1],
+        MOVE_TYPE_CODE[action.type], outcome, promo
+      );
+      totalPlies++;
+      assertBoardStateParity(sbNext, mb, `${ctx} d${depth} ${action.type}`);
+      explore(sbNext, depth - 1, `${ctx}>${i}`);
+      mb.unmakeMove();
+      assertBoardStateParity(sb, mb, `${ctx} d${depth} unmake ${action.type}`);
+    }
+  };
+
+  for (let t = 0; t < 60; t++) {
+    let root = new Board();
+    // Play a few random opening plies so trees span opening, midgame, tactics, and repetition cycles.
+    const warmupPlies = Math.floor(rng() * 14);
+    for (let w = 0; w < warmupPlies && root.gameStatus === GameStatus.IN_PROGRESS; w++) {
+      const acts = genActions(root, root.sideToMove);
+      if (acts.length === 0) break;
+      const a = acts[Math.floor(rng() * acts.length)];
+      const out = (a.type === MoveType.ATTACK || a.type === MoveType.EN_PASSANT_ATTACK || a.type === MoveType.PROMOTION_ATTACK)
+        ? (rng() < 0.5 ? EngineOutcome.ALWAYS_WIN : EngineOutcome.ALWAYS_LOSE)
+        : EngineOutcome.NONE;
+      let nxt = root.makeMove(a.src, a.dst, out);
+      if (nxt.pendingPromotion) {
+        nxt = nxt.setPromotion(rng() < 0.5 ? PieceType.ROOK : PieceType.KNIGHT);
+      }
+      root = nxt;
+    }
+    if (root.gameStatus !== GameStatus.IN_PROGRESS || root.pendingPromotion) {
+      continue;
+    }
+    const sbRoot = fromBoard(root);
+    assert.equals(mb.loadFromBoard(root), true);
+    assertBoardStateParity(sbRoot, mb, `tree-${t} root`);
+    explore(sbRoot, 4, `tree-${t}`);
+    assert.equals(mb._ply, 0, `tree-${t} ply=0`);
+    assert.equals(mb._histLen, 0, `tree-${t} histLen=0`);
+  }
+
+  utils.log(`[mutable-fuzz] verified ${totalPlies} recursive make/unmake plies`);
+  assert.equals(totalPlies >= 1500, true, `expected >= 1500 plies, got ${totalPlies}`);
 });

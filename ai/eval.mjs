@@ -14,9 +14,6 @@ import {
   checkNotNullOrUndefined
 } from '../core/preconditions.mjs';
 import {
-  SearchBoard
-} from './searchBoard.mjs';
-import {
   MOVE_TYPE_CODE,
   NO_PACKED_MOVE,
   packAction
@@ -968,7 +965,7 @@ const genPackedActionsStd8x5 = (board, rows, side, outMoves) => {
 
 export const genPackedActions = (board, side, outMoves) => {
   const rows = board.getRows();
-  if ((board instanceof SearchBoard) || isStd8x5Board(rows)) {
+  if (board._isFastBoard === true || isStd8x5Board(rows)) {
     return genPackedActionsStd8x5(board, rows, side, outMoves);
   }
   const actions = genActions(board, side);
@@ -1153,7 +1150,7 @@ export const evaluate = (board, side) => {
   }
 
   const rows = board.getRows();
-  if ((board instanceof SearchBoard) || isStd8x5Board(rows)) {
+  if (board._isFastBoard === true || isStd8x5Board(rows)) {
     return evaluateStd8x5(rows, side, board.sideToMove);
   }
 
