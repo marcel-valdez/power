@@ -11,7 +11,7 @@ export class ResetButton extends Component {
   type='button'
   title='Reset the board to initial state.'
   onClick=${onClick}>
-RESET
+Reset
 </button>`;
   }
 }

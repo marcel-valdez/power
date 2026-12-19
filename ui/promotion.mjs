@@ -1,16 +1,19 @@
+// jshint esversion: 6
+
 import {html, Component} from '../ui/renderer.mjs';
 import {PieceType, Side} from '../core/power.common.mjs';
+import {getSolidPieceGlyph} from '../ui/uiHelpers.mjs';
 
 
 class PromoCellUi extends Component {
-  getCellHtmlContent(pieceType, side) {
-    switch(pieceType) {
+  getLabelForType(pieceType) {
+    switch (pieceType) {
     case PieceType.KNIGHT:
-      return side == Side.WHITE ? '♘' : '♞';
+      return 'Knight';
     case PieceType.ROOK:
-      return side == Side.WHITE ? '♖' : '♜';
+      return 'Rook';
     default:
-      throw 'Piece type ${piece.type} is not a valid promotion type.';
+      throw new Error(`Piece type ${pieceType} is not a valid promotion type.`);
     }
   }
 
@@ -19,8 +22,20 @@ class PromoCellUi extends Component {
     type = PieceType.ROOK,
     side = Side.WHITE
   }, {}) {
-    const content = this.getCellHtmlContent(type, side);
-    return html`<td class='square' onClick=${() => onClick()}>${content}</td>`;
+    const glyph = getSolidPieceGlyph(type);
+    const label = this.getLabelForType(type);
+    const glyphClass = side === Side.WHITE
+      ? 'promo-glyph side-white'
+      : 'promo-glyph side-black';
+    return html`
+<button
+  type='button'
+  class='promo-option'
+  aria-label=${`Promote to ${label}`}
+  onClick=${() => onClick()}>
+  <span class=${glyphClass} aria-hidden='true'>${glyph}</span>
+  <span class='promo-label'>${label}</span>
+</button>`;
   }
 }
 
@@ -29,17 +44,25 @@ export class PromotionUi extends Component {
   render({
     onClick = (type = PieceType.ROOK) => {},
     side = Side.WHITE }, { }) {
-    return html`<table class='power-table modal'>
-<tr class='power-row'>
-<${PromoCellUi}
-  side=${side}
-  type=${PieceType.KNIGHT}
-  onClick=${() => onClick(PieceType.KNIGHT)} />
-<${PromoCellUi}
-  side=${side}
-  type=${PieceType.ROOK}
-  onClick=${() => onClick(PieceType.ROOK)} />
-</tr>
-</table>`;
+    return html`
+<div class='modal-backdrop'>
+  <div
+    class='modal promotion-modal'
+    role='dialog'
+    aria-modal='true'
+    aria-label='Choose promotion piece'>
+    <p class='promotion-title'>Promote pawn to:</p>
+    <div class='promotion-options'>
+      <${PromoCellUi}
+        side=${side}
+        type=${PieceType.KNIGHT}
+        onClick=${() => onClick(PieceType.KNIGHT)} />
+      <${PromoCellUi}
+        side=${side}
+        type=${PieceType.ROOK}
+        onClick=${() => onClick(PieceType.ROOK)} />
+    </div>
+  </div>
+</div>`;
   }
 }
