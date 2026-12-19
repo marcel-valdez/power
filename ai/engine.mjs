@@ -249,19 +249,39 @@ export function Engine({
           checkNotNullOrUndefined(state);
           checkNotNullOrUndefined(depth);
 
+          if (boards.length === 1) {
+            return doComputeMove(boards[0], state, depth, depthLimit, timeLimit);
+          }
+
           const isMax = playingSide === state.curSide;
-          const isMin = !isMax;
-          return boards.map(
-            board => doComputeMove(
-              board, state, depth, depthLimit, timeLimit))
-            .reduce((a, b) =>
-              (isMax && a.score >= b.score) ||
-               (isMin && a.score <= b.score) ? a : b);
+          let best = doComputeMove(
+            boards[0], state, depth, depthLimit, timeLimit);
+          for (let i = 1; i < boards.length; i++) {
+            const candidate = doComputeMove(
+              boards[i], state, depth, depthLimit, timeLimit);
+            if ((isMax && candidate.score > best.score) ||
+                (!isMax && candidate.score < best.score)) {
+              best = candidate;
+            }
+          }
+          return best;
         };
 
   const getDepthLimitForBoard = (board) => {
-    const pieceCount = board.getRows().flat(2)
-      .filter(cell => cell !== null).length;
+    let pieceCount = 0;
+    const rows = board.getRows();
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      if (Array.isArray(row)) {
+        for (let c = 0; c < row.length; c++) {
+          if (row[c] !== null && row[c] !== undefined) {
+            pieceCount++;
+          }
+        }
+      } else if (row !== null && row !== undefined) {
+        pieceCount++;
+      }
+    }
     if (pieceCount <= 15 && pieceCount > 10) {
       return Math.round(maxDepth * 1.1);
     }
@@ -349,20 +369,17 @@ export function Engine({
         actionTimeLimit = now() + (branchTimeLimit / validActions.length);
       }
 
-      const score =
-            possibilities.map(({ boards, odds }) => {
-              const { score: possibleScore } = computeBestBoard(
-                boards,
-                nextState,
-                depth + 1,
-                depthLimit,
-                actionTimeLimit);
-              return {
-                odds,
-                possibleScore
-              };
-            }).map(({ possibleScore, odds }) => possibleScore * odds)
-              .reduce((a, b) => a + b);
+      let score = 0;
+      for (let j = 0; j < possibilities.length; j++) {
+        const { boards, odds } = possibilities[j];
+        const { score: possibleScore } = computeBestBoard(
+          boards,
+          nextState,
+          depth + 1,
+          depthLimit,
+          actionTimeLimit);
+        score += possibleScore * odds;
+      }
 
       if (isMax && bestScore < score) {
         bestScore = score;

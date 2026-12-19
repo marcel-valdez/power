@@ -530,3 +530,206 @@ addTest('evaluate: passed pawn receives +0.5 position multiplier bonus', () => {
     0.25
   );
 });
+
+addTest(
+  'evaluate and genActions: match baseline on starting, midgame, and 1D boards',
+  () => {
+    const formatActions = (actions) => actions.map(
+      (a) => `${a.src[0]},${a.src[1]}->${a.dst[0]},${a.dst[1]}:${a.type}`
+    );
+
+    const starting = new Board();
+    assert.equals(evaluate(starting, Side.WHITE), 0);
+    assert.equals(evaluate(starting, Side.BLACK), 0);
+    assert.deepEquals(formatActions(genActions(starting, Side.WHITE)), [
+      '0,6->0,5:MOVE',
+      '0,6->0,4:MOVE',
+      '1,6->1,5:MOVE',
+      '1,6->1,4:MOVE',
+      '2,6->2,5:MOVE',
+      '2,6->2,4:MOVE',
+      '3,6->3,5:MOVE',
+      '3,6->3,4:MOVE',
+      '4,6->4,5:MOVE',
+      '4,6->4,4:MOVE',
+      '0,7->0,6:SACRIFICE',
+      '0,7->1,7:SACRIFICE',
+      '1,7->1,5:MOVE',
+      '1,7->3,7:SACRIFICE',
+      '1,7->3,5:MOVE',
+      '3,7->3,5:MOVE',
+      '3,7->1,7:SACRIFICE',
+      '3,7->1,5:MOVE',
+      '4,7->4,6:SACRIFICE',
+      '4,7->3,7:SACRIFICE'
+    ]);
+    assert.deepEquals(formatActions(genActions(starting, Side.BLACK)), [
+      '0,0->0,1:SACRIFICE',
+      '0,0->1,0:SACRIFICE',
+      '1,0->1,2:MOVE',
+      '1,0->3,0:SACRIFICE',
+      '1,0->3,2:MOVE',
+      '3,0->3,2:MOVE',
+      '3,0->1,0:SACRIFICE',
+      '3,0->1,2:MOVE',
+      '4,0->4,1:SACRIFICE',
+      '4,0->3,0:SACRIFICE',
+      '0,1->0,2:MOVE',
+      '0,1->0,3:MOVE',
+      '1,1->1,2:MOVE',
+      '1,1->1,3:MOVE',
+      '2,1->2,2:MOVE',
+      '2,1->2,3:MOVE',
+      '3,1->3,2:MOVE',
+      '3,1->3,3:MOVE',
+      '4,1->4,2:MOVE',
+      '4,1->4,3:MOVE'
+    ]);
+
+    // Midgame with passed pawns, rooks, knights, kings, attacks, and sacrifices.
+    const midgame = makeBoard([
+      blkKing(2, 0, 1),
+      blkRook(0, 1, 0),
+      blkRook(4, 2, -2),
+      blkRook(4, 3, -1),
+      blkKnight(1, 2, 1),
+      blkKnight(0, 5, -1),
+      blkPawn(0, 2, 0),
+      blkPawn(2, 5, -1),
+      blkPawn(3, 5, 1),
+      whtRook(0, 3, 2),
+      whtRook(2, 2, 3),
+      whtKnight(2, 3, 2),
+      whtKnight(2, 6, 1),
+      whtPawn(1, 4, 0),
+      whtPawn(4, 1, 1),
+      whtKing(2, 7, 0),
+    ]);
+    assert.equals(evaluate(midgame, Side.WHITE), -56.425);
+    assert.equals(evaluate(midgame, Side.BLACK), 56.425);
+    assert.deepEquals(formatActions(genActions(midgame, Side.WHITE)), [
+      '4,1->4,0:PROMOTION',
+      '2,2->2,1:MOVE',
+      '2,2->2,0:ATTACK',
+      '2,2->2,3:SACRIFICE',
+      '2,2->3,2:MOVE',
+      '2,2->4,2:ATTACK',
+      '2,2->1,2:ATTACK',
+      '0,3->0,2:ATTACK',
+      '0,3->0,4:MOVE',
+      '0,3->0,5:ATTACK',
+      '0,3->1,3:MOVE',
+      '0,3->2,3:SACRIFICE',
+      '2,3->2,4:MOVE',
+      '2,3->3,4:MOVE',
+      '2,3->3,3:MOVE',
+      '2,3->3,2:MOVE',
+      '2,3->1,3:MOVE',
+      '2,3->2,1:MOVE',
+      '2,3->0,5:ATTACK',
+      '2,3->0,1:ATTACK',
+      '1,4->1,3:MOVE',
+      '1,4->0,3:SACRIFICE',
+      '1,4->2,3:SACRIFICE',
+      '2,6->3,7:MOVE',
+      '2,6->3,6:MOVE',
+      '2,6->1,7:MOVE',
+      '2,6->1,6:MOVE',
+      '2,6->1,5:MOVE',
+      '2,6->2,4:MOVE',
+      '2,6->4,4:MOVE',
+      '2,7->3,7:MOVE',
+      '2,7->3,6:MOVE',
+      '2,7->1,7:MOVE',
+      '2,7->1,6:MOVE'
+    ]);
+    assert.deepEquals(formatActions(genActions(midgame, Side.BLACK)), [
+      '2,0->2,1:MOVE',
+      '2,0->3,0:MOVE',
+      '2,0->3,1:MOVE',
+      '2,0->1,0:MOVE',
+      '2,0->1,1:MOVE',
+      '0,1->0,2:SACRIFICE',
+      '0,1->0,0:MOVE',
+      '0,1->1,1:MOVE',
+      '0,1->2,1:MOVE',
+      '0,1->3,1:MOVE',
+      '0,1->4,1:ATTACK',
+      '1,2->1,3:MOVE',
+      '1,2->1,1:MOVE',
+      '1,2->2,1:MOVE',
+      '1,2->3,2:MOVE',
+      '1,2->3,4:MOVE',
+      '4,2->4,3:SACRIFICE',
+      '4,2->4,1:ATTACK',
+      '4,2->3,2:MOVE',
+      '4,2->2,2:ATTACK',
+      '4,3->4,4:MOVE',
+      '4,3->4,5:MOVE',
+      '4,3->4,6:MOVE',
+      '4,3->4,7:MOVE',
+      '4,3->4,2:SACRIFICE',
+      '4,3->3,3:MOVE',
+      '4,3->2,3:ATTACK',
+      '0,5->0,6:MOVE',
+      '0,5->0,4:MOVE',
+      '0,5->1,5:MOVE',
+      '0,5->1,6:MOVE',
+      '0,5->2,3:ATTACK',
+      '3,5->3,6:MOVE',
+      '3,5->3,7:PROMOTION',
+      '3,5->2,6:ATTACK'
+    ]);
+
+    // Knight attacking king, rook, weaker knight, and weaker pawn.
+    const knightAttacks = makeBoard([
+      blkKing(0, 1, 0),
+      blkRook(4, 1, 1),
+      blkKnight(0, 5, -1),
+      blkPawn(4, 5, -2),
+      whtPawn(1, 2, 0),
+      whtPawn(3, 2, 0),
+      blkPawn(1, 4, 0),
+      blkPawn(3, 4, 0),
+      whtKnight(2, 3, 2),
+      whtKing(2, 7, 0),
+    ]);
+    assert.equals(evaluate(knightAttacks, Side.WHITE), -27.407);
+    assert.equals(evaluate(knightAttacks, Side.BLACK), 27.407);
+    assert.deepEquals(formatActions(genActions(knightAttacks, Side.WHITE)), [
+      '1,2->1,1:MOVE',
+      '1,2->1,0:PROMOTION',
+      '1,2->0,1:ATTACK',
+      '3,2->3,1:MOVE',
+      '3,2->3,0:PROMOTION',
+      '3,2->4,1:ATTACK',
+      '2,3->2,2:MOVE',
+      '2,3->2,4:MOVE',
+      '2,3->3,3:MOVE',
+      '2,3->1,3:MOVE',
+      '2,3->4,5:ATTACK',
+      '2,3->4,1:ATTACK',
+      '2,3->0,5:ATTACK',
+      '2,3->0,1:ATTACK',
+      '2,7->2,6:MOVE',
+      '2,7->3,7:MOVE',
+      '2,7->3,6:MOVE',
+      '2,7->1,7:MOVE',
+      '2,7->1,6:MOVE'
+    ]);
+
+    // Synthetic 1D board containing null and undefined entries.
+    const oneDBoard = new Board({
+      squares: [
+        new Rook({ side: Side.WHITE, power: 2 }),
+        null,
+        new Knight({ side: Side.BLACK, power: -1 }),
+        undefined,
+        new Pawn({ side: Side.WHITE, power: 1 }),
+      ]
+    });
+    assert.equals(evaluate(oneDBoard, Side.WHITE), 9.25);
+    assert.equals(evaluate(oneDBoard, Side.BLACK), -9.25);
+    assert.deepEquals(genActions(oneDBoard, Side.WHITE), []);
+    assert.deepEquals(genActions(oneDBoard, Side.BLACK), []);
+  });
