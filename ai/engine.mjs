@@ -18,9 +18,13 @@ import {
 import {
   TranspositionTable,
   TT_BOUND,
-  TT_BOUND_FLAG
+  TT_BOUND_FLAG,
+  NO_PACKED_MOVE,
+  MOVE_TYPE_CODE,
+  MOVE_TYPE_BY_CODE,
+  unpackAction
 } from '../ai/transpositionTable.mjs';
-import {genActions, evaluate} from '../ai/eval.mjs';
+import {genPackedActions, evaluate} from '../ai/eval.mjs';
 import {computeBoardHashParts} from '../ai/boardHash.mjs';
 import {SearchBoard, fromBoard} from '../ai/searchBoard.mjs';
 
@@ -51,24 +55,29 @@ const TARGET_PIECE_VALUES = Object.freeze({
   [PieceType.PAWN]: 1
 });
 
-const actionsMatch = (a, b) =>
-  Boolean(a && b && a.type === b.type && a.src && a.dst && b.src && b.dst &&
-    a.src[0] === b.src[0] && a.src[1] === b.src[1] &&
-    a.dst[0] === b.dst[0] && a.dst[1] === b.dst[1]);
+const MAX_PLY = 64;
 
 /**
  * Computes a deterministic move-ordering priority (higher is searched first)
  * so alpha-beta/Star1 cutoffs trigger early and PV/TT best moves are tried first.
  */
-const getActionPriority = (board, action, curSide, preferredMove) => {
-  if (actionsMatch(action, preferredMove)) {
+const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) => {
+  if (packedMove === preferredPackedMove && preferredPackedMove !== NO_PACKED_MOVE) {
     return 10000;
   }
 
-  switch (action.type) {
-  case MoveType.PROMOTION_ATTACK: {
-    const attacker = board.getPieceAt(action.src[0], action.src[1]);
-    const defender = board.getPieceAt(action.dst[0], action.dst[1]);
+  const typeCode = (packedMove >>> 12) & 0xF;
+  const srcIdx = (packedMove >>> 6) & 0x3F;
+  const dstIdx = packedMove & 0x3F;
+  const srcX = srcIdx % 5;
+  const srcY = (srcIdx / 5) | 0;
+  const dstX = dstIdx % 5;
+  const dstY = (dstIdx / 5) | 0;
+
+  switch (typeCode) {
+  case MOVE_TYPE_CODE.PROMOTION_ATTACK: {
+    const attacker = board.getPieceAt(srcX, srcY);
+    const defender = board.getPieceAt(dstX, dstY);
     if (defender && defender.type === PieceType.KING) {
       return 6500;
     }
@@ -78,16 +87,13 @@ const getActionPriority = (board, action, curSide, preferredMove) => {
       : 0;
     return 5000 + targetValue * 100 + Math.round(winOdds * 50);
   }
-  case MoveType.PROMOTION:
+  case MOVE_TYPE_CODE.PROMOTION:
     return 4500;
-  case MoveType.ATTACK:
-  case MoveType.EN_PASSANT_ATTACK: {
-    const defX = action.dst[0];
-    const defY = action.type === MoveType.EN_PASSANT_ATTACK
-      ? action.src[1]
-      : action.dst[1];
-    const attacker = board.getPieceAt(action.src[0], action.src[1]);
-    const defender = board.getPieceAt(defX, defY);
+  case MOVE_TYPE_CODE.ATTACK:
+  case MOVE_TYPE_CODE.EN_PASSANT_ATTACK: {
+    const defY = typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK ? srcY : dstY;
+    const attacker = board.getPieceAt(srcX, srcY);
+    const defender = board.getPieceAt(dstX, defY);
     const winOdds = (attacker && defender)
       ? computePieceWinOdds(attacker, defender)
       : 0;
@@ -97,47 +103,40 @@ const getActionPriority = (board, action, curSide, preferredMove) => {
     const targetValue = defender ? (TARGET_PIECE_VALUES[defender.type] || 0) : 0;
     return 2000 + targetValue * 100 + Math.round(winOdds * 50);
   }
-  case MoveType.CASTLE:
+  case MOVE_TYPE_CODE.CASTLE:
     return 1000;
-  case MoveType.MOVE: {
-    const rankBonus = curSide === Side.WHITE
-      ? (7 - action.dst[1])
-      : action.dst[1];
-    const centerBonus = action.dst[0] === 2
-      ? 2
-      : (action.dst[0] === 1 || action.dst[0] === 3 ? 1 : 0);
+  case MOVE_TYPE_CODE.MOVE: {
+    const rankBonus = curSide === Side.WHITE ? (7 - dstY) : dstY;
+    const centerBonus = dstX === 2 ? 2 : (dstX === 1 || dstX === 3 ? 1 : 0);
     return 500 + rankBonus * 4 + centerBonus;
   }
-  case MoveType.SACRIFICE:
+  case MOVE_TYPE_CODE.SACRIFICE:
     return 100;
   default:
     return 0;
   }
 };
 
-const orderActions = (board, validActions, curSide, preferredMove) => {
-  const n = validActions.length;
-  if (n <= 1) {
-    return validActions;
+const orderPackedMoves = (board, moves, prios, count, curSide, preferredPackedMove) => {
+  if (count <= 1) {
+    return;
   }
-  const priorities = new Array(n);
-  for (let i = 0; i < n; i++) {
-    priorities[i] = getActionPriority(board, validActions[i], curSide, preferredMove);
+  for (let i = 0; i < count; i++) {
+    prios[i] = getPackedMovePriority(board, moves[i], curSide, preferredPackedMove);
   }
   // Stable insertion sort avoids O(n log n) priority recomputations and extra closures.
-  for (let i = 1; i < n; i++) {
-    const action = validActions[i];
-    const priority = priorities[i];
+  for (let i = 1; i < count; i++) {
+    const move = moves[i];
+    const prio = prios[i];
     let j = i - 1;
-    while (j >= 0 && priorities[j] < priority) {
-      validActions[j + 1] = validActions[j];
-      priorities[j + 1] = priorities[j];
+    while (j >= 0 && prios[j] < prio) {
+      moves[j + 1] = moves[j];
+      prios[j + 1] = prios[j];
       j--;
     }
-    validActions[j + 1] = action;
-    priorities[j + 1] = priority;
+    moves[j + 1] = move;
+    prios[j + 1] = prio;
   }
-  return validActions;
 };
 
 const splitKey = (key) => {
@@ -216,12 +215,19 @@ const createSideCacheView = (tt, side) => ({
   totalSize: () => tt.size(side)
 });
 
-const isCachedActionLegal = (board, action, curSide, depth) => {
-  if (action === null) {
+const isCachedPackedMoveLegal = (board, packedMove, curSide, depth) => {
+  if (packedMove === NO_PACKED_MOVE) {
     return depth !== 0;
   }
-  const [x1, y1] = action.src;
-  const [x2, y2] = action.dst;
+  const typeCode = (packedMove >>> 12) & 0xF;
+  const type = MOVE_TYPE_BY_CODE[typeCode];
+  if (type === undefined) {
+    return false;
+  }
+  const srcIdx = (packedMove >>> 6) & 0x3F;
+  const dstIdx = packedMove & 0x3F;
+  const x1 = srcIdx % 5;
+  const y1 = (srcIdx / 5) | 0;
   const rows = board.getRows();
   if (y1 < 0 || y1 >= rows.length || !Array.isArray(rows[y1]) ||
       x1 < 0 || x1 >= rows[y1].length) {
@@ -232,11 +238,13 @@ const isCachedActionLegal = (board, action, curSide, depth) => {
     return false;
   }
   if (depth === 0) {
+    const x2 = dstIdx % 5;
+    const y2 = (dstIdx / 5) | 0;
     if (y2 < 0 || y2 >= rows.length || !Array.isArray(rows[y2]) ||
         x2 < 0 || x2 >= rows[y2].length) {
       return false;
     }
-    return piece.computeMoveType(board, x2, y2) === action.type;
+    return piece.computeMoveType(board, x2, y2) === type;
   }
   return true;
 };
@@ -253,7 +261,9 @@ export function Engine({
 
   const _tt = new TranspositionTable();
   const _hashBuf = new Uint32Array(2);
-  const _probeOut = { score: 0, depth: 0, bound: 0, action: null };
+  const _probeOutPacked = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
+  const _plyMoves = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
+  const _plyPrios = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
 
   // START: analytics
   this.whiteCache = createSideCacheView(_tt, Side.WHITE);
@@ -271,230 +281,61 @@ export function Engine({
     return side === Side.WHITE ? Side.BLACK : Side.WHITE;
   };
 
-  const computePossibleBoards = (board, action) => {
-    const { src, dst, type } = action;
-    const isSearchBoard = board instanceof SearchBoard;
-
-    switch(type) {
-    case MoveType.MOVE:
-    case MoveType.CASTLE:
-      return [{
-        boards: [isSearchBoard ? board.applyAction(action) : board.makeMove(src, dst)],
-        odds: 1.0
-      }];
-    case MoveType.ATTACK: {
-      const attacker = board.getPieceAt(src[0], src[1]);
-      const defender = board.getPieceAt(dst[0], dst[1]);
-      const attackWinOdds = computePieceWinOdds(attacker, defender);
-      const winBranch = {
-        boards: [isSearchBoard
-          ? board.applyAction(action, EngineOutcome.ALWAYS_WIN)
-          : board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN)],
-        odds: attackWinOdds
-      };
-      const loseBranch = {
-        boards: [isSearchBoard
-          ? board.applyAction(action, EngineOutcome.ALWAYS_LOSE)
-          : board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE)],
-        odds: 1 - attackWinOdds
-      };
-      // Terminal-first for King captures (resolves in O(1)); otherwise higher odds first.
-      const winFirst = (defender && defender.type === PieceType.KING) ||
-        attackWinOdds >= 0.5;
-      return winFirst ? [winBranch, loseBranch] : [loseBranch, winBranch];
+  /**
+   * Evaluates 2 promotion boards (Rook / Knight) and returns best scalar score,
+   * setting searchCtx.lastBound.
+   */
+  const evalTwoChoices = (
+    b0, b1, alpha, beta, curSide, depth, depthLimit, searchCtx
+  ) => {
+    const alphaWindow = alpha;
+    const betaWindow = beta;
+    const isMax = playingSide === curSide;
+    let bestScore = searchNode(b0, alpha, beta, curSide, depth, depthLimit, searchCtx, NO_PACKED_MOVE);
+    if (searchCtx.timedOut) {
+      return NaN;
     }
-    case MoveType.EN_PASSANT_ATTACK: {
-      const [x1, y1] = src;
-      const [x2] = dst;
-      const attacker = board.getPieceAt(x1, y1);
-      const enPassantPiece = board.getPieceAt(x2, y1);
-      const attackWinOdds = computePieceWinOdds(attacker, enPassantPiece);
-      const winBranch = {
-        boards: [isSearchBoard
-          ? board.applyAction(action, EngineOutcome.ALWAYS_WIN)
-          : board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN)],
-        odds: attackWinOdds
-      };
-      const loseBranch = {
-        boards: [isSearchBoard
-          ? board.applyAction(action, EngineOutcome.ALWAYS_LOSE)
-          : board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE)],
-        odds: 1 - attackWinOdds
-      };
-      return attackWinOdds >= 0.5
-        ? [winBranch, loseBranch]
-        : [loseBranch, winBranch];
+    if (isMax) {
+      alpha = Math.max(alpha, bestScore);
+    } else {
+      beta = Math.min(beta, bestScore);
     }
-    case MoveType.PROMOTION_ATTACK: {
-      const attacker = board.getPieceAt(src[0], src[1]);
-      const defender = board.getPieceAt(dst[0], dst[1]);
-      const promoAttackWinOdds = computePieceWinOdds(attacker, defender);
-      const winFirst = (defender && defender.type === PieceType.KING) ||
-        promoAttackWinOdds >= 0.5;
-      if (isSearchBoard) {
-        const loseBranch = {
-          boards: [board.applyAction(action, EngineOutcome.ALWAYS_LOSE)],
-          odds: 1 - promoAttackWinOdds
-        };
-        const winBranch = {
-          boards: [
-            board.applyAction(action, EngineOutcome.ALWAYS_WIN, PieceType.ROOK),
-            board.applyAction(action, EngineOutcome.ALWAYS_WIN, PieceType.KNIGHT)
-          ],
-          odds: promoAttackWinOdds
-        };
-        return winFirst ? [winBranch, loseBranch] : [loseBranch, winBranch];
+    if (beta > alpha) {
+      const s1 = searchNode(b1, alpha, beta, curSide, depth, depthLimit, searchCtx, NO_PACKED_MOVE);
+      if (searchCtx.timedOut) {
+        return NaN;
       }
-      const promoBoard = board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN);
-      const loseBranch = {
-        boards: [board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE)],
-        odds: 1 - promoAttackWinOdds
-      };
-      const winBranch = {
-        boards: [
-          promoBoard.setPromotion(PieceType.ROOK),
-          promoBoard.setPromotion(PieceType.KNIGHT)
-        ],
-        odds: promoAttackWinOdds
-      };
-      return winFirst ? [winBranch, loseBranch] : [loseBranch, winBranch];
-    }
-    case MoveType.SACRIFICE:
-      // only one possible board
-      return [{
-        boards: [isSearchBoard ? board.applyAction(action) : board.makeMove(src, dst)],
-        odds: 1.0
-      }];
-    case MoveType.PROMOTION: {
-      if (isSearchBoard) {
-        return [
-          {
-            boards: [
-              board.applyAction(action, EngineOutcome.NONE, PieceType.ROOK),
-              board.applyAction(action, EngineOutcome.NONE, PieceType.KNIGHT)
-            ],
-            odds: 1.0
-          }
-        ];
+      if ((isMax && s1 > bestScore) || (!isMax && s1 < bestScore)) {
+        bestScore = s1;
       }
-      const promotionPending = board.makeMove(src, dst);
-      return [
-        {
-          boards: [
-            promotionPending.setPromotion(PieceType.ROOK),
-            promotionPending.setPromotion(PieceType.KNIGHT)
-          ],
-          odds: 1.0
-        }
-      ];
     }
-    default:
-      throw new Error(`Invalid move type: ${type}`);
+    if (bestScore <= alphaWindow) {
+      searchCtx.lastBound = TT_BOUND.UPPER;
+    } else if (bestScore >= betaWindow) {
+      searchCtx.lastBound = TT_BOUND.LOWER;
+    } else {
+      searchCtx.lastBound = TT_BOUND.EXACT;
     }
+    return bestScore;
   };
 
   /**
-   * Evaluates multiple boards and returns the one with the best value.
-   */
-  const computeBestBoard =
-        (boards, state, depth, depthLimit, searchCtx) => {
-          checkNotNullOrUndefined(boards);
-          checkNotNullOrUndefined(state);
-          checkNotNullOrUndefined(depth);
-
-          if (boards.length === 1) {
-            return doComputeMove(boards[0], state, depth, depthLimit, searchCtx);
-          }
-
-          let { alpha = -Infinity, beta = Infinity, curSide } = state;
-          const alphaWindow = alpha;
-          const betaWindow = beta;
-          const isMax = playingSide === curSide;
-          let best = doComputeMove(
-            boards[0],
-            { alpha, beta, curSide },
-            depth,
-            depthLimit,
-            searchCtx);
-          if (searchCtx.timedOut || best === null) {
-            return null;
-          }
-          if (isMax) {
-            alpha = Math.max(alpha, best.score);
-          } else {
-            beta = Math.min(beta, best.score);
-          }
-          for (let i = 1; i < boards.length && beta > alpha; i++) {
-            const candidate = doComputeMove(
-              boards[i],
-              { alpha, beta, curSide },
-              depth,
-              depthLimit,
-              searchCtx);
-            if (searchCtx.timedOut || candidate === null) {
-              return null;
-            }
-            if ((isMax && candidate.score > best.score) ||
-                (!isMax && candidate.score < best.score)) {
-              best = candidate;
-            }
-            if (isMax) {
-              alpha = Math.max(alpha, candidate.score);
-            } else {
-              beta = Math.min(beta, candidate.score);
-            }
-          }
-          let bound;
-          if (best.score <= alphaWindow) {
-            bound = TT_BOUND.UPPER;
-          } else if (best.score >= betaWindow) {
-            bound = TT_BOUND.LOWER;
-          } else {
-            bound = TT_BOUND.EXACT;
-          }
-          return {
-            score: best.score,
-            action: best.action,
-            depth: best.depth,
-            remainingDepth: best.remainingDepth,
-            bound,
-            flag: TT_BOUND_FLAG[bound]
-          };
-        };
-
-  /**
    * Evaluates a 2-outcome chance node E = p1 * v1 + p2 * v2 with exact Star1
-   * alpha-beta bounds over [VALUE_MIN, VALUE_MAX].
+   * alpha-beta bounds over [VALUE_MIN, VALUE_MAX], zero wrapper allocations.
    */
-  const evaluateChanceNode = (
-    possibilities,
-    alpha,
-    beta,
-    nextCurSide,
-    nextDepth,
-    depthLimit,
-    searchCtx
+  const evalChanceTwoBranches = (
+    b1a, b1b, p1, b2a, b2b, p2,
+    alpha, beta, nextCurSide, nextDepth, depthLimit, searchCtx
   ) => {
-    const p1 = possibilities[0].odds;
-    const p2 = possibilities[1].odds;
-    const b1List = possibilities[0].boards;
-    const b2List = possibilities[1].boards;
-
     if (p1 === 0) {
-      return computeBestBoard(
-        b2List,
-        { alpha, beta, curSide: nextCurSide },
-        nextDepth,
-        depthLimit,
-        searchCtx);
+      return b2b === null
+        ? searchNode(b2a, alpha, beta, nextCurSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE)
+        : evalTwoChoices(b2a, b2b, alpha, beta, nextCurSide, nextDepth, depthLimit, searchCtx);
     }
     if (p2 === 0) {
-      return computeBestBoard(
-        b1List,
-        { alpha, beta, curSide: nextCurSide },
-        nextDepth,
-        depthLimit,
-        searchCtx);
+      return b1b === null
+        ? searchNode(b1a, alpha, beta, nextCurSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE)
+        : evalTwoChoices(b1a, b1b, alpha, beta, nextCurSide, nextDepth, depthLimit, searchCtx);
     }
 
     let a1 = Number.isFinite(alpha)
@@ -505,57 +346,54 @@ export function Engine({
       : Infinity;
 
     if (a1 >= VALUE_MAX) {
-      return { score: VALUE_MAX, bound: TT_BOUND.UPPER };
+      searchCtx.lastBound = TT_BOUND.UPPER;
+      return VALUE_MAX;
     }
     if (b1 <= VALUE_MIN) {
-      return { score: VALUE_MIN, bound: TT_BOUND.LOWER };
+      searchCtx.lastBound = TT_BOUND.LOWER;
+      return VALUE_MIN;
     }
     if (a1 >= b1) {
       a1 = -Infinity;
       b1 = Infinity;
     }
 
-    let r1 = computeBestBoard(
-      b1List,
-      { alpha: a1, beta: b1, curSide: nextCurSide },
-      nextDepth,
-      depthLimit,
-      searchCtx);
-    if (searchCtx.timedOut || r1 === null) {
-      return null;
+    let v1 = b1b === null
+      ? searchNode(b1a, a1, b1, nextCurSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE)
+      : evalTwoChoices(b1a, b1b, a1, b1, nextCurSide, nextDepth, depthLimit, searchCtx);
+    if (searchCtx.timedOut) {
+      return NaN;
     }
-
-    let v1 = r1.score;
+    let bound1 = searchCtx.lastBound;
     let upperE = p1 * v1 + p2 * VALUE_MAX;
     let lowerE = p1 * v1 + p2 * VALUE_MIN;
 
-    if (r1.bound === TT_BOUND.UPPER && upperE <= alpha) {
-      return { score: upperE, bound: TT_BOUND.UPPER };
+    if (bound1 === TT_BOUND.UPPER && upperE <= alpha) {
+      searchCtx.lastBound = TT_BOUND.UPPER;
+      return upperE;
     }
-    if (r1.bound === TT_BOUND.LOWER && lowerE >= beta) {
-      return { score: lowerE, bound: TT_BOUND.LOWER };
+    if (bound1 === TT_BOUND.LOWER && lowerE >= beta) {
+      searchCtx.lastBound = TT_BOUND.LOWER;
+      return lowerE;
     }
-    if (r1.bound !== TT_BOUND.EXACT) {
-      // Rare floating-point rounding mismatch (or TT bound edge): re-search exact.
-      r1 = computeBestBoard(
-        b1List,
-        { alpha: -Infinity, beta: Infinity, curSide: nextCurSide },
-        nextDepth,
-        depthLimit,
-        searchCtx);
-      if (searchCtx.timedOut || r1 === null) {
-        return null;
+    if (bound1 !== TT_BOUND.EXACT) {
+      v1 = b1b === null
+        ? searchNode(b1a, -Infinity, Infinity, nextCurSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE)
+        : evalTwoChoices(b1a, b1b, -Infinity, Infinity, nextCurSide, nextDepth, depthLimit, searchCtx);
+      if (searchCtx.timedOut) {
+        return NaN;
       }
-      v1 = r1.score;
       upperE = p1 * v1 + p2 * VALUE_MAX;
       lowerE = p1 * v1 + p2 * VALUE_MIN;
     }
 
     if (upperE <= alpha) {
-      return { score: upperE, bound: TT_BOUND.UPPER };
+      searchCtx.lastBound = TT_BOUND.UPPER;
+      return upperE;
     }
     if (lowerE >= beta) {
-      return { score: lowerE, bound: TT_BOUND.LOWER };
+      searchCtx.lastBound = TT_BOUND.LOWER;
+      return lowerE;
     }
 
     let a2 = Number.isFinite(alpha)
@@ -569,33 +407,120 @@ export function Engine({
       b2 = Infinity;
     }
 
-    let r2 = computeBestBoard(
-      b2List,
-      { alpha: a2, beta: b2, curSide: nextCurSide },
-      nextDepth,
-      depthLimit,
-      searchCtx);
-    if (searchCtx.timedOut || r2 === null) {
-      return null;
+    let v2 = b2b === null
+      ? searchNode(b2a, a2, b2, nextCurSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE)
+      : evalTwoChoices(b2a, b2b, a2, b2, nextCurSide, nextDepth, depthLimit, searchCtx);
+    if (searchCtx.timedOut) {
+      return NaN;
     }
-
-    let score = p1 * v1 + p2 * r2.score;
-    if ((r2.bound === TT_BOUND.UPPER && score > alpha) ||
-        (r2.bound === TT_BOUND.LOWER && score < beta)) {
-      // Rare floating-point rounding mismatch: re-search branch 2 exact.
-      r2 = computeBestBoard(
-        b2List,
-        { alpha: -Infinity, beta: Infinity, curSide: nextCurSide },
-        nextDepth,
-        depthLimit,
-        searchCtx);
-      if (searchCtx.timedOut || r2 === null) {
-        return null;
+    let bound2 = searchCtx.lastBound;
+    let score = p1 * v1 + p2 * v2;
+    if ((bound2 === TT_BOUND.UPPER && score > alpha) ||
+        (bound2 === TT_BOUND.LOWER && score < beta)) {
+      v2 = b2b === null
+        ? searchNode(b2a, -Infinity, Infinity, nextCurSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE)
+        : evalTwoChoices(b2a, b2b, -Infinity, Infinity, nextCurSide, nextDepth, depthLimit, searchCtx);
+      if (searchCtx.timedOut) {
+        return NaN;
       }
-      score = p1 * v1 + p2 * r2.score;
+      bound2 = searchCtx.lastBound;
+      score = p1 * v1 + p2 * v2;
     }
 
-    return { score, bound: r2.bound };
+    searchCtx.lastBound = bound2;
+    return score;
+  };
+
+  const evalMovePacked = (
+    board, packedMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx
+  ) => {
+    const typeCode = (packedMove >>> 12) & 0xF;
+    const srcIdx = (packedMove >>> 6) & 0x3F;
+    const dstIdx = packedMove & 0x3F;
+    const x1 = srcIdx % 5;
+    const y1 = (srcIdx / 5) | 0;
+    const x2 = dstIdx % 5;
+    const y2 = (dstIdx / 5) | 0;
+    const isSB = board instanceof SearchBoard;
+
+    if (typeCode === MOVE_TYPE_CODE.MOVE ||
+        typeCode === MOVE_TYPE_CODE.CASTLE ||
+        typeCode === MOVE_TYPE_CODE.SACRIFICE) {
+      const nextBoard = isSB
+        ? board.applyActionCoords(x1, y1, x2, y2, MOVE_TYPE_BY_CODE[typeCode])
+        : board.makeMove([x1, y1], [x2, y2]);
+      return searchNode(nextBoard, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE);
+    }
+
+    if (typeCode === MOVE_TYPE_CODE.PROMOTION) {
+      let bRook;
+      let bKnight;
+      if (isSB) {
+        bRook = board.applyActionCoords(x1, y1, x2, y2, MoveType.PROMOTION, EngineOutcome.NONE, PieceType.ROOK);
+        bKnight = board.applyActionCoords(x1, y1, x2, y2, MoveType.PROMOTION, EngineOutcome.NONE, PieceType.KNIGHT);
+      } else {
+        const pending = board.makeMove([x1, y1], [x2, y2]);
+        bRook = pending.setPromotion(PieceType.ROOK);
+        bKnight = pending.setPromotion(PieceType.KNIGHT);
+      }
+      return evalTwoChoices(bRook, bKnight, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+    }
+
+    if (typeCode === MOVE_TYPE_CODE.ATTACK) {
+      const attacker = board.getPieceAt(x1, y1);
+      const defender = board.getPieceAt(x2, y2);
+      const odds = computePieceWinOdds(attacker, defender);
+      const bWin = isSB
+        ? board.applyActionCoords(x1, y1, x2, y2, MoveType.ATTACK, EngineOutcome.ALWAYS_WIN)
+        : board.makeMove([x1, y1], [x2, y2], EngineOutcome.ALWAYS_WIN);
+      const bLose = isSB
+        ? board.applyActionCoords(x1, y1, x2, y2, MoveType.ATTACK, EngineOutcome.ALWAYS_LOSE)
+        : board.makeMove([x1, y1], [x2, y2], EngineOutcome.ALWAYS_LOSE);
+      const winFirst = (defender && defender.type === PieceType.KING) || odds >= 0.5;
+      return winFirst
+        ? evalChanceTwoBranches(bWin, null, odds, bLose, null, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
+        : evalChanceTwoBranches(bLose, null, 1 - odds, bWin, null, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+    }
+
+    if (typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
+      const attacker = board.getPieceAt(x1, y1);
+      const epPiece = board.getPieceAt(x2, y1);
+      const odds = computePieceWinOdds(attacker, epPiece);
+      const bWin = isSB
+        ? board.applyActionCoords(x1, y1, x2, y2, MoveType.EN_PASSANT_ATTACK, EngineOutcome.ALWAYS_WIN)
+        : board.makeMove([x1, y1], [x2, y2], EngineOutcome.ALWAYS_WIN);
+      const bLose = isSB
+        ? board.applyActionCoords(x1, y1, x2, y2, MoveType.EN_PASSANT_ATTACK, EngineOutcome.ALWAYS_LOSE)
+        : board.makeMove([x1, y1], [x2, y2], EngineOutcome.ALWAYS_LOSE);
+      return odds >= 0.5
+        ? evalChanceTwoBranches(bWin, null, odds, bLose, null, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
+        : evalChanceTwoBranches(bLose, null, 1 - odds, bWin, null, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+    }
+
+    if (typeCode === MOVE_TYPE_CODE.PROMOTION_ATTACK) {
+      const attacker = board.getPieceAt(x1, y1);
+      const defender = board.getPieceAt(x2, y2);
+      const odds = computePieceWinOdds(attacker, defender);
+      let bWinRook;
+      let bWinKnight;
+      let bLose;
+      if (isSB) {
+        bLose = board.applyActionCoords(x1, y1, x2, y2, MoveType.PROMOTION_ATTACK, EngineOutcome.ALWAYS_LOSE);
+        bWinRook = board.applyActionCoords(x1, y1, x2, y2, MoveType.PROMOTION_ATTACK, EngineOutcome.ALWAYS_WIN, PieceType.ROOK);
+        bWinKnight = board.applyActionCoords(x1, y1, x2, y2, MoveType.PROMOTION_ATTACK, EngineOutcome.ALWAYS_WIN, PieceType.KNIGHT);
+      } else {
+        const promoBoard = board.makeMove([x1, y1], [x2, y2], EngineOutcome.ALWAYS_WIN);
+        bLose = board.makeMove([x1, y1], [x2, y2], EngineOutcome.ALWAYS_LOSE);
+        bWinRook = promoBoard.setPromotion(PieceType.ROOK);
+        bWinKnight = promoBoard.setPromotion(PieceType.KNIGHT);
+      }
+      const winFirst = (defender && defender.type === PieceType.KING) || odds >= 0.5;
+      return winFirst
+        ? evalChanceTwoBranches(bWinRook, bWinKnight, odds, bLose, null, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
+        : evalChanceTwoBranches(bLose, null, 1 - odds, bWinRook, bWinKnight, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+    }
+
+    throw new Error(`Invalid move type code: ${typeCode}`);
   };
 
   const getDepthLimitForBoard = (board) => {
@@ -637,23 +562,42 @@ export function Engine({
     startTime = startMs;
     const searchBoard = depth === 0 ? (fromBoard(board) || board) : board;
     const depthLimit = getDepthLimitForBoard(searchBoard);
+    const {
+      alpha: rootAlpha = -Infinity,
+      beta: rootBeta = Infinity,
+      curSide = playingSide
+    } = state;
     const searchCtx = {
       deadlineMs: startMs + timeLimitMillis,
       timedOut: false,
       nodes: 0,
-      enforceDeadline: true
+      enforceDeadline: true,
+      lastBound: TT_BOUND.EXACT,
+      rootDepth: depth,
+      rootBestPacked: NO_PACKED_MOVE,
+      rootRemainingDepth: 0
     };
 
     if (depth !== 0) {
-      const result = doComputeMove(
-        searchBoard, state, depth, depthLimit, searchCtx, null);
+      const score = searchNode(
+        searchBoard, rootAlpha, rootBeta, curSide, depth, depthLimit, searchCtx, NO_PACKED_MOVE);
       endTime = nowMs();
-      return result;
+      if (searchCtx.timedOut) {
+        return null;
+      }
+      const bound = searchCtx.lastBound;
+      return {
+        score,
+        action: unpackAction(searchCtx.rootBestPacked),
+        depth,
+        remainingDepth: searchCtx.rootRemainingDepth,
+        bound,
+        flag: TT_BOUND_FLAG[bound]
+      };
     }
 
     this.cacheHits = 0;
     _tt.nextGeneration();
-    const { curSide = playingSide } = state;
     let h1;
     let h2;
     if (searchBoard instanceof SearchBoard) {
@@ -664,24 +608,24 @@ export function Engine({
       h1 = _hashBuf[0];
       h2 = _hashBuf[1];
     }
-    _probeOut.action = null;
-    _probeOut.bound = 0;
-    if (_tt.probe(h1, h2, curSide, toDepthKey(depthLimit), _probeOut, true) &&
-        _probeOut.bound === TT_BOUND.EXACT &&
-        isCachedActionLegal(searchBoard, _probeOut.action, curSide, depth)) {
+    _probeOutPacked.packedMove = NO_PACKED_MOVE;
+    _probeOutPacked.bound = 0;
+    if (_tt.probePacked(h1, h2, curSide, toDepthKey(depthLimit), _probeOutPacked) &&
+        _probeOutPacked.bound === TT_BOUND.EXACT &&
+        isCachedPackedMoveLegal(searchBoard, _probeOutPacked.packedMove, curSide, depth)) {
       this.cacheHits++;
       endTime = nowMs();
       return {
-        score: _probeOut.score,
-        action: _probeOut.action,
+        score: _probeOutPacked.score,
+        action: unpackAction(_probeOutPacked.packedMove),
         depth: 0,
-        remainingDepth: fromDepthKey(_probeOut.depth),
+        remainingDepth: fromDepthKey(_probeOutPacked.depth),
         bound: TT_BOUND.EXACT,
         flag: TT_BOUND_FLAG[TT_BOUND.EXACT]
       };
     }
 
-    let pvAction = null;
+    let pvPacked = NO_PACKED_MOVE;
     let completedResult = null;
     let firstIterResult = null;
     for (let iterDepth = 0; iterDepth <= depthLimit; iterDepth++) {
@@ -690,20 +634,38 @@ export function Engine({
       }
       searchCtx.timedOut = false;
       searchCtx.enforceDeadline = iterDepth > 0;
+      searchCtx.rootBestPacked = NO_PACKED_MOVE;
+      searchCtx.rootRemainingDepth = 0;
 
-      const iterResult = doComputeMove(
-        searchBoard, state, depth, iterDepth, searchCtx, pvAction);
+      const score = searchNode(
+        searchBoard, rootAlpha, rootBeta, curSide, depth, iterDepth, searchCtx, pvPacked);
       if (iterDepth === 0) {
-        firstIterResult = iterResult;
+        const bound = searchCtx.lastBound;
+        firstIterResult = {
+          score,
+          action: unpackAction(searchCtx.rootBestPacked),
+          depth: 0,
+          remainingDepth: searchCtx.rootRemainingDepth,
+          bound,
+          flag: TT_BOUND_FLAG[bound]
+        };
       }
 
       if (searchCtx.timedOut) {
         break;
       }
 
-      if (iterResult && iterResult.action !== null) {
-        completedResult = iterResult;
-        pvAction = iterResult.action;
+      if (searchCtx.rootBestPacked !== NO_PACKED_MOVE) {
+        const bound = searchCtx.lastBound;
+        completedResult = {
+          score,
+          action: unpackAction(searchCtx.rootBestPacked),
+          depth: 0,
+          remainingDepth: searchCtx.rootRemainingDepth,
+          bound,
+          flag: TT_BOUND_FLAG[bound]
+        };
+        pvPacked = searchCtx.rootBestPacked;
       } else if (iterDepth === 0) {
         break;
       }
@@ -713,28 +675,25 @@ export function Engine({
     return completedResult !== null ? completedResult : firstIterResult;
   };
 
-  const doComputeMove = (
-    board, state, depth, depthLimit, searchCtx, pvAction = null) => {
+  const searchNode = (
+    board, alpha, beta, curSide, depth, depthLimit, searchCtx, pvPackedMove) => {
     if (searchCtx.enforceDeadline &&
         (++searchCtx.nodes & 511) === 0 &&
         nowMs() >= searchCtx.deadlineMs) {
       searchCtx.timedOut = true;
-      return null;
+      return NaN;
     }
 
-    if (board.gameStatus !== GameStatus.IN_PROGRESS || depth > depthLimit) {
-      return {
-        score: evaluate(board, playingSide),
-        action: null,
-        depth,
-        remainingDepth: Math.max(0, Math.min(MAX_TT_DEPTH, depthLimit - depth)),
-        bound: TT_BOUND.EXACT,
-        flag: TT_BOUND_FLAG[TT_BOUND.EXACT]
-      };
-    }
-
-    let { alpha = -Infinity, beta = Infinity, curSide = playingSide } = state;
     const remainingDepth = Math.max(0, Math.min(MAX_TT_DEPTH, depthLimit - depth));
+    if (board.gameStatus !== GameStatus.IN_PROGRESS || depth > depthLimit) {
+      searchCtx.lastBound = TT_BOUND.EXACT;
+      if (depth === searchCtx.rootDepth) {
+        searchCtx.rootBestPacked = NO_PACKED_MOVE;
+        searchCtx.rootRemainingDepth = remainingDepth;
+      }
+      return evaluate(board, playingSide);
+    }
+
     const depthKey = toDepthKey(remainingDepth);
     let h1;
     let h2;
@@ -746,39 +705,35 @@ export function Engine({
       h1 = _hashBuf[0];
       h2 = _hashBuf[1];
     }
-    _probeOut.action = null;
-    _probeOut.bound = 0;
-    const ttHit = _tt.probe(h1, h2, curSide, depthKey, _probeOut, true);
-    const ttMove = _probeOut.action;
-    if (ttHit && isCachedActionLegal(board, _probeOut.action, curSide, depth)) {
-      const ttBound = _probeOut.bound;
-      const ttRemainingDepth = fromDepthKey(_probeOut.depth);
+    _probeOutPacked.packedMove = NO_PACKED_MOVE;
+    _probeOutPacked.bound = 0;
+    const ttHit = _tt.probePacked(h1, h2, curSide, depthKey, _probeOutPacked);
+    const ttPacked = _probeOutPacked.packedMove;
+    if (ttHit && isCachedPackedMoveLegal(board, ttPacked, curSide, depth)) {
+      const ttBound = _probeOutPacked.bound;
+      const ttRemainingDepth = fromDepthKey(_probeOutPacked.depth);
       if (ttBound === TT_BOUND.EXACT) {
         this.cacheHits++;
-        return {
-          score: _probeOut.score,
-          action: _probeOut.action,
-          depth,
-          remainingDepth: ttRemainingDepth,
-          bound: TT_BOUND.EXACT,
-          flag: TT_BOUND_FLAG[TT_BOUND.EXACT]
-        };
+        searchCtx.lastBound = TT_BOUND.EXACT;
+        if (depth === searchCtx.rootDepth) {
+          searchCtx.rootBestPacked = ttPacked;
+          searchCtx.rootRemainingDepth = ttRemainingDepth;
+        }
+        return _probeOutPacked.score;
       }
       if (ttBound === TT_BOUND.LOWER) {
-        alpha = Math.max(alpha, _probeOut.score);
+        alpha = Math.max(alpha, _probeOutPacked.score);
       } else if (ttBound === TT_BOUND.UPPER) {
-        beta = Math.min(beta, _probeOut.score);
+        beta = Math.min(beta, _probeOutPacked.score);
       }
       if (alpha >= beta) {
         this.cacheHits++;
-        return {
-          score: _probeOut.score,
-          action: _probeOut.action,
-          depth,
-          remainingDepth: ttRemainingDepth,
-          bound: ttBound,
-          flag: TT_BOUND_FLAG[ttBound]
-        };
+        searchCtx.lastBound = ttBound;
+        if (depth === searchCtx.rootDepth) {
+          searchCtx.rootBestPacked = ttPacked;
+          searchCtx.rootRemainingDepth = ttRemainingDepth;
+        }
+        return _probeOutPacked.score;
       }
     }
 
@@ -786,63 +741,43 @@ export function Engine({
     const betaWindow = beta;
     const isMax = curSide === playingSide;
     const isMin = !isMax;
-    const validActions = orderActions(
-      board, genActions(board, curSide), curSide, pvAction || ttMove);
-    if (validActions.length === 0) {
-      return {
-        score: evaluate(board, playingSide),
-        action: null,
-        depth,
-        remainingDepth,
-        bound: TT_BOUND.EXACT,
-        flag: TT_BOUND_FLAG[TT_BOUND.EXACT]
-      };
+    const moves = depth < MAX_PLY ? _plyMoves[depth] : new Int32Array(128);
+    const prios = depth < MAX_PLY ? _plyPrios[depth] : new Int32Array(128);
+    const moveCount = genPackedActions(board, curSide, moves);
+    if (moveCount === 0) {
+      searchCtx.lastBound = TT_BOUND.EXACT;
+      if (depth === searchCtx.rootDepth) {
+        searchCtx.rootBestPacked = NO_PACKED_MOVE;
+        searchCtx.rootRemainingDepth = remainingDepth;
+      }
+      return evaluate(board, playingSide);
     }
 
-    const oppSide = nextSide(curSide);
-    let bestScore = isMax ? -Infinity : Infinity;
-    let bestAction = null;
-    for (let i = 0; i < validActions.length; i++) {
-      const action = validActions[i];
-      const possibilities = computePossibleBoards(board, action);
+    const preferred = pvPackedMove !== NO_PACKED_MOVE ? pvPackedMove : ttPacked;
+    orderPackedMoves(board, moves, prios, moveCount, curSide, preferred);
 
-      let score;
-      if (possibilities.length === 1) {
-        const res = computeBestBoard(
-          possibilities[0].boards,
-          { alpha, beta, curSide: oppSide },
-          depth + 1,
-          depthLimit,
-          searchCtx);
-        if (searchCtx.timedOut || res === null) {
-          return null;
-        }
-        score = res.score;
-      } else {
-        const res = evaluateChanceNode(
-          possibilities,
-          alpha,
-          beta,
-          oppSide,
-          depth + 1,
-          depthLimit,
-          searchCtx);
-        if (searchCtx.timedOut || res === null) {
-          return null;
-        }
-        score = res.score;
+    const oppSide = nextSide(curSide);
+    const nextDepth = depth + 1;
+    let bestScore = isMax ? -Infinity : Infinity;
+    let bestPacked = NO_PACKED_MOVE;
+    for (let i = 0; i < moveCount; i++) {
+      const packedMove = moves[i];
+      const score = evalMovePacked(
+        board, packedMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+      if (searchCtx.timedOut) {
+        return NaN;
       }
 
       if (isMax && bestScore < score) {
         bestScore = score;
-        bestAction = action;
+        bestPacked = packedMove;
         alpha = Math.max(alpha, bestScore);
         if (beta <= alpha) {
           break;
         }
       } else if (isMin && bestScore > score) {
         bestScore = score;
-        bestAction = action;
+        bestPacked = packedMove;
         beta = Math.min(beta, bestScore);
         if (beta <= alpha) {
           break;
@@ -851,7 +786,7 @@ export function Engine({
     }
 
     if (searchCtx.timedOut) {
-      return null;
+      return NaN;
     }
 
     let bound;
@@ -863,16 +798,13 @@ export function Engine({
       bound = TT_BOUND.EXACT;
     }
 
-    const result = {
-      score: bestScore,
-      action: bestAction,
-      depth,
-      remainingDepth,
-      bound,
-      flag: TT_BOUND_FLAG[bound]
-    };
-    _tt.store(h1, h2, curSide, bestScore, bestAction, depthKey, bound);
-    return result;
+    _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
+    searchCtx.lastBound = bound;
+    if (depth === searchCtx.rootDepth) {
+      searchCtx.rootBestPacked = bestPacked;
+      searchCtx.rootRemainingDepth = remainingDepth;
+    }
+    return bestScore;
   };
 
   const resetCache = () => {

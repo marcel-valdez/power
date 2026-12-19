@@ -7,8 +7,9 @@ import {Knight} from '../../core/knight.mjs';
 import {Pawn} from '../../core/pawn.mjs';
 import {GameStatus, PieceType, Side, MoveType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
-import {evaluate, genActions, isPassedPawn} from '../../ai/eval.mjs';
+import {evaluate, genActions, genPackedActions, isPassedPawn} from '../../ai/eval.mjs';
 import {fromBoard} from '../../ai/searchBoard.mjs';
+import {unpackAction} from '../../ai/transpositionTable.mjs';
 import utils from '../../core/utils.mjs';
 import {
   blkPawn, blkKnight, blkRook, blkKing, whtPawn, whtKnight, whtKing, whtRook
@@ -1601,4 +1602,99 @@ addTest('B31 evaluateStd8x5: bit-for-bit parity on Board and SearchBoard across 
   // Non-8x5 fallback sanity (1D board).
   const oneD = new Board({ squares: [whtPawn(0, 0, 0), blkRook(1, 0, 0)] });
   assert.equals(Object.is(evaluate(oneD, Side.WHITE), refFullEvaluate(oneD, Side.WHITE)), true);
+});
+
+addTest('B29 genPackedActions: exact unsorted order parity with genActions across scenarios and 150 random 8x5 boards', () => {
+  const buf = new Int32Array(128);
+  const unpackList = (board, side) => {
+    const n = genPackedActions(board, side, buf);
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      out.push(unpackAction(buf[i]));
+    }
+    return out;
+  };
+  const makeStdBoard = (pieces, sideToMove = Side.WHITE, enPassant = null) => {
+    const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+    pieces.forEach((p) => { squares[p.y][p.x] = p; });
+    return new Board({ squares, sideToMove, enPassant });
+  };
+  const epBlk = blkPawn(2, 3, 1);
+  const epWht = whtPawn(1, 4, 0);
+  const fixed = [
+    new Board(),
+    makeStdBoard([
+      new Rook({ position: [0, 0], side: Side.BLACK, canCastle: true }),
+      new King({ position: [2, 0], side: Side.BLACK, canCastle: true }),
+      new Rook({ position: [4, 0], side: Side.BLACK, canCastle: true }),
+      new Rook({ position: [0, 7], side: Side.WHITE, canCastle: true }),
+      new King({ position: [2, 7], side: Side.WHITE, canCastle: true }),
+      new Rook({ position: [4, 7], side: Side.WHITE, canCastle: true }),
+    ]),
+    makeStdBoard([
+      whtKing(2, 7, 0), blkKing(2, 0, 0), epBlk, whtPawn(1, 3, 0), whtPawn(3, 3, 0)
+    ], Side.WHITE, epBlk),
+    makeStdBoard([
+      whtKing(2, 7, 0), blkKing(2, 0, 0), epWht, blkPawn(0, 4, 0), blkPawn(2, 4, 0)
+    ], Side.BLACK, epWht),
+    makeStdBoard([
+      whtKing(4, 7, 0), blkKing(0, 0, 0), whtPawn(1, 1, 0), whtPawn(3, 2, 0),
+      blkRook(2, 0, 0), blkPawn(0, 5, 0), blkPawn(3, 6, 0), blkKnight(2, 4, 0),
+      whtKnight(2, 3, 1), whtRook(0, 3, 0), blkPawn(2, 3, 0)
+    ], Side.WHITE)
+  ];
+
+  fixed.forEach((b, idx) => {
+    const sb = fromBoard(b);
+    [Side.WHITE, Side.BLACK].forEach((side) => {
+      const expected = genActions(b, side);
+      assert.deepEquals(unpackList(b, side), expected, `fixed-${idx} Board(${side})`);
+      assert.deepEquals(unpackList(sb, side), expected, `fixed-${idx} SearchBoard(${side})`);
+    });
+  });
+
+  let seed = 0xB29C0DE;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const types = [PieceType.PAWN, PieceType.KNIGHT, PieceType.ROOK];
+  for (let i = 0; i < 150; i++) {
+    const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+    const place = (piece) => { squares[piece.y][piece.x] = piece; };
+    const wkx = Math.floor(rand() * 5);
+    const wky = Math.floor(rand() * 8);
+    let bkx = Math.floor(rand() * 5);
+    let bky = Math.floor(rand() * 8);
+    if (wkx === bkx && wky === bky) {
+      bky = (bky + 1) % 8;
+    }
+    place(new King({ position: [wkx, wky], side: Side.WHITE, power: Math.floor(rand() * 5) - 2, canCastle: wkx === 2 && wky === 7 }));
+    place(new King({ position: [bkx, bky], side: Side.BLACK, power: Math.floor(rand() * 5) - 2, canCastle: bkx === 2 && bky === 0 }));
+    const extra = 3 + Math.floor(rand() * 14);
+    for (let k = 0; k < extra; k++) {
+      const x = Math.floor(rand() * 5);
+      const y = Math.floor(rand() * 8);
+      if (squares[y][x] !== null) {
+        continue;
+      }
+      const side = rand() < 0.5 ? Side.WHITE : Side.BLACK;
+      const type = types[Math.floor(rand() * types.length)];
+      const power = Math.floor(rand() * 5) - 2;
+      if (type === PieceType.PAWN) {
+        place(new Pawn({ position: [x, y], side, power }));
+      } else if (type === PieceType.KNIGHT) {
+        place(new Knight({ position: [x, y], side, power }));
+      } else {
+        place(new Rook({ position: [x, y], side, power, canCastle: (y === 7 && side === Side.WHITE) || (y === 0 && side === Side.BLACK) }));
+      }
+    }
+    const b = new Board({ squares, sideToMove: rand() < 0.5 ? Side.WHITE : Side.BLACK });
+    const sb = fromBoard(b);
+    [Side.WHITE, Side.BLACK].forEach((side) => {
+      const expected = genActions(b, side);
+      assert.deepEquals(unpackList(b, side), expected, `rand-${i} Board(${side})`);
+      assert.deepEquals(unpackList(sb, side), expected, `rand-${i} SearchBoard(${side})`);
+    });
+  }
 });
