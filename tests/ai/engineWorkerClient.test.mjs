@@ -264,6 +264,52 @@ addTest('createEngineWorkerHandler: computeMove switches side, clones action, su
   assert.equals(posted.length, 2);
 });
 
+addTest('createEngineWorkerHandler: configure({ maxDepth, timeLimitMillis }) preserves playingSide and subsequent configure({ side }) preserves difficulty', async () => {
+  const createdConfigs = [];
+  const handler = createEngineWorkerHandler({
+    postMessageFn: () => {},
+    createEngine: (config) => {
+      createdConfigs.push(Object.assign({}, config));
+      return {
+        computeMove: () => ({ action: null, score: 0, depth: 0 })
+      };
+    },
+    scheduleFn: (fn) => fn(),
+    manageLogging: false
+  });
+
+  await handler.handleMessage({
+    type: 'configure',
+    maxDepth: 1,
+    timeLimitMillis: 5000
+  });
+  assert.deepEquals(handler.getConfig(), {
+    maxDepth: 1,
+    playingSide: Side.BLACK,
+    timeLimitMillis: 5000
+  });
+  assert.deepEquals(createdConfigs[1], {
+    maxDepth: 1,
+    playingSide: Side.BLACK,
+    timeLimitMillis: 5000
+  });
+
+  await handler.handleMessage({
+    type: 'configure',
+    side: Side.WHITE
+  });
+  assert.deepEquals(handler.getConfig(), {
+    maxDepth: 1,
+    playingSide: Side.WHITE,
+    timeLimitMillis: 5000
+  });
+  assert.deepEquals(createdConfigs[2], {
+    maxDepth: 1,
+    playingSide: Side.WHITE,
+    timeLimitMillis: 5000
+  });
+});
+
 addTest('resolveSidesForCpuSide: maps BLACK, WHITE, and NONE cleanly and rejects invalid input', () => {
   assert.deepEquals(resolveSidesForCpuSide(CpuSide.BLACK), {
     cpuSide: Side.BLACK,
