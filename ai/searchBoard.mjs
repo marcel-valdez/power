@@ -260,6 +260,10 @@ const computePawnMoveType = (piece, board, x, y) => {
       return MoveType.INVALID;
     }
     if (target.side === piece.side) {
+      if ((y === 0 && piece.side === Side.WHITE) ||
+          (y === 7 && piece.side === Side.BLACK)) {
+        return MoveType.PROMOTION;
+      }
       return MoveType.SACRIFICE;
     }
     if ((y === 0 && piece.side === Side.WHITE) ||

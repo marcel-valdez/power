@@ -43,6 +43,10 @@ function Pawn(state = DEFAULT_STATE) {
     } else {
       const otherPiece = board.getPieceAt(x, y);
       if (this.isAlly(otherPiece)) {
+        if ((y === 0 && this.side === Side.WHITE) ||
+            (y === 7 && this.side === Side.BLACK)) {
+          return MoveType.PROMOTION;
+        }
         return MoveType.SACRIFICE;
       } else {
         if ((y === 0 && this.side === Side.WHITE) ||

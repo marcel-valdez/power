@@ -288,3 +288,34 @@ addTest('BoardUi Online PvP: opponent disconnect shows notice and allows finding
   assert.equals(ui.state.onlineStatus, OnlineStatus.CONNECTING);
   assert.deepEquals(mpCalls.slice(countBefore), [['connect']]);
 });
+
+addTest('BoardUi Online PvP: sacrificing an ally onto the promotion rank triggers promotion choice', () => {
+  const { ui, mpCalls } = createFakeBoardUi();
+  ui.selectCpuSide(CpuSide.ONLINE);
+  ui.onOnlineConnected();
+  ui.onOnlineMatchStarted({ playerSide: Side.WHITE });
+
+  const promoSacBoard = makeEmptyBoard([
+    new Pawn({ position: [1, 1], side: Side.WHITE, power: 2 }),
+    new Knight({ position: [0, 0], side: Side.WHITE, power: 1 }),
+    new King({ position: [2, 7], side: Side.WHITE }),
+    new King({ position: [2, 0], side: Side.BLACK })
+  ]);
+  ui.setState(Object.assign({}, ui.state, {
+    board: promoSacBoard,
+    currentSide: Side.WHITE
+  }));
+
+  const countBefore = mpCalls.length;
+  ui.clickPiece([1, 1]);
+  ui.clickPiece([0, 0]);
+  assert.equals(mpCalls.length, countBefore);
+  assert.deepEquals(ui.state.pendingPromotionMove, { src: [1, 1], dst: [0, 0] });
+
+  ui.setPromotion(PieceType.KNIGHT);
+  assert.deepEquals(mpCalls.slice(-1), [['sendMove', {
+    src: [1, 1],
+    dst: [0, 0],
+    promotion: PieceType.KNIGHT
+  }]]);
+});

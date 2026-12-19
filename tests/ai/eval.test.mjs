@@ -1698,3 +1698,58 @@ addTest('B29 genPackedActions: exact unsorted order parity with genActions acros
     });
   }
 });
+
+addTest('genActions and genPackedActions emit PROMOTION for pawn sacrificing non-King ally on promotion rank', () => {
+  const buf = new Int32Array(128);
+  const unpackList = (board, side) => {
+    const n = genPackedActions(board, side, buf);
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      out.push(unpackAction(buf[i]));
+    }
+    return out;
+  };
+  const makeStdBoard = (pieces, sideToMove) => {
+    const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+    pieces.forEach((p) => { squares[p.y][p.x] = p; });
+    return new Board({ squares, sideToMove });
+  };
+
+  // White pawn at (1,1) with ally Rook at (0,0) and ally King at (2,0)
+  const wBoard = makeStdBoard([
+    whtPawn(1, 1, 2),
+    whtRook(0, 0, 1),
+    whtKing(2, 0, 0),
+    blkKing(4, 0, 0)
+  ], Side.WHITE);
+  const wSb = fromBoard(wBoard);
+  for (const b of [wBoard, wSb]) {
+    const acts = genActions(b, Side.WHITE);
+    const packed = unpackList(b, Side.WHITE);
+    assert.deepEquals(packed, acts);
+    const promoSac = acts.find((a) => a.src[0] === 1 && a.src[1] === 1 && a.dst[0] === 0 && a.dst[1] === 0);
+    assert.notNull(promoSac);
+    assert.equals(promoSac.type, MoveType.PROMOTION);
+    const ontoKing = acts.find((a) => a.src[0] === 1 && a.src[1] === 1 && a.dst[0] === 2 && a.dst[1] === 0);
+    assert.equals(ontoKing, undefined);
+  }
+
+  // Black pawn at (1,6) with ally Knight at (0,7) and ally King at (2,7)
+  const bBoard = makeStdBoard([
+    blkPawn(1, 6, -2),
+    blkKnight(0, 7, 1),
+    blkKing(2, 7, 0),
+    whtKing(4, 7, 0)
+  ], Side.BLACK);
+  const bSb = fromBoard(bBoard);
+  for (const b of [bBoard, bSb]) {
+    const acts = genActions(b, Side.BLACK);
+    const packed = unpackList(b, Side.BLACK);
+    assert.deepEquals(packed, acts);
+    const promoSac = acts.find((a) => a.src[0] === 1 && a.src[1] === 6 && a.dst[0] === 0 && a.dst[1] === 7);
+    assert.notNull(promoSac);
+    assert.equals(promoSac.type, MoveType.PROMOTION);
+    const ontoKing = acts.find((a) => a.src[0] === 1 && a.src[1] === 6 && a.dst[0] === 2 && a.dst[1] === 7);
+    assert.equals(ontoKing, undefined);
+  }
+});
