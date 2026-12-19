@@ -15,9 +15,9 @@ import {
   checkNotNullOrUndefined,
   checkArgument
 } from '../core/preconditions.mjs';
-import {Cache} from '../ai/cache.mjs';
+import {TranspositionTable} from '../ai/transpositionTable.mjs';
 import {genActions, evaluate} from '../ai/eval.mjs';
-import {computeBoardHash} from '../ai/boardHash.mjs';
+import {computeBoardHashParts} from '../ai/boardHash.mjs';
 import {SearchBoard, fromBoard} from '../ai/searchBoard.mjs';
 
 /**
@@ -41,6 +41,57 @@ const shuffleArray = (array) => {
   }
 };
 
+const splitKey = (key) => {
+  if (typeof key === 'bigint') {
+    return [
+      Number((key >> 32n) & 0xFFFFFFFFn) >>> 0,
+      Number(key & 0xFFFFFFFFn) >>> 0
+    ];
+  }
+  return [key[0] >>> 0, key[1] >>> 0];
+};
+
+const createSideCacheView = (tt, side) => ({
+  get: (key) => {
+    const [h1, h2] = splitKey(key);
+    return tt.get(h1, h2, side);
+  },
+  set: (key, result) => {
+    if (!result) {
+      return false;
+    }
+    const [h1, h2] = splitKey(key);
+    return tt.store(h1, h2, side, result.score, result.action, result.depth);
+  },
+  clear: () => tt.clearSide(side),
+  totalSize: () => tt.size(side)
+});
+
+const isCachedActionLegal = (board, action, curSide, depth) => {
+  if (action === null) {
+    return depth !== 0;
+  }
+  const [x1, y1] = action.src;
+  const [x2, y2] = action.dst;
+  const rows = board.getRows();
+  if (y1 < 0 || y1 >= rows.length || !Array.isArray(rows[y1]) ||
+      x1 < 0 || x1 >= rows[y1].length) {
+    return false;
+  }
+  const piece = rows[y1][x1];
+  if (piece === null || piece === undefined || piece.side !== curSide) {
+    return false;
+  }
+  if (depth === 0) {
+    if (y2 < 0 || y2 >= rows.length || !Array.isArray(rows[y2]) ||
+        x2 < 0 || x2 >= rows[y2].length) {
+      return false;
+    }
+    return piece.computeMoveType(board, x2, y2) === action.type;
+  }
+  return true;
+};
+
 export function Engine({
   maxDepth = 3,
   playingSide = null,
@@ -51,12 +102,13 @@ export function Engine({
   checkArgument(() => playingSide === Side.WHITE || playingSide === Side.BLACK,
     'Side needs to be Side.WHITE or Side.BLACK');
 
-  const _whiteCache = new Cache(20000);
-  const _blackCache = new Cache(20000);
+  const _tt = new TranspositionTable();
+  const _hashBuf = new Uint32Array(2);
+  const _probeOut = { score: 0, depth: 0, action: null };
 
   // START: analytics
-  this.whiteCache = _whiteCache;
-  this.blackCache = _blackCache;
+  this.whiteCache = createSideCacheView(_tt, Side.WHITE);
+  this.blackCache = createSideCacheView(_tt, Side.BLACK);
   this.cacheHits = 0;
   let startTime = 0;
   let endTime = 0;
@@ -234,6 +286,7 @@ export function Engine({
     let searchBoard = board;
     if (depth == 0) {
       this.cacheHits = 0;
+      _tt.nextGeneration();
       startTime = new Date();
       timeLimit = startTime + timeLimitMillis;
       searchBoard = fromBoard(board) || board;
@@ -265,13 +318,20 @@ export function Engine({
     }
 
     let { alpha = -1000, beta = 1000, curSide = playingSide } = state;
-    const boardHash = computeBoardHash(board);
-    const cachedResult = getCachedResult(boardHash, curSide);
-    if (cachedResult !== null && typeof(cachedResult) !== 'undefined') {
-      if (cachedResult.depth <= depth) {
-        this.cacheHits++;
-        return cachedResult;
+    computeBoardHashParts(board, _hashBuf);
+    const h1 = _hashBuf[0];
+    const h2 = _hashBuf[1];
+    if (_tt.probe(h1, h2, curSide, depth, _probeOut, depth === 0) &&
+        isCachedActionLegal(board, _probeOut.action, curSide, depth)) {
+      this.cacheHits++;
+      if (depth === 0) {
+        endTime = new Date();
       }
+      return {
+        score: _probeOut.score,
+        action: _probeOut.action,
+        depth: _probeOut.depth
+      };
     }
 
     const isMax = curSide === playingSide;
@@ -322,7 +382,7 @@ export function Engine({
     }
 
     const result = { score: bestScore, action: bestAction, depth };
-    cacheResult(boardHash, curSide, result);
+    _tt.store(h1, h2, curSide, bestScore, bestAction, depth);
     if (depth === 0) {
       endTime = new Date();
     }
@@ -330,24 +390,7 @@ export function Engine({
   };
 
   const resetCache = () => {
-    _whiteCache.clear();
-    _blackCache.clear();
+    _tt.clear();
     this.cacheHits = 0;
-  };
-
-  const getCachedResult = (boardHash, side) => {
-    if (side === Side.WHITE) {
-      return _whiteCache.get(boardHash);
-    } else {
-      return _blackCache.set(boardHash);
-    }
-  };
-
-  const cacheResult = (boardHash, side, result) => {
-    if (side === Side.WHITE) {
-      _whiteCache.set(boardHash, result);
-    } else {
-      _blackCache.set(boardHash, result);
-    }
   };
 }

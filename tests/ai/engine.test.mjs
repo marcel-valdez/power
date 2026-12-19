@@ -5,6 +5,7 @@ import {Board} from '../../core/board.mjs';
 import {Side, MoveType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
 import {Engine} from '../../ai/engine.mjs';
+import {computeBoardHash} from '../../ai/boardHash.mjs';
 import {
   blkPawn, blkKnight, blkRook, whtPawn, whtKing, blkKing
 } from '../../tests/power_test_utils.mjs';
@@ -38,7 +39,80 @@ addTest('Engine.computeMove: caches results.', () => {
   utils.enableLogging();
   // then
   assert.equals(engine.cacheHits, prevCacheHits + 1);
-  assert.areSame(result, original);
+  assert.deepEquals(result, original);
+  assert.equals(engine.whiteCache.totalSize() > 0, true);
+});
+
+addTest('Engine.computeMove: caches results for BLACK.', () => {
+  // given
+  const board = new Board();
+  const maxDepth = 1;
+  const engine = new Engine({ maxDepth, playingSide: Side.BLACK });
+  utils.disableLogging();
+  const original = engine.computeMove(board);
+  const prevCacheHits = engine.cacheHits;
+  // when
+  const result = engine.computeMove(board);
+  utils.enableLogging();
+  // then
+  assert.equals(engine.cacheHits, prevCacheHits + 1);
+  assert.deepEquals(result, original);
+  assert.equals(engine.blackCache.totalSize() > 0, true);
+});
+
+addTest('Engine.computeMove: ignores cached entry with illegal action.', () => {
+  // given
+  const board = new Board();
+  const engine = new Engine({ maxDepth: 1, playingSide: Side.WHITE });
+  const hash = computeBoardHash(board);
+  // Poison TT with a BLACK piece move on WHITE's turn (simulates hash collision).
+  engine.whiteCache.set(hash, {
+    score: 999,
+    action: { src: [0, 1], dst: [0, 2], type: MoveType.MOVE },
+    depth: 0
+  });
+  // when
+  utils.disableLogging();
+  const result = engine.computeMove(board);
+  utils.enableLogging();
+  // then
+  assert.equals(engine.cacheHits, 0);
+  assert.notEquals(result.score, 999);
+  assert.notNull(result.action);
+  const srcPiece = board.getPieceAt(...result.action.src);
+  assert.equals(srcPiece.side, Side.WHITE);
+
+  // Poison TT with a WHITE piece move using the wrong MoveType at depth 0.
+  engine.whiteCache.clear();
+  engine.blackCache.clear();
+  engine.whiteCache.set(hash, {
+    score: 888,
+    action: { src: [0, 6], dst: [0, 5], type: MoveType.ATTACK },
+    depth: 0
+  });
+  utils.disableLogging();
+  const result2 = engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(engine.cacheHits, 0);
+  assert.notEquals(result2.score, 888);
+  assert.notNull(result2.action);
+  const srcPiece2 = board.getPieceAt(...result2.action.src);
+  assert.equals(srcPiece2.computeMoveType(board, ...result2.action.dst), result2.action.type);
+
+  // Poison TT with action: null at depth 0 (must recompute instead of returning null action).
+  engine.whiteCache.clear();
+  engine.blackCache.clear();
+  engine.whiteCache.set(hash, {
+    score: 777,
+    action: null,
+    depth: 0
+  });
+  utils.disableLogging();
+  const result3 = engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(engine.cacheHits, 0);
+  assert.notEquals(result3.score, 777);
+  assert.notNull(result3.action);
 });
 
 addTest('Engine.computeMove: makes obvious moves.', () => {
