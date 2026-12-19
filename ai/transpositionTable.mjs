@@ -20,6 +20,8 @@ const BOARD_SQUARES = BOARD_COLS * BOARD_ROWS;
 // bits 13..18 : dstIdx (6 bits, y * 5 + x in 0..39)
 // bits 19..24 : depth (6 bits, 0..63)
 // bits 25..28 : generation (4 bits, 0..15)
+// bits 29..30 : bound (2 bits: 1 = EXACT, 2 = LOWER, 3 = UPPER, 0 = unused)
+// bit  31     : unused
 const META_OCCUPIED = 1;
 const META_SIDE_SHIFT = 1;
 const META_HAS_ACTION = 1 << 2;
@@ -32,6 +34,31 @@ const META_DEPTH_SHIFT = 19;
 const META_DEPTH_MASK = 0x3F;
 const META_GEN_SHIFT = 25;
 const META_GEN_MASK = 0xF;
+const META_BOUND_SHIFT = 29;
+const META_BOUND_MASK = 0x3;
+
+export const TT_BOUND = Object.freeze({
+  EXACT: 1,
+  LOWER: 2,
+  UPPER: 3
+});
+
+export const TT_BOUND_FLAG = Object.freeze({
+  [TT_BOUND.EXACT]: 'EXACT',
+  [TT_BOUND.LOWER]: 'LOWER',
+  [TT_BOUND.UPPER]: 'UPPER'
+});
+
+const isValidBound = (bound) =>
+  bound === TT_BOUND.EXACT ||
+  bound === TT_BOUND.LOWER ||
+  bound === TT_BOUND.UPPER;
+
+const shouldReplaceSlot = (newDepth, newBound, existingDepth, existingBound) => (
+  newDepth < existingDepth ||
+  (newDepth === existingDepth &&
+    (newBound === TT_BOUND.EXACT || existingBound !== TT_BOUND.EXACT))
+);
 
 const MOVE_TYPE_BY_CODE = [
   MoveType.MOVE,
@@ -194,9 +221,13 @@ export class TranspositionTable {
         if (out !== null) {
           out.score = this._score[s0];
           out.depth = d0;
+          out.bound = (m0 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
           out.action = decode ? decodeAction(m0) : null;
         }
         return true;
+      }
+      if (out !== null && decode) {
+        out.action = decodeAction(m0);
       }
       return false;
     }
@@ -212,9 +243,13 @@ export class TranspositionTable {
         if (out !== null) {
           out.score = this._score[s1];
           out.depth = d1;
+          out.bound = (m1 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
           out.action = decode ? decodeAction(m1) : null;
         }
         return true;
+      }
+      if (out !== null && decode) {
+        out.action = decodeAction(m1);
       }
     }
 
@@ -240,7 +275,8 @@ export class TranspositionTable {
       return {
         score: this._score[s0],
         action: decodeAction(m0),
-        depth: (m0 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK
+        depth: (m0 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK,
+        bound: (m0 >>> META_BOUND_SHIFT) & META_BOUND_MASK
       };
     }
 
@@ -252,15 +288,17 @@ export class TranspositionTable {
       return {
         score: this._score[s1],
         action: decodeAction(m1),
-        depth: (m1 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK
+        depth: (m1 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK,
+        bound: (m1 >>> META_BOUND_SHIFT) & META_BOUND_MASK
       };
     }
 
     return null;
   }
 
-  store(h1, h2, side, score, action, depth) {
-    if (!Number.isInteger(depth) || depth < 0 || depth > META_DEPTH_MASK) {
+  store(h1, h2, side, score, action, depth, bound = TT_BOUND.EXACT) {
+    if (!Number.isInteger(depth) || depth < 0 || depth > META_DEPTH_MASK ||
+        !isValidBound(bound)) {
       return false;
     }
 
@@ -293,7 +331,8 @@ export class TranspositionTable {
       (srcIdx << META_SRC_SHIFT) |
       (dstIdx << META_DST_SHIFT) |
       (depth << META_DEPTH_SHIFT) |
-      (gen << META_GEN_SHIFT)
+      (gen << META_GEN_SHIFT) |
+      (bound << META_BOUND_SHIFT)
     ) >>> 0;
 
     const s0 = ((u1 ^ u2) & this._bucketMask) << 1;
@@ -314,7 +353,8 @@ export class TranspositionTable {
         ((m0 >>> META_SIDE_SHIFT) & 1) === sideBit) {
       const d0 = (m0 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK;
       const g0 = (m0 >>> META_GEN_SHIFT) & META_GEN_MASK;
-      if (depth <= d0 || g0 !== gen) {
+      const b0 = (m0 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
+      if (g0 !== gen || shouldReplaceSlot(depth, bound, d0, b0)) {
         scores[s0] = score;
         meta[s0] = newMeta;
         return true;
@@ -328,7 +368,8 @@ export class TranspositionTable {
         ((m1 >>> META_SIDE_SHIFT) & 1) === sideBit) {
       const d1 = (m1 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK;
       const g1 = (m1 >>> META_GEN_SHIFT) & META_GEN_MASK;
-      if (depth <= d1 || g1 !== gen) {
+      const b1 = (m1 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
+      if (g1 !== gen || shouldReplaceSlot(depth, bound, d1, b1)) {
         scores[s1] = score;
         meta[s1] = newMeta;
         return true;
@@ -346,10 +387,12 @@ export class TranspositionTable {
 
     const d0 = (m0 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK;
     const g0 = (m0 >>> META_GEN_SHIFT) & META_GEN_MASK;
+    const b0 = (m0 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
     const g1 = (m1 >>> META_GEN_SHIFT) & META_GEN_MASK;
 
     if (g0 !== gen) {
       const d1 = (m1 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK;
+      const b1 = (m1 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
       if (!m1Occupied || g1 !== gen) {
         // Demote stale slot 0 to slot 1 only when slot 1 is not live current-generation.
         keyHi[s1] = keyHi[s0];
@@ -360,8 +403,9 @@ export class TranspositionTable {
         keyLo[s0] = u2;
         scores[s0] = score;
         meta[s0] = newMeta;
-      } else if (d1 < depth) {
-        // Promote strictly deeper live slot 1 to slot 0; place new shallower entry in slot 1.
+      } else if (!shouldReplaceSlot(depth, bound, d1, b1)) {
+        // Promote strictly deeper (or equal-depth EXACT vs non-EXACT) live slot 1 to slot 0;
+        // place the new entry in slot 1.
         keyHi[s0] = keyHi[s1];
         keyLo[s0] = keyLo[s1];
         scores[s0] = scores[s1];
@@ -379,7 +423,7 @@ export class TranspositionTable {
       return true;
     }
 
-    if (depth <= d0) {
+    if (shouldReplaceSlot(depth, bound, d0, b0)) {
       // Depth-preferred slot 0: demote existing slot 0 to slot 1.
       keyHi[s1] = keyHi[s0];
       keyLo[s1] = keyLo[s0];

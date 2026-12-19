@@ -2,7 +2,7 @@
 
 import {addTest, assert} from '../../tests/test_framework.mjs';
 import {MoveType, Side} from '../../core/power.common.mjs';
-import {TranspositionTable, decodeAction} from '../../ai/transpositionTable.mjs';
+import {TranspositionTable, TT_BOUND, decodeAction} from '../../ai/transpositionTable.mjs';
 
 const ALL_VALID_MOVE_TYPES = [
   MoveType.MOVE,
@@ -239,4 +239,78 @@ addTest('decodeAction: guards empty, invalid moveType, and out-of-range square i
   assert.isNull(decodeAction((1 << 2) | (40 << 7)));
   // hasAction = 1, valid moveTypeCode = 0, dstIdx = 63 (out of 0..39)
   assert.isNull(decodeAction((1 << 2) | (63 << 13)));
+});
+
+addTest('TranspositionTable: round-trips TT_BOUND flags and keeps 1.25 MiB size', () => {
+  const defaultTt = new TranspositionTable();
+  assert.equals(defaultTt.byteLength, 1310720);
+
+  const tt = new TranspositionTable(8);
+  const out = { score: 0, depth: 0, bound: 0, action: null };
+  const action = { src: [1, 6], dst: [1, 5], type: MoveType.MOVE };
+
+  [
+    [TT_BOUND.EXACT, 10, 1.5],
+    [TT_BOUND.LOWER, 11, -3.25],
+    [TT_BOUND.UPPER, 12, 7.75]
+  ].forEach(([bound, h1, score]) => {
+    assert.equals(tt.store(h1, 42, Side.WHITE, score, action, 2, bound), true);
+    assert.equals(tt.probe(h1, 42, Side.WHITE, 2, out, true), true);
+    assert.equals(out.bound, bound);
+    assert.equals(out.score, score);
+    assert.equals(out.depth, 2);
+    assert.deepEquals(out.action, action);
+
+    const entry = tt.get(h1, 42, Side.WHITE);
+    assert.equals(entry.bound, bound);
+    assert.equals(entry.score, score);
+  });
+
+  // Invalid bounds are rejected.
+  assert.equals(tt.store(99, 1, Side.WHITE, 0, null, 1, 0), false);
+  assert.equals(tt.store(99, 1, Side.WHITE, 0, null, 1, 4), false);
+  assert.equals(tt.store(99, 1, Side.WHITE, 0, null, 1, -1), false);
+  assert.equals(tt.store(99, 1, Side.WHITE, 0, null, 1, 1.5), false);
+  assert.isNull(tt.get(99, 1, Side.WHITE));
+});
+
+addTest('TranspositionTable: prefers EXACT over LOWER/UPPER at equal depth and exposes shallow ttMove', () => {
+  const tt = new TranspositionTable(8);
+  const k1 = [0x0100, 0x0100]; // bucket 0
+  const k2 = [0x0200, 0x0200]; // bucket 0
+  const k3 = [0x0300, 0x0300]; // bucket 0
+  const bestMove = { src: [2, 6], dst: [2, 5], type: MoveType.MOVE };
+
+  // Same key, equal depth: EXACT must not be overwritten by LOWER/UPPER.
+  assert.equals(tt.store(k1[0], k1[1], Side.WHITE, 5, bestMove, 2, TT_BOUND.EXACT), true);
+  assert.equals(tt.store(k1[0], k1[1], Side.WHITE, 9, null, 2, TT_BOUND.LOWER), false);
+  assert.equals(tt.store(k1[0], k1[1], Side.WHITE, -9, null, 2, TT_BOUND.UPPER), false);
+  assert.equals(tt.get(k1[0], k1[1], Side.WHITE).bound, TT_BOUND.EXACT);
+  assert.equals(tt.get(k1[0], k1[1], Side.WHITE).score, 5);
+
+  // Different key, equal depth: LOWER does not displace EXACT slot 0 (goes to slot 1).
+  assert.equals(tt.store(k2[0], k2[1], Side.WHITE, 12, null, 2, TT_BOUND.LOWER), true);
+  assert.equals(tt.store(k3[0], k3[1], Side.WHITE, 13, null, 2, TT_BOUND.UPPER), true);
+  assert.notNull(tt.get(k1[0], k1[1], Side.WHITE));
+  assert.isNull(tt.get(k2[0], k2[1], Side.WHITE));
+  assert.notNull(tt.get(k3[0], k3[1], Side.WHITE));
+
+  // Same key, equal depth: EXACT upgrades LOWER.
+  assert.equals(tt.store(k3[0], k3[1], Side.WHITE, 4, bestMove, 2, TT_BOUND.EXACT), true);
+  assert.equals(tt.get(k3[0], k3[1], Side.WHITE).bound, TT_BOUND.EXACT);
+  assert.equals(tt.get(k3[0], k3[1], Side.WHITE).score, 4);
+
+  // Shallow probe returns false without incrementing hits, yet surfaces decoded ttMove.
+  const out = { score: 123, depth: 0, bound: 0, action: null };
+  const prevHits = tt.hits;
+  assert.equals(tt.probe(k1[0], k1[1], Side.WHITE, 1, out, true), false);
+  assert.equals(tt.hits, prevHits);
+  assert.equals(out.score, 123);
+  assert.equals(out.bound, 0);
+  assert.deepEquals(out.action, bestMove);
+
+  // When decode=false, shallow probe leaves out.action untouched.
+  out.action = null;
+  assert.equals(tt.probe(k1[0], k1[1], Side.WHITE, 1, out, false), false);
+  assert.isNull(out.action);
 });
