@@ -3,9 +3,8 @@
 import express from 'express';
 import getPort from 'get-port';
 import http from 'http';
-import io from 'socket.io';
+import { Server as SocketIOServer } from 'socket.io';
 import io_client from 'socket.io-client';
-import { isNullOrUndefined } from 'util';
 import utils from '../../core/utils.mjs';
 import { MessageType } from '../../multiplayer/common.mjs';
 import Matchmaker from '../../server/matchmaker.mjs';
@@ -13,7 +12,7 @@ import MatchmakingService from '../../server/matchmakingService.mjs';
 import { addSetup, addTeardown, addTest, assert } from '../../tests/test_framework.mjs';
 import sequence from '../sequential.mjs';
 
-const { resolveTimeout, timeout, defer } = utils;
+const { resolveTimeout, timeout, defer, isNullOrUndefined } = utils;
 
 const context = {
   app: null,
@@ -36,7 +35,7 @@ addSetup(async () => {
   utils.debug('context.server');
   context.server = http.Server(context.app);
   utils.debug('context.io_server');
-  context.io_server = io(
+  context.io_server = new SocketIOServer(
     context.server,
     {
       cookie: false,
