@@ -14,6 +14,25 @@ import {
   evaluateStageVerdict,
 } from './arena/verdict.mjs';
 import { EngineProcess, FORFEIT_REASONS } from './arena/engineProcess.mjs';
+import {
+  canonicalBoardKey,
+  playGame,
+  playPair,
+  FORFEIT_REASONS as REFEREE_FORFEIT_REASONS,
+} from './arena/referee.mjs';
+import { Board } from '../../core/board.mjs';
+import { GameStatus, PieceType, Side } from '../../core/power.common.mjs';
+import { Rook } from '../../core/rook.mjs';
+import { King } from '../../core/king.mjs';
+import {
+  whtPawn,
+  blkPawn,
+  whtKnight,
+  whtRook,
+  blkRook,
+  whtKing,
+  blkKing,
+} from '../power_test_utils.mjs';
 
 function makePairs(specs) {
   const pairs = [];
@@ -777,4 +796,520 @@ addTest('EngineProcess keeps reported FORFEIT_CRASH when move timeout elapses du
     await proc.stop();
     host.cleanup();
   }
+});
+
+function makeBoardWithPieces(pieces, extra = {}) {
+  const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+  for (const piece of pieces) {
+    squares[piece.y][piece.x] = piece;
+  }
+  return new Board({ squares, ...extra });
+}
+
+function createStubProcessFactory(handlers, tracker = null) {
+  let nextId = 1;
+  return (opts) => {
+    const id = nextId++;
+    const handler = handlers[opts.repoRoot];
+    let started = false;
+    let stopped = false;
+    let moveIndex = 0;
+
+    if (tracker) {
+      tracker.created.push({ id, ...opts });
+    }
+
+    return {
+      async start() {
+        started = true;
+        if (tracker) {
+          tracker.activeCount++;
+          tracker.maxActiveCount = Math.max(tracker.maxActiveCount, tracker.activeCount);
+          tracker.events.push({ type: 'start', id, side: opts.side, repoRoot: opts.repoRoot });
+        }
+        if (handler && typeof handler.onStart === 'function') {
+          await handler.onStart(opts);
+        }
+      },
+      async computeMove(boardJson, callOpts) {
+        if (!started || stopped) {
+          throw new Error('Stub process computeMove called when not running');
+        }
+        const idx = moveIndex++;
+        if (typeof handler === 'function') {
+          return handler({ boardJson, moveIndex: idx, side: opts.side, callOpts });
+        }
+        if (handler && typeof handler.computeMove === 'function') {
+          return handler.computeMove({ boardJson, moveIndex: idx, side: opts.side, callOpts });
+        }
+        return {
+          ok: true,
+          action: null,
+          wallMs: 5,
+          cpuTotalMs: 4,
+          peakRssBytes: 10 * 1024 * 1024,
+          peakHeapUsedBytes: 5 * 1024 * 1024,
+          cacheHits: 1,
+        };
+      },
+      async stop() {
+        if (!stopped) {
+          stopped = true;
+          if (tracker && started) {
+            tracker.activeCount--;
+          }
+          if (tracker) {
+            tracker.stops.push({ id, side: opts.side, repoRoot: opts.repoRoot });
+            tracker.events.push({ type: 'stop', id, side: opts.side, repoRoot: opts.repoRoot });
+          }
+        }
+      },
+    };
+  };
+}
+
+function okMove(src, dst, extra = {}) {
+  return {
+    ok: true,
+    action: { src, dst, ...extra },
+    wallMs: 12,
+    cpuTotalMs: 10,
+    peakRssBytes: 32 * 1024 * 1024,
+    peakHeapUsedBytes: 16 * 1024 * 1024,
+    cacheHits: 3,
+  };
+}
+
+addTest('referee re-exports FORFEIT_REASONS', () => {
+  assert.equals(REFEREE_FORFEIT_REASONS, FORFEIT_REASONS);
+});
+
+addTest('canonicalBoardKey distinguishes pieces, power, sideToMove, enPassant, and canCastle', () => {
+  // [null, whtPawn] vs [null, whtKnight] vs [null, whtKing]
+  const boardPawn = makeBoardWithPieces([whtPawn(1, 6)]);
+  const boardKnight = makeBoardWithPieces([whtKnight(1, 6)]);
+  const boardKing = makeBoardWithPieces([whtKing(1, 6)]);
+  assert.equals(
+    canonicalBoardKey(boardPawn, Side.WHITE) !== canonicalBoardKey(boardKnight, Side.WHITE),
+    true
+  );
+  assert.equals(
+    canonicalBoardKey(boardKnight, Side.WHITE) !== canonicalBoardKey(boardKing, Side.WHITE),
+    true
+  );
+
+  // power = 0 vs -1 vs -4 vs +4
+  const p0 = canonicalBoardKey(makeBoardWithPieces([whtPawn(0, 6, 0)]), Side.WHITE);
+  const pm1 = canonicalBoardKey(makeBoardWithPieces([whtPawn(0, 6, -1)]), Side.WHITE);
+  const pm4 = canonicalBoardKey(makeBoardWithPieces([whtPawn(0, 6, -4)]), Side.WHITE);
+  const pp4 = canonicalBoardKey(makeBoardWithPieces([whtPawn(0, 6, 4)]), Side.WHITE);
+  assert.equals(new Set([p0, pm1, pm4, pp4]).size, 4);
+
+  // sideToMove WHITE vs BLACK
+  assert.equals(
+    canonicalBoardKey(boardPawn, Side.WHITE) !== canonicalBoardKey(boardPawn, Side.BLACK),
+    true
+  );
+
+  // enPassant presence / coordinates / side
+  const epNone = canonicalBoardKey(boardPawn, Side.WHITE);
+  const epA = canonicalBoardKey(
+    makeBoardWithPieces([whtPawn(1, 6)], { enPassant: blkPawn(2, 3) }),
+    Side.WHITE
+  );
+  const epB = canonicalBoardKey(
+    makeBoardWithPieces([whtPawn(1, 6)], { enPassant: blkPawn(3, 3) }),
+    Side.WHITE
+  );
+  const epC = canonicalBoardKey(
+    makeBoardWithPieces([whtPawn(1, 6)], { enPassant: whtPawn(2, 3) }),
+    Side.WHITE
+  );
+  assert.equals(new Set([epNone, epA, epB, epC]).size, 4);
+
+  // canCastle true vs false
+  const castleTrue = canonicalBoardKey(
+    makeBoardWithPieces([new Rook({ position: [0, 7], side: Side.WHITE, canCastle: true })]),
+    Side.WHITE
+  );
+  const castleFalse = canonicalBoardKey(
+    makeBoardWithPieces([new Rook({ position: [0, 7], side: Side.WHITE, canCastle: false })]),
+    Side.WHITE
+  );
+  assert.equals(castleTrue !== castleFalse, true);
+
+  const kingCastleTrue = canonicalBoardKey(
+    makeBoardWithPieces([new King({ position: [2, 7], side: Side.WHITE, canCastle: true })]),
+    Side.WHITE
+  );
+  const kingCastleFalse = canonicalBoardKey(
+    makeBoardWithPieces([new King({ position: [2, 7], side: Side.WHITE, canCastle: false })]),
+    Side.WHITE
+  );
+  assert.equals(kingCastleTrue !== kingCastleFalse, true);
+});
+
+addTest('playGame detects normal win when enemy King dies and records per-engine stats', async () => {
+  // Target King has power -60 so win odds = 1 - 2^-61 === 1.0 in float64 (deterministic).
+  const initialBoard = makeBoardWithPieces([
+    whtKing(2, 7),
+    whtRook(0, 5),
+    blkKing(0, 0, -60),
+  ]);
+
+  const tracker = { created: [], stops: [], events: [], activeCount: 0, maxActiveCount: 0 };
+  const createProcess = createStubProcessFactory(
+    {
+      candidate: ({ moveIndex }) => {
+        if (moveIndex === 0) {
+          return {
+            ok: true,
+            action: { src: [0, 5], dst: [0, 0] },
+            wallMs: 15,
+            cpuTotalMs: 11,
+            peakRssBytes: 40 * 1024 * 1024,
+            peakHeapUsedBytes: 20 * 1024 * 1024,
+            cacheHits: 9,
+          };
+        }
+        return okMove([2, 7], [2, 6]);
+      },
+      baseline: () => okMove([0, 0], [1, 0]),
+    },
+    tracker
+  );
+
+  const result = await playGame({
+    gameId: 'g1',
+    pairId: 1,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxDepth: 2,
+    timeLimitMillis: 5000,
+    moveTimeoutMs: 5000,
+    maxHeapMb: 256,
+    maxPlies: 20,
+    repetitionLimit: 3,
+    initialBoard,
+    createProcess,
+  });
+
+  assert.equals(result.gameId, 'g1');
+  assert.equals(result.pairId, 1);
+  assert.equals(result.candidateSide, Side.WHITE);
+  assert.equals(result.winner, 'CANDIDATE');
+  assert.equals(result.terminationReason, GameStatus.WHITE_WON);
+  assert.equals(result.plies, 1);
+  assert.isNull(result.candidateForfeitReason);
+  assert.isNull(result.baselineForfeitReason);
+  assert.equals(result.candidateStats.moves, 1);
+  assert.deepEquals(result.candidateStats.wallMsList, [15]);
+  assert.deepEquals(result.candidateStats.cpuTotalMsList, [11]);
+  assert.equals(result.candidateStats.peakRssBytes, 40 * 1024 * 1024);
+  assert.equals(result.candidateStats.peakHeapUsedBytes, 20 * 1024 * 1024);
+  assert.equals(result.candidateStats.totalCacheHits, 9);
+  assert.equals(result.baselineStats.moves, 0);
+  assert.equals(tracker.stops.length, 2);
+  assert.equals(tracker.activeCount, 0);
+});
+
+addTest('playGame handles default ROOK promotion, explicit KNIGHT promotion, and invalid promotion forfeit', async () => {
+  // 1. Omitted action.promotion defaults to PieceType.ROOK
+  const boardDefault = makeBoardWithPieces([
+    whtKing(4, 7),
+    whtPawn(0, 1),
+    blkKing(4, 0),
+  ]);
+  let blackObservedSquares = null;
+  const resDefault = await playGame({
+    gameId: 'promo-default',
+    pairId: 1,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxPlies: 2,
+    repetitionLimit: 3,
+    initialBoard: boardDefault,
+    createProcess: createStubProcessFactory({
+      candidate: () => okMove([0, 1], [0, 0]),
+      baseline: ({ boardJson }) => {
+        blackObservedSquares = boardJson.squares;
+        return okMove([4, 0], [3, 0]);
+      },
+    }),
+  });
+  assert.equals(resDefault.winner, 'DRAW');
+  assert.equals(resDefault.terminationReason, 'DRAW_MAX_PLIES');
+  assert.equals(blackObservedSquares[0][0].type, PieceType.ROOK);
+  assert.equals(blackObservedSquares[0][0].side, Side.WHITE);
+
+  // 2. Explicit action.promotion: PieceType.KNIGHT promotes to Knight
+  const boardKnight = makeBoardWithPieces([
+    whtKing(4, 7),
+    whtPawn(0, 1),
+    blkKing(4, 0),
+  ]);
+  let blackObservedKnight = null;
+  const resKnight = await playGame({
+    gameId: 'promo-knight',
+    pairId: 2,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxPlies: 2,
+    repetitionLimit: 3,
+    initialBoard: boardKnight,
+    createProcess: createStubProcessFactory({
+      candidate: () => okMove([0, 1], [0, 0], { promotion: PieceType.KNIGHT }),
+      baseline: ({ boardJson }) => {
+        blackObservedKnight = boardJson.squares;
+        return okMove([4, 0], [3, 0]);
+      },
+    }),
+  });
+  assert.equals(resKnight.winner, 'DRAW');
+  assert.equals(blackObservedKnight[0][0].type, PieceType.KNIGHT);
+
+  // 3. Invalid action.promotion: PieceType.KING forfeits with FORFEIT_ILLEGAL_MOVE
+  const boardInvalid = makeBoardWithPieces([
+    whtKing(4, 7),
+    whtPawn(0, 1),
+    blkKing(4, 0),
+  ]);
+  const resInvalid = await playGame({
+    gameId: 'promo-invalid',
+    pairId: 3,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxPlies: 4,
+    repetitionLimit: 3,
+    initialBoard: boardInvalid,
+    createProcess: createStubProcessFactory({
+      candidate: () => okMove([0, 1], [0, 0], { promotion: PieceType.KING }),
+      baseline: () => okMove([4, 0], [3, 0]),
+    }),
+  });
+  assert.equals(resInvalid.winner, 'BASELINE');
+  assert.equals(resInvalid.terminationReason, FORFEIT_REASONS.ILLEGAL_MOVE);
+  assert.equals(resInvalid.candidateForfeitReason, FORFEIT_REASONS.ILLEGAL_MOVE);
+  assert.isNull(resInvalid.baselineForfeitReason);
+});
+
+addTest('playGame detects 3-fold canonical repetition and maxPlies cutoff', async () => {
+  // Use Rooks that have already moved (canCastle: false) so initial key repeats after 4 plies.
+  const repBoard = makeBoardWithPieces([
+    whtKing(4, 7),
+    new Rook({ position: [0, 7], side: Side.WHITE, canCastle: false }),
+    blkKing(4, 0),
+    new Rook({ position: [0, 0], side: Side.BLACK, canCastle: false }),
+  ]);
+
+  const repFactory = createStubProcessFactory({
+    candidate: ({ moveIndex }) =>
+      moveIndex % 2 === 0 ? okMove([0, 7], [0, 6]) : okMove([0, 6], [0, 7]),
+    baseline: ({ moveIndex }) =>
+      moveIndex % 2 === 0 ? okMove([0, 0], [0, 1]) : okMove([0, 1], [0, 0]),
+  });
+
+  const repResult = await playGame({
+    gameId: 'rep',
+    pairId: 1,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxPlies: 20,
+    repetitionLimit: 3,
+    initialBoard: repBoard,
+    createProcess: repFactory,
+  });
+  assert.equals(repResult.winner, 'DRAW');
+  assert.equals(repResult.terminationReason, 'DRAW_REPETITION');
+  assert.equals(repResult.plies, 8);
+
+  // Max plies cutoff at 4
+  const maxPliesResult = await playGame({
+    gameId: 'maxplies',
+    pairId: 2,
+    candidateSide: Side.WHITE,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxPlies: 4,
+    repetitionLimit: 3,
+    initialBoard: repBoard,
+    createProcess: repFactory,
+  });
+  assert.equals(maxPliesResult.winner, 'DRAW');
+  assert.equals(maxPliesResult.terminationReason, 'DRAW_MAX_PLIES');
+  assert.equals(maxPliesResult.plies, 4);
+});
+
+addTest('playGame classifies all forfeit reasons and always calls stop() in finally', async () => {
+  const board = makeBoardWithPieces([
+    whtKing(4, 7),
+    whtRook(0, 7),
+    blkKing(4, 0),
+    blkRook(0, 0),
+  ]);
+
+  const cases = [
+    {
+      name: 'null action',
+      candidateResult: { ok: true, action: null, wallMs: 1, cpuTotalMs: 1 },
+      expectedReason: FORFEIT_REASONS.NULL_ACTION,
+    },
+    {
+      name: 'src === dst',
+      candidateResult: okMove([0, 7], [0, 7]),
+      expectedReason: FORFEIT_REASONS.ILLEGAL_MOVE,
+    },
+    {
+      name: 'off-board dst',
+      candidateResult: okMove([0, 7], [5, 7]),
+      expectedReason: FORFEIT_REASONS.ILLEGAL_MOVE,
+    },
+    {
+      name: 'opponent piece at src',
+      candidateResult: okMove([0, 0], [0, 1]),
+      expectedReason: FORFEIT_REASONS.ILLEGAL_MOVE,
+    },
+    {
+      name: 'invalid piece geometry via board.makeMove',
+      candidateResult: okMove([0, 7], [1, 6]),
+      expectedReason: FORFEIT_REASONS.ILLEGAL_MOVE,
+    },
+    {
+      name: 'timeout',
+      candidateResult: { ok: false, forfeitReason: FORFEIT_REASONS.TIMEOUT, wallMs: 100 },
+      expectedReason: FORFEIT_REASONS.TIMEOUT,
+    },
+    {
+      name: 'crash',
+      candidateResult: { ok: false, forfeitReason: FORFEIT_REASONS.CRASH, wallMs: 10 },
+      expectedReason: FORFEIT_REASONS.CRASH,
+    },
+    {
+      name: 'oom',
+      candidateResult: { ok: false, forfeitReason: FORFEIT_REASONS.OOM, wallMs: 10 },
+      expectedReason: FORFEIT_REASONS.OOM,
+    },
+  ];
+
+  for (const tc of cases) {
+    const tracker = { created: [], stops: [], events: [], activeCount: 0, maxActiveCount: 0 };
+    const res = await playGame({
+      gameId: `forfeit-${tc.name}`,
+      pairId: 1,
+      candidateSide: Side.WHITE,
+      baselineRoot: 'baseline',
+      candidateRoot: 'candidate',
+      maxPlies: 10,
+      repetitionLimit: 3,
+      initialBoard: board,
+      createProcess: createStubProcessFactory(
+        {
+          candidate: () => tc.candidateResult,
+          baseline: () => okMove([0, 0], [0, 1]),
+        },
+        tracker
+      ),
+    });
+
+    assert.equals(res.winner, 'BASELINE', `case ${tc.name} winner`);
+    assert.equals(res.terminationReason, tc.expectedReason, `case ${tc.name} reason`);
+    assert.equals(res.candidateForfeitReason, tc.expectedReason, `case ${tc.name} candidateForfeit`);
+    assert.isNull(res.baselineForfeitReason, `case ${tc.name} baselineForfeit`);
+    assert.equals(tracker.stops.length, 2, `case ${tc.name} stops both`);
+    assert.equals(tracker.activeCount, 0, `case ${tc.name} activeCount`);
+  }
+
+  // Also verify stop() runs on both processes even if second start() throws
+  const errorTracker = { created: [], stops: [], events: [], activeCount: 0, maxActiveCount: 0 };
+  let startThrew = false;
+  try {
+    await playGame({
+      gameId: 'start-throws',
+      pairId: 1,
+      candidateSide: Side.WHITE,
+      baselineRoot: 'baseline',
+      candidateRoot: 'candidate',
+      initialBoard: board,
+      createProcess: createStubProcessFactory(
+        {
+          candidate: () => okMove([0, 7], [0, 6]),
+          baseline: {
+            async onStart() {
+              throw new Error('baseline init failed');
+            },
+          },
+        },
+        errorTracker
+      ),
+    });
+  } catch (err) {
+    startThrew = err.message.includes('baseline init failed');
+  }
+  assert.equals(startThrew, true);
+  assert.equals(errorTracker.stops.length, 2);
+  assert.equals(errorTracker.activeCount, 0);
+});
+
+addTest('playPair runs whiteGame and blackGame sequentially and computes candidateScore', async () => {
+  const tracker = { created: [], stops: [], events: [], activeCount: 0, maxActiveCount: 0 };
+
+  const createProcess = createStubProcessFactory(
+    {
+      candidate: ({ side, moveIndex }) => {
+        if (side === Side.WHITE) {
+          // whiteGame: Candidate plays White, moves knight (1,7)->(1,5)
+          return okMove([1, 7], [1, 5]);
+        }
+        // blackGame: Candidate plays Black, toggles knight (1,0)<->(1,2)
+        return moveIndex % 2 === 0 ? okMove([1, 0], [1, 2]) : okMove([1, 2], [1, 0]);
+      },
+      baseline: ({ side, moveIndex }) => {
+        if (side === Side.BLACK) {
+          // whiteGame: Baseline plays Black and forfeits with null action -> CANDIDATE wins!
+          return { ok: true, action: null, wallMs: 1, cpuTotalMs: 1 };
+        }
+        // blackGame: Baseline plays White, toggles knight (1,7)<->(1,5)
+        return moveIndex % 2 === 0 ? okMove([1, 7], [1, 5]) : okMove([1, 5], [1, 7]);
+      },
+    },
+    tracker
+  );
+
+  const pair = await playPair({
+    pairId: 7,
+    baselineRoot: 'baseline',
+    candidateRoot: 'candidate',
+    maxDepth: 2,
+    timeLimitMillis: 5000,
+    moveTimeoutMs: 5000,
+    maxHeapMb: 256,
+    maxPlies: 20,
+    repetitionLimit: 3,
+    createProcess,
+  });
+
+  assert.equals(pair.pairId, 7);
+  assert.equals(pair.whiteGame.candidateSide, Side.WHITE);
+  assert.equals(pair.blackGame.candidateSide, Side.BLACK);
+  assert.equals(pair.whiteWinner, 'CANDIDATE');
+  assert.equals(pair.whiteGame.baselineForfeitReason, FORFEIT_REASONS.NULL_ACTION);
+  assert.isNull(pair.whiteGame.candidateForfeitReason);
+  assert.equals(pair.blackWinner, 'DRAW');
+  assert.equals(pair.blackGame.terminationReason, 'DRAW_REPETITION');
+  assert.equals(pair.candidateScore, 0.75);
+
+  // Sequential execution: max 2 active processes at any time (1 candidate + 1 baseline for one game)
+  assert.equals(tracker.maxActiveCount, 2);
+  assert.equals(tracker.activeCount, 0);
+  // First 4 events must be whiteGame (2 starts, 2 stops) before blackGame starts
+  assert.equals(tracker.events.length, 8);
+  assert.equals(tracker.events[2].type, 'stop');
+  assert.equals(tracker.events[3].type, 'stop');
+  assert.equals(tracker.events[4].type, 'start');
+  assert.equals(tracker.events[5].type, 'start');
 });
