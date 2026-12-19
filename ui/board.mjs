@@ -16,6 +16,7 @@ import { EngineThinkingModal } from '../ui/engineThinkingModal.mjs';
 import { HelpModal } from '../ui/helpModal.mjs';
 import utils from '../core/utils.mjs';
 import { BottomToolbar } from './bottomToolbar.mjs';
+import { HistoryStack } from '../ui/historyStack.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
 
@@ -55,7 +56,7 @@ export class BoardUi extends Component {
   constructor() {
     super();
     this.state = Object.assign({}, DEFAULT_STATE);
-    this.stateStack = [DEFAULT_STATE];
+    this.history = new HistoryStack(DEFAULT_STATE);
     this.engineClient = EngineClient({
       onEngineMove: (...data) => this.onEngineMove(...data)
     });
@@ -93,36 +94,68 @@ export class BoardUi extends Component {
     return this.state.selectedPos;
   }
 
+  get stateStack() {
+    return this.history.stateStack;
+  }
+
+  get redoStack() {
+    return this.history.redoStack;
+  }
+
+  get canUndo() {
+    return this.history.canUndo;
+  }
+
+  get canRedo() {
+    return this.history.canRedo;
+  }
+
   updateState(update) {
     this.setState(
       Object.assign({}, this.state, update));
   }
 
   resetState() {
-    this.stateStack = [DEFAULT_STATE];
+    this.history.reset(DEFAULT_STATE);
     this.updateState(DEFAULT_STATE);
   }
 
   pushState(undoState) {
-    this.stateStack.push(Object.assign({}, undoState));
+    this.history.push(undoState);
+  }
+
+  _isOpponentTurn(state) {
+    return state.board.gameStatus === GameStatus.IN_PROGRESS &&
+      !state.board.pendingPromotion &&
+      state.currentSide === this.opponentSide;
   }
 
   undoLastMove() {
-    if (this.stateStack.length === 1) {
+    const oldState = this.history.undo(
+      this.state,
+      (state) => this._isOpponentTurn(state)
+    );
+    if (oldState === null) {
       utils.log('No more moves to undo.');
       return;
     }
 
-    let oldState = this.stateStack.pop();
-    // if it is the engine's turn, fire it up
-    if (oldState.board.gameStatus === GameStatus.IN_PROGRESS &&
-      !oldState.board.pendingPromotion &&
-      oldState.currentSide === this.opponentSide) {
-      oldState = this.stateStack.pop();
+    this.engineClient.ignoreIncomingMove();
+    this.setState(oldState);
+  }
+
+  redoLastMove() {
+    const restored = this.history.redo(this.state);
+    if (restored === null) {
+      utils.log('No more moves to redo.');
+      return;
     }
 
     this.engineClient.ignoreIncomingMove();
-    this.setState(oldState);
+    this.setState(restored);
+    if (this._isOpponentTurn(restored)) {
+      this.opponentMove(restored.board, this.opponentSide);
+    }
   }
 
   getNextSide() {
@@ -239,6 +272,7 @@ export class BoardUi extends Component {
     const promotedBoard = this.board.setPromotion(type);
     // [pvp] TODO: If we're in PvP mode, we should send the
     // promotion decision and wait for an update.
+    this.history.clearRedo();
     this.updateState({ board: promotedBoard });
     this.opponentMove(promotedBoard, this.opponentSide);
   }
@@ -254,6 +288,7 @@ export class BoardUi extends Component {
     const newBoard = this.board.copy({ gameStatus: winner });
     // [pvp] TODO: If we're in PvP mode, we should send a signal
     // and update the board only if we get a board update back
+    this.history.clearRedo();
     this.updateState({ board: newBoard });
   }
 
@@ -326,6 +361,8 @@ export class BoardUi extends Component {
 <${BottomToolbar}
     resetGame=${() => this.resetState()}
     undoLastMove=${() => this.undoLastMove()}
+    redoLastMove=${() => this.redoLastMove()}
+    canRedo=${this.canRedo}
     resignGame=${() => this.resignGame()}
     toggleHelp=${() => this.toggleHelpMessage()}
 />`;
