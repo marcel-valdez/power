@@ -1,3 +1,5 @@
+// jshint esversion: 6
+
 import utils from '../core/utils.mjs';
 import {
   GameStatus,
@@ -9,8 +11,7 @@ import {
   computeWinOdds
 } from '../core/board.mjs';
 import {
-  checkNotNullOrUndefined,
-  checkArgument
+  checkNotNullOrUndefined
 } from '../core/preconditions.mjs';
 
 
@@ -74,20 +75,20 @@ const getRookMultiplierForXY = (rook) => {
   let verticalMultiplier = 0;
 
   if (x === 2) {
-    horizontalMultiplier += .25;
+    horizontalMultiplier += 0.25;
   } else if (x === 1 || x === 3) {
-    horizontalMultiplier += .1;
+    horizontalMultiplier += 0.1;
   }
 
   if (rook.side === Side.WHITE) {
     if (y === 0) {
-      verticalMultiplier += .25;
+      verticalMultiplier += 0.25;
     } else if (y === 1) {
       verticalMultiplier += 0.5;
     }
   } else {
     if (y === 7) {
-      verticalMultiplier += .25;
+      verticalMultiplier += 0.25;
     } else if (y === 6) {
       verticalMultiplier += 0.5;
     }
@@ -184,14 +185,14 @@ const getKnightXYMultiplier = (board, knight) => {
   let verticalMultiplier = 0;
 
   if (x === 2) {
-    horizontalMultiplier += .25;
+    horizontalMultiplier += 0.25;
   } else if (x === 1 || x === 3) {
-    horizontalMultiplier += .1;
+    horizontalMultiplier += 0.1;
   }
 
   if (knight.side === Side.WHITE) {
     if (y === 0) {
-      verticalMultiplier += .1;
+      verticalMultiplier += 0.1;
     } else if (y === 1 || y === 3) {
       verticalMultiplier += 0.33;
     } else if (y === 2) {
@@ -199,7 +200,7 @@ const getKnightXYMultiplier = (board, knight) => {
     }
   } else {
     if (y === 7) {
-      verticalMultiplier += .1;
+      verticalMultiplier += 0.1;
     } else if (y === 6 || y === 4) {
       verticalMultiplier += 0.33;
     } else if (y === 5) {
@@ -219,6 +220,61 @@ const getKnightPositionMultiplier = (board, knight) => {
   return xyMultiplier + moveMultiplier;
 };
 
+const PASSED_PAWN_BONUS = 0.5;
+
+/**
+ * Returns true when `pawn` has no enemy pawns ahead of it on its own file or
+ * either adjacent file, meaning no enemy pawn can stop it from promoting.
+ */
+export const isPassedPawn = (board, pawn) => {
+  checkNotNullOrUndefined(board);
+  checkNotNullOrUndefined(pawn);
+
+  const rows = board.getRows();
+  // Guard synthetic 1D or single-row boards where multi-rank ahead checks
+  // do not apply.
+  if (!Array.isArray(rows[0]) || rows.length <= 1) {
+    return false;
+  }
+
+  const {x, y, side} = pawn;
+  const enemySide = side === Side.WHITE ? Side.BLACK : Side.WHITE;
+
+  if ((side === Side.WHITE && y <= 0) ||
+      (side === Side.BLACK && y >= rows.length - 1)) {
+    return false;
+  }
+
+  const startRow = side === Side.WHITE ? 0 : Math.max(0, y + 1);
+  const endRow = side === Side.WHITE ?
+    Math.min(rows.length - 1, y - 1) :
+    rows.length - 1;
+
+  for (let row = startRow; row <= endRow; row++) {
+    const rowSquares = rows[row];
+    if (!Array.isArray(rowSquares)) {
+      continue;
+    }
+    const minCol = Math.max(0, x - 1);
+    const maxCol = Math.min(rowSquares.length - 1, x + 1);
+    for (let col = minCol; col <= maxCol; col++) {
+      const piece = rowSquares[col];
+      if (piece && piece.side === enemySide && piece.type === PieceType.PAWN) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+};
+
+const getPawnMovementMultiplier = (board, pawn) => {
+  checkNotNullOrUndefined(board);
+  checkNotNullOrUndefined(pawn);
+
+  return isPassedPawn(board, pawn) ? PASSED_PAWN_BONUS : 0;
+};
+
 const getPawnPositionMultiplier = (board, pawn) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(pawn);
@@ -228,9 +284,9 @@ const getPawnPositionMultiplier = (board, pawn) => {
   let verticalMultiplier = 0;
 
   if (x === 2) {
-    horizontalMultiplier += .25;
+    horizontalMultiplier += 0.25;
   } else if (x === 1 || x === 3) {
-    horizontalMultiplier += .1;
+    horizontalMultiplier += 0.1;
   }
 
   if (pawn.side === Side.WHITE) {
@@ -259,7 +315,8 @@ const getPawnPositionMultiplier = (board, pawn) => {
     }
   }
 
-  return horizontalMultiplier + verticalMultiplier;
+  return horizontalMultiplier + verticalMultiplier +
+    getPawnMovementMultiplier(board, pawn);
 };
 
 const getMultiplierForPiece = (board, piece) => {
@@ -308,6 +365,8 @@ const gameEndedValue = (gameStatus, side) => {
     return side === Side.WHITE ? winScore : -winScore;
   } else if (gameStatus === GameStatus.BLACK_WON) {
     return side === Side.BLACK ? winScore : -winScore;
+  } else if (gameStatus === GameStatus.DRAW) {
+    return 0;
   } else {
     throw new BoardEvaluationError(
       `Invalid terminal game status: ${gameStatus}`);

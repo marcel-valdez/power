@@ -1,6 +1,9 @@
-import {Winner, MoveType, Side, PieceType} from '../core/power.common.mjs';
+// jshint esversion: 6
+
+import {MoveType, Side, PieceType} from '../core/power.common.mjs';
 import {applyProps} from '../core/pieces.mjs';
 import utils from '../core/utils.mjs';
+
 
 const DEFAULT_STATE = Object.freeze({
   position: [0, 0], power: 0, side: Side.WHITE
@@ -79,4 +82,3 @@ function Knight(state = DEFAULT_STATE) {
 }
 
 export { Knight };
-

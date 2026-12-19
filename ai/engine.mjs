@@ -1,3 +1,5 @@
+// jshint esversion: 6
+
 import utils from '../core/utils.mjs';
 import {
   GameStatus,
@@ -6,8 +8,6 @@ import {
   Side
 } from '../core/power.common.mjs';
 import {
-  Board,
-  computeSacrificePower,
   computePieceWinOdds,
   EngineOutcome
 } from '../core/board.mjs';
@@ -50,7 +50,6 @@ export function Engine({
   checkArgument(() => playingSide === Side.WHITE || playingSide === Side.BLACK,
     'Side needs to be Side.WHITE or Side.BLACK');
 
-  let _maxDepth = maxDepth;
   const _whiteCache = new Cache(20000);
   const _blackCache = new Cache(20000);
 
@@ -96,7 +95,7 @@ export function Engine({
     }
     case MoveType.EN_PASSANT_ATTACK: {
       const [x1,y1] = src;
-      const [x2,y2] = dst;
+      const [x2] = dst;
       const attacker = board.getPieceAt(x1,y1);
       let enPassantPiece = board.getPieceAt(x2, y1);
       const attackWinOdds =
@@ -112,7 +111,7 @@ export function Engine({
         }
       ];
     }
-    case MoveType.PROMOTION_ATTACK:
+    case MoveType.PROMOTION_ATTACK: {
       const promoAttackWinOdds =
         computePieceWinOdds(board.getPieceAt(...src), board.getPieceAt(...dst));
       const promoBoard = board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN);
@@ -129,13 +128,14 @@ export function Engine({
           odds: promoAttackWinOdds
         }
       ];
+    }
     case MoveType.SACRIFICE:
       // only one possible board
       return [{
         boards: [board.makeMove(src, dst)],
         odds: 1.0
       }];
-    case MoveType.PROMOTION:
+    case MoveType.PROMOTION: {
       const promotionPending = board.makeMove(src, dst);
       return [
         {
@@ -146,6 +146,7 @@ export function Engine({
           odds: 1.0
         }
       ];
+    }
     default:
       throw new Error(`Invalid move type: ${type}`);
     }
@@ -242,8 +243,6 @@ export function Engine({
     let bestScore = isMax ? -1000 : 1000;
     let bestAction = null;
     for(let i = 0; i < validActions.length; i++) {
-      const {src, dst} = validActions[i];
-
       const possibilities =
             computePossibleBoards(board, validActions[i]);
       const nextState = { alpha, beta, curSide: nextSide(curSide) };

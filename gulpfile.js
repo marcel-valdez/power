@@ -1,54 +1,74 @@
+// !/usr/bin/env node
+// jshint esversion: 8
 
+const fs = require('fs');
 const gulp = require('gulp');
-const rollup = require('gulp-rollup');
-const terser = require('gulp-terser-js');
-const minify = require('gulp-minify');
-const rename = require('gulp-rename');
-const minifyCSS = require('gulp-csso');
+const csso = require('csso');
+const replace = require('gulp-replace');
+const bundler = require('./bundler.js');
 
-function bundle_minify(cb = () => {}) {
+function waitForStream(stream) {
+  return new Promise((resolve, reject) => {
+    stream.on('finish', resolve);
+    stream.on('end', resolve);
+    stream.on('error', reject);
+  });
+}
 
-  gulp.src(['ai/*.mjs', 'ui/*.mjs', 'core/*.mjs', 'index.mjs'], { sourcemaps: true })
-    .pipe(rollup({
-      input: 'index.mjs',
-      output: {
-        format: 'es'
-      }
+function bundle({
+  filename,
+  src = '.',
+  dest = './dist'
+}) {
+  return bundler({
+    infile: `${src}/${filename}`,
+    outfile: `${dest}/${filename}`
+  });
+}
+
+function bundle_minify() {
+  const INDEX_FILE = 'index.mjs';
+  const ENGINE_WORKER_FILE = 'engineWorker.mjs';
+  const MATCHMAKING_WORKER_FILE = 'matchmakingWorker.mjs';
+  return bundle({
+    filename: INDEX_FILE,
+    src: '.',
+    dest: './dist'
+  })
+    .then(() => bundle({
+      filename: ENGINE_WORKER_FILE,
+      src: './ai',
+      dest: './dist/ai'
     }))
-    .pipe(terser())
-    .pipe(minify())
-    .pipe(rename('index.mjs'))
-    .pipe(gulp.dest('./dist/'));
+    .then(() => bundle({
+      filename: MATCHMAKING_WORKER_FILE,
+      src: './client',
+      dest: './dist/client'
+    }));
+}
 
-  gulp.src(['ai/*.mjs', 'core/*.mjs'])
-    .pipe(rollup({
-      input: 'ai/engineWorker.mjs',
-      output: {
-        format: 'es'
-      }
-    }))
-    .pipe(terser())
-    .pipe(minify())
-    .pipe(rename('engineWorker.mjs'))
-    .pipe(gulp.dest('./dist/ai/'));
+async function resources() {
+  let gaHtml = '';
+  if (process.env.NODE_ENV === 'production') {
+    gaHtml = fs.readFileSync('./prod/google_analytics.html', 'utf8');
+  }
 
-  cb();
-};
+  fs.mkdirSync('./dist', { recursive: true });
+  const css = fs.readFileSync('index.css', 'utf8');
+  fs.writeFileSync('./dist/index.css', csso.minify(css).css, 'utf8');
 
-function resources(cb = () => {}) {
-  gulp.src('index.html')
-    .pipe(gulp.dest('./dist/'));
-
-  gulp.src('index.css')
-    .pipe(minifyCSS())
-    .pipe(rename('index.css'))
-    .pipe(gulp.dest('./dist/'));
-
-  gulp.src('ui/thinking.gif')
-    .pipe(gulp.dest('./dist/ui/'));
-
-  cb();
-};
+  await Promise.all([
+    waitForStream(
+      gulp.src('index.html')
+        .pipe(replace('<!-- google_analytics -->', gaHtml))
+        .pipe(gulp.dest('./dist/'))
+    ),
+    waitForStream(
+      gulp.src('ui/thinking.gif', { encoding: false })
+        .pipe(gulp.dest('./dist/ui/'))
+    )
+  ]);
+}
 
 exports.resources = resources;
 exports.bundle_minify = bundle_minify;

@@ -1,3 +1,5 @@
+// jshint esversion: 6
+
 const Winner = Object.freeze({
   ATTACKER: 'ATTACKER',
   DEFENDER: 'DEFENDER'
@@ -29,6 +31,7 @@ const PieceType = Object.freeze({
 const GameStatus = Object.freeze({
   WHITE_WON: 'WHITE_WON',
   BLACK_WON: 'BLACK_WON',
+  DRAW: 'DRAW',
   IN_PROGRESS: 'IN_PROGRESS'
 });
 

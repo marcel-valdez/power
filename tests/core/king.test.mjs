@@ -1,8 +1,11 @@
+// jshint esversion: 6
+
 import {King} from '../../core/king.mjs';
 import {Rook} from '../../core/rook.mjs';
-import {Winner, Side, MoveType, PieceType} from '../../core/power.common.mjs';
+import {Side, MoveType, PieceType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
 import utils from '../../core/utils.mjs';
+
 
 const VALID_MOVES = [
   [2, 3], // left
@@ -69,7 +72,7 @@ addTest(
     // given
     const target = new King({position: [3,3]});
     const board = {
-      isWithinBoundaries: (x,y) => false
+      isWithinBoundaries: () => false
     };
     // when
     const moveType = target.computeMoveType(board, 1, 1);
@@ -83,8 +86,8 @@ addTest(
     // given
     const target = new King({position: [3,3]});
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => false
+      isWithinBoundaries: () => true,
+      containsPieceAt: () => false
     };
     VALID_MOVES.forEach(([x, y]) => {
       // when
@@ -101,13 +104,13 @@ addTest(
     const target = new King({position: [3,3]});
     const dst = { x: null, y: null };
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => dst['x'] === x && dst['y'] === y,
-      getPieceAt: (x, y) => new King()
+      isWithinBoundaries: () => true,
+      containsPieceAt: (x,y) => dst.x === x && dst.y === y,
+      getPieceAt: () => new King()
     };
     VALID_MOVES.forEach(([x,y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       // when
       const moveType = target.computeMoveType(board, x, y);
       // then
@@ -117,19 +120,19 @@ addTest(
 
 addTest(
   'Can attack enemies',
-    () => {
+  () => {
     // given
     const target = new King({position: [3,3]});
     const dst = { x: null, y: null };
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => dst['x'] === x && dst['y'] === y,
-      getPieceAt: (x, y) => new King({ side: Side.BLACK })
+      isWithinBoundaries: () => true,
+      containsPieceAt: (x,y) => dst.x === x && dst.y === y,
+      getPieceAt: () => new King({ side: Side.BLACK })
     };
 
     VALID_MOVES.forEach(([x,y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       // when
       const moveType = target.computeMoveType(board, x, y);
       // then
@@ -144,12 +147,12 @@ addTest(
     const dst = { y: null, x: null };
     const target = new King({position: [3,3]});
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => !(x == dst['x'] && y == dst['y'])
+      isWithinBoundaries: () => true,
+      containsPieceAt: (x,y) => !(x == dst.x && y == dst.y)
     };
     TWO_SQUARE_MOVES.forEach(([x, y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       assert.equals(
         // when
         target.computeMoveType(board, x, y),
@@ -167,13 +170,13 @@ addTest(
     const target = new King({position: [3,3]});
     const dst = { x: null, y: null };
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => dst['x'] === x && dst['y'] === y,
-      getPieceAt: (x, y) => new Rook()
+      isWithinBoundaries: () => true,
+      containsPieceAt: (x,y) => dst.x === x && dst.y === y,
+      getPieceAt: () => new Rook()
     };
     [ [1, 3], [5, 3] ].forEach(([x,y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       // when
       const moveType = target.computeMoveType(board, x, y);
       // then
@@ -188,13 +191,13 @@ addTest(
     const target = new King({position: [3,3]});
     const dst = { x: null, y: null };
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => true,
-      getPieceAt: (x, y) => new Rook()
+      isWithinBoundaries: () => true,
+      containsPieceAt: () => true,
+      getPieceAt: () => new Rook()
     };
     [ [1, 3], [5, 3] ].forEach(([x,y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       // when
       const moveType = target.computeMoveType(board, x, y);
       // then
@@ -209,13 +212,13 @@ addTest(
     const target = new King({position: [3,3]});
     const dst = { x: null, y: null };
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => dst['x'] === x && dst['y'] === y,
-      getPieceAt: (x, y) => (new Rook()).markMoved()
+      isWithinBoundaries: () => true,
+      containsPieceAt: (x,y) => dst.x === x && dst.y === y,
+      getPieceAt: () => (new Rook()).markMoved()
     };
     [ [1, 3], [5, 3] ].forEach(([x,y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       // when
       const moveType = target.computeMoveType(board, x, y);
       // then
@@ -230,13 +233,13 @@ addTest(
     const target = new King({position: [3,3], canCastle: false});
     const dst = { x: null, y: null };
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => dst['x'] === x && dst['y'] === y,
-      getPieceAt: (x, y) => new Rook()
+      isWithinBoundaries: () => true,
+      containsPieceAt: (x,y) => dst.x === x && dst.y === y,
+      getPieceAt: () => new Rook()
     };
     [ [1, 3], [5, 3] ].forEach(([x,y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       // when
       const moveType = target.computeMoveType(board, x, y);
       // then
@@ -251,13 +254,13 @@ addTest(
     const target = new King({position: [3,3]});
     const dst = { x: null, y: null };
     const board = {
-      isWithinBoundaries: (x,y) => true,
-      containsPieceAt: (x,y) => dst['x'] === x && dst['y'] === y,
-      getPieceAt: (x, y) => new Rook({ side: Side.BLACK })
+      isWithinBoundaries: () => true,
+      containsPieceAt: (x,y) => dst.x === x && dst.y === y,
+      getPieceAt: () => new Rook({ side: Side.BLACK })
     };
     [ [1, 3], [5, 3] ].forEach(([x,y]) => {
-      dst['x'] = x;
-      dst['y'] = y;
+      dst.x = x;
+      dst.y = y;
       // when
       const moveType = target.computeMoveType(board, x, y);
       // then

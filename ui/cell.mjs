@@ -1,5 +1,8 @@
+// jshint esversion: 6
+
 import {html, Component} from '../ui/renderer.mjs';
 import {PieceType, Side} from '../core/power.common.mjs';
+import {getBattleCellClass} from '../ui/battleAnimation.mjs';
 
 
 // TODO: In the future we probably want a different Cell type for each piece,
@@ -123,6 +126,14 @@ export class CellUi extends Component {
     }
   }
 
+  getHtmlClassForInvalidTarget(isInvalidTarget = false) {
+    if (isInvalidTarget) {
+      return 'invalid-move';
+    } else {
+      return '';
+    }
+  }
+
   getTooltipHtmlContent(oddsForPiece = 0.0) {
     if (oddsForPiece <= 0.0) {
       return '';
@@ -145,21 +156,30 @@ ${oddsForPiece*100}% odds of defeating this piece.
       isSrcPiece = false,
       isDstPiece = false,
       isSelected = false,
+      isInvalidTarget = false,
+      battleAnimation = null,
       isValidMovePosition = false,
       oddsForPiece = 0.0
     },
     { })
   {
     const stdHtmlContent = this.getHtmlContentForPiece(piece);
+    const battleClass = getBattleCellClass(battleAnimation, x, y);
     const tooltipHtmlContent = this.getTooltipHtmlContent(oddsForPiece);
     let htmlClass = 'square' +
         ' ' + this.getHtmlClassForTurn(isSrcPiece, isDstPiece) +
         ' ' + this.getHtmlClassForSelection(isSelected) +
         ' ' + this.getHtmlClassForPosition(x, y) +
         ' ' + this.getHtmlClassForPiece(piece) +
-        ' ' + this.getHtmlClassForMoveValidity(isValidMovePosition);
+        ' ' + this.getHtmlClassForMoveValidity(isValidMovePosition) +
+        ' ' + this.getHtmlClassForInvalidTarget(isInvalidTarget);
 
-    const htmlContent = stdHtmlContent;
+    const pieceContentClass = battleClass
+      ? 'piece-content ' + battleClass
+      : 'piece-content';
+    const htmlContent = piece === null
+      ? ''
+      : html`<div class=${pieceContentClass}>${stdHtmlContent}</div>`;
     return html`<td
       class=${htmlClass}
       onClick=${() => onClick()}>

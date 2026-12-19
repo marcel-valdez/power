@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 const yargs = require('yargs');
+const { hideBin } = require('yargs/helpers');
 const express = require('express');
 
 
@@ -14,7 +15,7 @@ function main({ port, staticPath }) {
 }
 
 function parseArgs() {
-  return yargs
+  return yargs(hideBin(process.argv))
     .option('port', {
       alias: 'p',
       describe: 'Set the port on which to host the app',

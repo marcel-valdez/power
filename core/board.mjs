@@ -1,3 +1,6 @@
+// jshint esversion: 8
+
+import random from '../core/random.mjs';
 
 import {Knight} from '../core/knight.mjs';
 import {
@@ -12,11 +15,14 @@ import {Pawn} from '../core/pawn.mjs';
 import {King} from '../core/king.mjs';
 import utils from '../core/utils.mjs';
 
+
 export const EngineOutcome = {
   NONE: 'NONE',
   ALWAYS_WIN: 'ALWAYS_WIN',
   ALWAYS_LOSE: 'ALWAYS_LOSE'
 };
+
+const RNG = random();
 
 const STARTING_BOARD = Object.freeze([
   [
@@ -113,7 +119,7 @@ function computeWinOdds(attackPower, defendPower) {
 }
 
 function realizeOdds(winOdds) {
-  return Math.random() < winOdds;
+  return RNG() < winOdds;
 }
 
 function computeSacrificePower(ownerPower, sacrificePower) {
@@ -190,16 +196,62 @@ function movePiece(squares, src, dst) {
   };
 }
 
+function encodePiece(piece) {
+  if (piece === null || piece === undefined) {
+    return null;
+  }
+
+  return [piece.type, piece.side, piece.power, Boolean(piece.canCastle)];
+}
+
+function encodeCell(cell) {
+  if (Array.isArray(cell)) {
+    return cell.map(encodePiece);
+  }
+
+  return encodePiece(cell);
+}
+
+function computePositionKey(squares, enPassant = null, sideToMove = Side.WHITE) {
+  return JSON.stringify({
+    s: squares.map(encodeCell),
+    e: enPassant ? [enPassant.x, enPassant.y, enPassant.side] : null,
+    t: sideToMove
+  });
+}
+
 const DEFAULT_BOARD_STATE = {
   squares: STARTING_BOARD,
   enPassant: null,
   promotion: null,
-  gameStatus: GameStatus.IN_PROGRESS
+  gameStatus: GameStatus.IN_PROGRESS,
+  sideToMove: Side.WHITE,
+  positionHistory: null
 };
 
 function Board(state = DEFAULT_BOARD_STATE) {
 
-  const _state = Object.freeze(Object.assign({}, DEFAULT_BOARD_STATE, state));
+  const baseState = Object.assign({}, DEFAULT_BOARD_STATE, state);
+  const sideToMove = baseState.sideToMove || Side.WHITE;
+  let positionHistory = baseState.positionHistory;
+  if (positionHistory === null || typeof positionHistory === 'undefined') {
+    if (baseState.gameStatus === GameStatus.IN_PROGRESS &&
+        baseState.promotion === null) {
+      const initialKey = computePositionKey(
+        baseState.squares,
+        baseState.enPassant,
+        sideToMove
+      );
+      positionHistory = { [initialKey]: 1 };
+    } else {
+      positionHistory = {};
+    }
+  }
+
+  const _state = Object.freeze(Object.assign({}, baseState, {
+    sideToMove,
+    positionHistory: Object.freeze(Object.assign({}, positionHistory))
+  }));
 
   Object.defineProperty(this, 'enPassant', {
     get() { return _state.enPassant; }
@@ -213,42 +265,35 @@ function Board(state = DEFAULT_BOARD_STATE) {
     get() { return _state.gameStatus; }
   });
 
-  this.copy = (copyState = null) => {
-    if (copyState === null) {
-      return this;
+  Object.defineProperty(this, 'sideToMove', {
+    get() { return _state.sideToMove; }
+  });
+
+  Object.defineProperty(this, 'positionHistory', {
+    get() { return _state.positionHistory; }
+  });
+
+  this.getRow = (rowIdx) => {
+    if (rowIdx < 0 || rowIdx > _state.squares.length) {
+      throw `Row indices can only be values 0-7. Got: ${rowIdx}.`;
     }
 
-    const newState = Object.assign({}, _state, copyState);
-    return new Board(newState);
+    return Object.freeze(_state.squares[rowIdx]);
   };
 
-  this.toJson = () => {
-    const squares = this.getRows().map(
-      row =>
-        row.map(cell => {
-          if (cell === null) {
-            return null;
-          } else {
-            return cell.toJson();
-          }
-        }));
+  this.getRows = () => Object.freeze(_state.squares);
 
-    const enPassant = _state.enPassant ? _state.enPassant.toJson() : null;
-    const promotion = _state.promotion ? _state.promotion.toJson() : null;
+  this.getPieceAt = (x,y) => _state.squares[y][x];
 
-    return {
-      squares,
-      enPassant,
-      promotion,
-      gameStatus: _state.gameStatus
-    };
-  };
+  this.containsPieceAt = (x, y) => this.getPieceAt(x, y) !== null;
+
+  this.isWithinBoundaries = (x, y) => x >= 0 && y >= 0 &&
+    _state.squares.length > y && _state.squares[0].length > x;
 
   const doMove = (src, dst) => {
     const { squares, enPassant } = movePiece(_state.squares, src, dst);
     return this.copy({ squares, enPassant });
   };
-
 
   const computeGameStatus = (outcome, attacker, defender) => {
     let gameStatus = this.gameStatus;
@@ -258,9 +303,8 @@ function Board(state = DEFAULT_BOARD_STATE) {
         GameStatus.WHITE_WON : GameStatus.BLACK_WON;
     }
 
-    if (
-      outcome.result === Winner.DEFENDER &&
-      attacker.type === PieceType.KING) {
+    if (outcome.result === Winner.DEFENDER &&
+        attacker.type === PieceType.KING) {
       gameStatus = outcome.winner.side === Side.BLACK ?
         GameStatus.BLACK_WON : GameStatus.WHITE_WON;
     }
@@ -312,7 +356,7 @@ function Board(state = DEFAULT_BOARD_STATE) {
     const [x1, y1] = src;
     const [x2, y2] = dst;
     const srcPiece = this.getPieceAt(x1, y1);
-    const { result, winner } = attack(srcPiece, this.enPassant);
+    const { result, winner } = attack(srcPiece, this.enPassant, predefinedOutcome);
     let squares = null;
     if (result === Winner.ATTACKER) {
       // move attacking pawn
@@ -345,7 +389,6 @@ function Board(state = DEFAULT_BOARD_STATE) {
   };
 
   const doPromotionAttack = (src, dst, predefinedOutcome = EngineOutcome.NONE) => {
-    const [x1, y1] = src;
     const [x2, y2] = dst;
     const atkBoard = doAttack(src, dst, predefinedOutcome);
     const winner = atkBoard.getPieceAt(x2, y2);
@@ -363,7 +406,7 @@ function Board(state = DEFAULT_BOARD_STATE) {
   };
 
   const doCastle = (src, dst) => {
-    const [x1, ] = src;
+    const [x1] = src;
     const [x2, y2] = dst;
     const {squares: origSquares} = _state;
     const rook = this.getPieceAt(x2, y2);
@@ -373,6 +416,31 @@ function Board(state = DEFAULT_BOARD_STATE) {
           movePiece(origSquares, src, dst);
     const castledSquares = setPiece(movedKingSquares, rook, rookX, y2);
     return this.copy({ squares: castledSquares, enPassant });
+  };
+
+  const completeTurn = (nextBoard, movingSide) => {
+    if (nextBoard.gameStatus !== GameStatus.IN_PROGRESS ||
+        nextBoard.pendingPromotion) {
+      return nextBoard;
+    }
+
+    const nextSide = movingSide === Side.WHITE ? Side.BLACK : Side.WHITE;
+    const key = computePositionKey(
+      nextBoard.getRows(),
+      nextBoard.enPassant,
+      nextSide
+    );
+    const nextCount = (_state.positionHistory[key] || 0) + 1;
+    const nextHistory = Object.freeze(
+      Object.assign({}, _state.positionHistory, { [key]: nextCount })
+    );
+    const gameStatus = nextCount >= 3 ? GameStatus.DRAW : GameStatus.IN_PROGRESS;
+
+    return nextBoard.copy({
+      sideToMove: nextSide,
+      positionHistory: nextHistory,
+      gameStatus
+    });
   };
 
   this.makeMove = (src, dst, predefinedOutcome = EngineOutcome.NONE) => {
@@ -389,27 +457,41 @@ function Board(state = DEFAULT_BOARD_STATE) {
     }
 
     const moveType = srcPiece.computeMoveType(this, x2, y2);
+    let nextBoard;
     switch(moveType) {
     case MoveType.INVALID:
       utils.info(`Invalid move from (${src}) to (${dst})`);
       return this;
     case MoveType.ATTACK:
-      return doAttack(src, dst, predefinedOutcome);
+      nextBoard = doAttack(src, dst, predefinedOutcome);
+      break;
     case MoveType.MOVE:
-      return doMove(src, dst);
+      nextBoard = doMove(src, dst);
+      break;
     case MoveType.SACRIFICE:
-      return doSacrifice(src, dst);
+      nextBoard = doSacrifice(src, dst);
+      break;
     case MoveType.EN_PASSANT_ATTACK:
-      return doEnPassantAttack(src, dst, predefinedOutcome);
+      nextBoard = doEnPassantAttack(src, dst, predefinedOutcome);
+      break;
     case MoveType.PROMOTION:
-      return doPromotion(src, dst);
+      nextBoard = doPromotion(src, dst);
+      break;
     case MoveType.PROMOTION_ATTACK:
-      return doPromotionAttack(src, dst, predefinedOutcome);
+      nextBoard = doPromotionAttack(src, dst, predefinedOutcome);
+      break;
     case MoveType.CASTLE:
-      return doCastle(src, dst);
+      nextBoard = doCastle(src, dst);
+      break;
     default:
       throw `${moveType} is not supported.`;
     }
+
+    if (nextBoard === this) {
+      return this;
+    }
+
+    return completeTurn(nextBoard, srcPiece.side);
   };
 
   this.setPromotion = (pieceType = PieceType.ROOK) => {
@@ -432,28 +514,45 @@ function Board(state = DEFAULT_BOARD_STATE) {
 
     const newSquares =
           setPiece(_state.squares, promotedPiece, x, y);
-    return this.copy({
+    const nextBoard = this.copy({
       squares: newSquares,
       promotion: null
     });
+    return completeTurn(nextBoard, promotionSide);
   };
 
-  this.getRow = (rowIdx) => {
-    if (rowIdx < 0 || rowIdx > _state.squares.length) {
-      throw `Row indices can only be values 0-7. Got: ${rowIdx}.`;
+  this.copy = (copyState = null) => {
+    if (copyState === null) {
+      return this;
     }
 
-    return Object.freeze(_state.squares[rowIdx]);
+    const newState = Object.assign({}, _state, copyState);
+    return new Board(newState);
   };
 
-  this.getRows = () => Object.freeze(_state.squares);
+  this.toJson = () => {
+    const squares = this.getRows().map(
+      row =>
+        row.map(cell => {
+          if (cell === null) {
+            return null;
+          } else {
+            return cell.toJson();
+          }
+        }));
 
-  this.getPieceAt = (x,y) => _state.squares[y][x];
+    const enPassant = _state.enPassant ? _state.enPassant.toJson() : null;
+    const promotion = _state.promotion ? _state.promotion.toJson() : null;
 
-  this.containsPieceAt = (x, y) => this.getPieceAt(x, y) !== null;
-
-  this.isWithinBoundaries = (x, y) => x >= 0 && y >= 0 &&
-    _state.squares.length > y && _state.squares[0].length > x;
+    return {
+      squares,
+      enPassant,
+      promotion,
+      gameStatus: _state.gameStatus,
+      sideToMove: _state.sideToMove,
+      positionHistory: Object.assign({}, _state.positionHistory)
+    };
+  };
 
   return this;
 }
@@ -477,10 +576,16 @@ const fromJsonCell = (cellState) => {
   }
 };
 
-Board.fromJson = ({ squares, enPassant, promotion, gameStatus }) => {
+Board.fromJson = ({
+  squares,
+  enPassant,
+  promotion,
+  gameStatus,
+  sideToMove,
+  positionHistory
+}) => {
   const bSquares = squares.map(
-    (row) => row.map(
-      cell => fromJsonCell(cell)));
+    (row) => row.map(cell => fromJsonCell(cell)));
   const bEnPassant = fromJsonCell(enPassant);
   const bPromotion = fromJsonCell(promotion);
 
@@ -488,12 +593,15 @@ Board.fromJson = ({ squares, enPassant, promotion, gameStatus }) => {
     squares: bSquares,
     enPassant: bEnPassant,
     promotion: bPromotion,
-    gameStatus
+    gameStatus,
+    sideToMove,
+    positionHistory
   });
 };
 
 export {
   Board,
+  computePositionKey,
   computeWinOdds,
   computeSacrificePower,
   computePieceWinOdds,
