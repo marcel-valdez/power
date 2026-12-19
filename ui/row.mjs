@@ -11,6 +11,7 @@ export class RowUi extends Component {
       y = 0,
       row = [],
       flipped = false,
+      isTopRow = false,
       selectedPos = [],
       markedSrc = [],
       markedDst = [],
@@ -26,7 +27,9 @@ export class RowUi extends Component {
     const [srcX = -1, srcY = -1] = markedSrc || [];
     const [dstX = -1, dstY = -1] = markedDst || [];
     const [invX = -1, invY = -1] = invalidPos || [];
-    const pieces = getDisplayCells(row, flipped).map(({ piece = null, x = 0 }) => html`<${CellUi}
+    const displayCells = getDisplayCells(row, flipped);
+    const lastCellIndex = displayCells.length - 1;
+    const pieces = displayCells.map(({ piece = null, x = 0 }, index) => html`<${CellUi}
     key=${x}
     x=${x}
     y=${y}
@@ -35,6 +38,9 @@ export class RowUi extends Component {
     isSrcPiece=${x === srcX && y === srcY}
     isDstPiece=${x === dstX && y === dstY}
     isInvalidTarget=${x === invX && y === invY}
+    isTopRow=${isTopRow}
+    isLeftEdge=${index === 0}
+    isRightEdge=${index === lastCellIndex}
     battleAnimation=${battleAnimation}
     onClick=${() => onClickPiece([x, y])}
     isValidMovePosition=${isValidMovePositionFn(x, y)}

@@ -14,9 +14,11 @@ export class BottomToolbar extends Component {
     resetGame = () => {},
     undoLastMove = () => {},
     redoLastMove = () => {},
+    canUndo = true,
     undoDisabled = false,
     canRedo = false,
     resignGame = () => {},
+    canResign = true,
     toggleHelp = () => {},
     cpuSide = CpuSide.BLACK,
     onCpuSideChange = () => {},
@@ -26,16 +28,20 @@ export class BottomToolbar extends Component {
   { }) {
     return html`
 <div class='btn-container'>
-  <${ResetButton} onClick=${resetGame} />
-  <${ResignButton} onClick=${resignGame} />
-  <${UndoButton} onClick=${undoLastMove} disabled=${undoDisabled} />
-  <${RedoButton} onClick=${redoLastMove} disabled=${!canRedo} />
-  <${SideSelector} cpuSide=${cpuSide} onChange=${onCpuSideChange} />
-  <${DifficultySelector}
-    difficulty=${difficulty}
-    disabled=${cpuSide === CpuSide.NONE || cpuSide === CpuSide.ONLINE}
-    onChange=${onDifficultyChange} />
-  <${HelpButton} onClick=${toggleHelp} />
+  <div class='toolbar-actions'>
+    <${UndoButton} onClick=${undoLastMove} disabled=${undoDisabled || !canUndo} />
+    <${RedoButton} onClick=${redoLastMove} disabled=${!canRedo} />
+    <${ResetButton} onClick=${resetGame} />
+    <${ResignButton} onClick=${resignGame} disabled=${!canResign} />
+    <${HelpButton} onClick=${toggleHelp} />
+  </div>
+  <div class='toolbar-settings'>
+    <${SideSelector} cpuSide=${cpuSide} onChange=${onCpuSideChange} />
+    <${DifficultySelector}
+      difficulty=${difficulty}
+      disabled=${cpuSide === CpuSide.NONE || cpuSide === CpuSide.ONLINE}
+      onChange=${onDifficultyChange} />
+  </div>
 </div>`;
   }
 }
