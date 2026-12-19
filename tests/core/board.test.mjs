@@ -2,6 +2,8 @@
 
 import {
   Board,
+  DRAW_HALFMOVE_LIMIT,
+  EngineOutcome,
   computeWinOdds,
   computeSacrificePower,
   computePositionKey
@@ -396,7 +398,8 @@ addTest('Can serialize to JSON', () => {
     enPassant: knight.toJson(),
     promotion: null,
     sideToMove: Side.WHITE,
-    positionHistory: { [initialKey]: 1 }
+    positionHistory: { [initialKey]: 1 },
+    halfMoveClock: 0
   };
   const board = new Board({
     squares,
@@ -692,6 +695,7 @@ addTest('fromJson falls back cleanly when legacy JSON omits positionHistory and 
   // then
   assert.equals(board.sideToMove, Side.WHITE);
   assert.deepEquals(board.positionHistory, { [expectedKey]: 1 });
+  assert.equals(board.halfMoveClock, 0);
 });
 
 addTest('Power differences prevent false threefold draw', () => {
@@ -757,4 +761,214 @@ addTest('En passant differences prevent false threefold draw', () => {
   assert.notEquals(doubleStepKey, keyWithoutEp);
   assert.equals(afterDoubleStep.positionHistory[doubleStepKey], 1);
   assert.equals(afterDoubleStep.positionHistory[keyWithoutEp], undefined);
+});
+
+addTest('DRAW_HALFMOVE_LIMIT is 40 and quiet non-pawn moves draw at 40 half-moves', () => {
+  assert.equals(DRAW_HALFMOVE_LIMIT, 40);
+
+  const squares = [
+    [new Knight({ position: [0, 0], side: Side.WHITE }), null, null, null, null],
+    [null, null, null, null, null],
+    [null, null, null, null, new Knight({ position: [4, 2], side: Side.BLACK })],
+  ];
+
+  // From 0, quiet moves increment halfMoveClock
+  const start = new Board({ squares, sideToMove: Side.WHITE });
+  assert.equals(start.halfMoveClock, 0);
+  const afterOne = start.makeMove([0, 0], [1, 0]);
+  assert.equals(afterOne.halfMoveClock, 1);
+  assert.equals(afterOne.gameStatus, GameStatus.IN_PROGRESS);
+  const afterTwo = afterOne.makeMove([4, 2], [3, 2]);
+  assert.equals(afterTwo.halfMoveClock, 2);
+  assert.equals(afterTwo.gameStatus, GameStatus.IN_PROGRESS);
+
+  // Pre-seeded at 38 -> ply 39 stays IN_PROGRESS -> ply 40 triggers DRAW
+  const nearLimit = new Board({ squares, sideToMove: Side.WHITE, halfMoveClock: 38 });
+  const at39 = nearLimit.makeMove([0, 0], [1, 0]);
+  assert.equals(at39.halfMoveClock, 39);
+  assert.equals(at39.gameStatus, GameStatus.IN_PROGRESS);
+
+  const at40 = at39.makeMove([4, 2], [3, 2]);
+  assert.equals(at40.halfMoveClock, 40);
+  assert.equals(at40.gameStatus, GameStatus.DRAW);
+});
+
+addTest('Castling increments halfMoveClock and draws when reaching 40', () => {
+  const king = new King({ position: [2, 0], side: Side.WHITE });
+  const rightRook = new Rook({ position: [4, 0], side: Side.WHITE });
+  const squares = [
+    [null, null, king, null, rightRook],
+  ];
+
+  const board = new Board({ squares, sideToMove: Side.WHITE, halfMoveClock: 5 });
+  const afterCastle = board.makeMove([2, 0], [4, 0]);
+  assert.equals(afterCastle.halfMoveClock, 6);
+  assert.equals(afterCastle.gameStatus, GameStatus.IN_PROGRESS);
+
+  const boardAt39 = new Board({ squares, sideToMove: Side.WHITE, halfMoveClock: 39 });
+  const drawAfterCastle = boardAt39.makeMove([2, 0], [4, 0]);
+  assert.equals(drawAfterCastle.halfMoveClock, 40);
+  assert.equals(drawAfterCastle.gameStatus, GameStatus.DRAW);
+});
+
+addTest('Pawn move, attack, en passant, sacrifice, and promotion reset halfMoveClock to 0', () => {
+  // Pawn MOVE
+  const pawnMoveBoard = new Board({
+    squares: [
+      [null],
+      [null],
+      [new Pawn({ position: [0, 2], side: Side.WHITE })],
+    ],
+    sideToMove: Side.WHITE,
+    halfMoveClock: 10,
+  });
+  const afterPawnMove = pawnMoveBoard.makeMove([0, 2], [0, 1]);
+  assert.equals(afterPawnMove.halfMoveClock, 0);
+
+  // ATTACK (both win and lose)
+  const attackSquares = [
+    [
+      new Knight({ position: [0, 0], side: Side.WHITE }),
+      new Knight({ position: [1, 0], side: Side.BLACK }),
+      new Knight({ position: [2, 0], side: Side.BLACK }),
+    ],
+  ];
+  const attackBoard = new Board({
+    squares: attackSquares,
+    sideToMove: Side.WHITE,
+    halfMoveClock: 15,
+  });
+  assert.equals(attackBoard.makeMove([0, 0], [2, 0], EngineOutcome.ALWAYS_WIN).halfMoveClock, 0);
+  assert.equals(attackBoard.makeMove([0, 0], [2, 0], EngineOutcome.ALWAYS_LOSE).halfMoveClock, 0);
+
+  // EN_PASSANT_ATTACK
+  const blackEpPawn = new Pawn({ position: [0, 3], side: Side.BLACK });
+  const epBoard = new Board({
+    squares: [
+      [null, null],
+      [null, null],
+      [null, null],
+      [blackEpPawn, new Pawn({ position: [1, 3], side: Side.WHITE })],
+    ],
+    enPassant: blackEpPawn,
+    sideToMove: Side.WHITE,
+    halfMoveClock: 15,
+  });
+  const afterEpWin = epBoard.makeMove([1, 3], [0, 2], EngineOutcome.ALWAYS_WIN);
+  assert.equals(afterEpWin.halfMoveClock, 0);
+
+  // SACRIFICE
+  const sacrificeBoard = new Board({
+    squares: [
+      [
+        new Knight({ position: [0, 0], side: Side.WHITE }),
+        new Knight({ position: [1, 0], side: Side.BLACK }),
+        new Knight({ position: [2, 0], side: Side.WHITE }),
+      ],
+    ],
+    sideToMove: Side.WHITE,
+    halfMoveClock: 15,
+  });
+  const afterSacrifice = sacrificeBoard.makeMove([0, 0], [2, 0]);
+  assert.equals(afterSacrifice.halfMoveClock, 0);
+
+  // PROMOTION + setPromotion
+  const promoBoard = new Board({
+    squares: [
+      [null],
+      [new Pawn({ position: [0, 1], side: Side.WHITE })],
+    ],
+    sideToMove: Side.WHITE,
+    halfMoveClock: 15,
+  });
+  const pendingPromo = promoBoard.makeMove([0, 1], [0, 0]);
+  assert.equals(pendingPromo.pendingPromotion, true);
+  const afterPromo = pendingPromo.setPromotion(PieceType.ROOK);
+  assert.equals(afterPromo.halfMoveClock, 0);
+
+  // PROMOTION_ATTACK (win -> setPromotion, and lose)
+  const promoAttackBoard = new Board({
+    squares: [
+      [new Rook({ position: [0, 0], side: Side.BLACK }), null],
+      [null, new Pawn({ position: [1, 1], side: Side.WHITE })],
+    ],
+    sideToMove: Side.WHITE,
+    halfMoveClock: 15,
+  });
+  const pendingPromoAtk = promoAttackBoard.makeMove([1, 1], [0, 0], EngineOutcome.ALWAYS_WIN);
+  assert.equals(pendingPromoAtk.pendingPromotion, true);
+  assert.equals(pendingPromoAtk.setPromotion(PieceType.KNIGHT).halfMoveClock, 0);
+  const lostPromoAtk = promoAttackBoard.makeMove([1, 1], [0, 0], EngineOutcome.ALWAYS_LOSE);
+  assert.equals(lostPromoAtk.pendingPromotion, false);
+  assert.equals(lostPromoAtk.halfMoveClock, 0);
+});
+
+addTest('Invalid moves do not increment halfMoveClock', () => {
+  const board = new Board({
+    squares: [
+      [
+        new Knight({ position: [0, 0], side: Side.WHITE }),
+        new Knight({ position: [1, 0], side: Side.BLACK }),
+        new King({ position: [2, 0], side: Side.WHITE }),
+      ],
+      [null, null, null],
+    ],
+    sideToMove: Side.WHITE,
+    halfMoveClock: 12,
+  });
+
+  // Empty square
+  const afterEmpty = board.makeMove([0, 1], [1, 1]);
+  assert.equals(afterEmpty.halfMoveClock, 12);
+
+  // Illegal move (L-move)
+  const afterIllegal = board.makeMove([0, 0], [2, 1]);
+  assert.equals(afterIllegal.halfMoveClock, 12);
+
+  // Sacrificing onto King
+  const afterKingSac = board.makeMove([0, 0], [2, 0]);
+  assert.equals(afterKingSac.halfMoveClock, 12);
+});
+
+addTest('King capture on ply 40 wins instead of drawing', () => {
+  const whiteWinBoard = new Board({
+    squares: [
+      [new King({ position: [0, 0], side: Side.BLACK })],
+      [new Rook({ position: [0, 1], side: Side.WHITE })],
+    ],
+    sideToMove: Side.WHITE,
+    halfMoveClock: 39,
+  });
+  const whiteWon = whiteWinBoard.makeMove([0, 1], [0, 0], EngineOutcome.ALWAYS_WIN);
+  assert.equals(whiteWon.gameStatus, GameStatus.WHITE_WON);
+
+  const blackWinBoard = new Board({
+    squares: [
+      [new King({ position: [0, 0], side: Side.WHITE })],
+      [new Rook({ position: [0, 1], side: Side.BLACK })],
+    ],
+    sideToMove: Side.BLACK,
+    halfMoveClock: 39,
+  });
+  const blackWon = blackWinBoard.makeMove([0, 1], [0, 0], EngineOutcome.ALWAYS_WIN);
+  assert.equals(blackWon.gameStatus, GameStatus.BLACK_WON);
+});
+
+addTest('toJson and fromJson preserve halfMoveClock across round-trip and draw at 40', () => {
+  const board = new Board({
+    squares: [
+      [new Knight({ position: [0, 0], side: Side.WHITE }), null, null],
+      [null, null, null],
+    ],
+    sideToMove: Side.WHITE,
+    halfMoveClock: 39,
+  });
+
+  const restored = Board.fromJson(board.toJson());
+  assert.equals(restored.halfMoveClock, 39);
+  assert.equals(restored.gameStatus, GameStatus.IN_PROGRESS);
+
+  const finalBoard = restored.makeMove([0, 0], [1, 0]);
+  assert.equals(finalBoard.halfMoveClock, 40);
+  assert.equals(finalBoard.gameStatus, GameStatus.DRAW);
 });

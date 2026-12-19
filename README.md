@@ -66,3 +66,10 @@ turn and the sacrificed piece goes away. The King can't sacrifice anyone.
 ## Board
 
 - The board is a 5x8 square board.
+
+## Draw Conditions
+
+A game ends in a draw if either of the following occurs:
+
+- **Threefold repetition**: The exact same board position (including piece power levels, castling rights, en passant availability, and side to move) occurs 3 times.
+- **20-move rule**: 20 full moves (40 half-moves / turns) are played without any pawn move, attack, promotion, or sacrifice.
