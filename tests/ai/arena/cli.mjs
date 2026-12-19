@@ -93,6 +93,8 @@ function parseArenaArgs(argv = [], { cpuCount = os.cpus().length } = {}) {
       'repetition-limit': { type: 'string' },
       'perf-improve-pct': { type: 'string' },
       'perf-trials': { type: 'string' },
+      'perf-depth': { type: 'string' },
+      'perf-time-limit-ms': { type: 'string' },
       'no-perf-suite': { type: 'boolean', default: false },
       output: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
@@ -145,6 +147,16 @@ function parseArenaArgs(argv = [], { cpuCount = os.cpus().length } = {}) {
   const moveTimeoutMs = values['move-timeout-ms'] !== undefined
     ? parsePositiveInt(values['move-timeout-ms'], '--move-timeout-ms')
     : timeLimitMillis + 5000;
+  const depth = values.depth !== undefined
+    ? parsePositiveInt(values.depth, '--depth')
+    : 3;
+  const perfDepth = values['perf-depth'] !== undefined
+    ? parsePositiveInt(values['perf-depth'], '--perf-depth')
+    : depth;
+  const perfTimeLimitMillis = values['perf-time-limit-ms'] !== undefined
+    ? parsePositiveInt(values['perf-time-limit-ms'], '--perf-time-limit-ms')
+    : timeLimitMillis;
+  const perfMoveTimeoutMs = Math.max(moveTimeoutMs, perfTimeLimitMillis + 5000);
 
   return {
     baseline,
@@ -153,11 +165,12 @@ function parseArenaArgs(argv = [], { cpuCount = os.cpus().length } = {}) {
     maxHeapMb: values['max-heap-mb'] !== undefined
       ? parsePositiveInt(values['max-heap-mb'], '--max-heap-mb')
       : 512,
-    depth: values.depth !== undefined
-      ? parsePositiveInt(values.depth, '--depth')
-      : 3,
+    depth,
     timeLimitMillis,
     moveTimeoutMs,
+    perfDepth,
+    perfTimeLimitMillis,
+    perfMoveTimeoutMs,
     maxPlies: values['max-plies'] !== undefined
       ? parsePositiveInt(values['max-plies'], '--max-plies')
       : 200,
@@ -407,11 +420,17 @@ function formatSummaryReport({
   }
 
   if (config) {
+    const perfSuffix = (
+      (config.perfDepth !== undefined && config.perfDepth !== config.depth) ||
+      (config.perfTimeLimitMillis !== undefined && config.perfTimeLimitMillis !== config.timeLimitMillis)
+    )
+      ? ` perfDepth=${config.perfDepth} perfTimeLimitMs=${config.perfTimeLimitMillis}`
+      : '';
     lines.push(
       `Config: stages=[${config.stages.join(', ')}] depth=${config.depth} ` +
       `timeLimitMs=${config.timeLimitMillis} moveTimeoutMs=${config.moveTimeoutMs} ` +
       `maxHeapMb=${config.maxHeapMb} concurrency=${config.concurrency} ` +
-      `maxPlies=${config.maxPlies} repetitionLimit=${config.repetitionLimit}`
+      `maxPlies=${config.maxPlies} repetitionLimit=${config.repetitionLimit}${perfSuffix}`
     );
   }
 
