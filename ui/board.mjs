@@ -29,6 +29,7 @@ import {
 } from '../ui/battleAnimation.mjs';
 import { getDisplayRows, isBoardFlipped } from './boardOrientation.mjs';
 import { CpuSide, resolveSidesForCpuSide } from './sideSelector.mjs';
+import { DifficultyLevel, getDifficultyConfig } from './difficultySelector.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
 
@@ -45,6 +46,7 @@ const DEFAULT_STATE = Object.freeze({
   playerSide: Side.WHITE,
   opponentSide: Side.BLACK,
   cpuSide: CpuSide.BLACK,
+  difficulty: DifficultyLevel.HARD,
   invalidFeedback: null,
   invalidPos: null,
   battleAnimation: null
@@ -97,6 +99,10 @@ export class BoardUi extends Component {
 
   get cpuSide() {
     return this.state.cpuSide;
+  }
+
+  get difficulty() {
+    return this.state.difficulty;
   }
 
   get showHelp() {
@@ -208,7 +214,12 @@ export class BoardUi extends Component {
     this.clearInvalidFeedbackTimer();
     this.clearBattleAnimation();
     const newBoard = new Board();
-    const initialState = Object.assign({}, DEFAULT_STATE, { board: newBoard }, sides);
+    const initialState = Object.assign(
+      {},
+      DEFAULT_STATE,
+      { board: newBoard, difficulty: this.difficulty },
+      sides
+    );
     this.history.reset(initialState);
     this.updateState(initialState);
     if (sides.opponentSide === Side.WHITE) {
@@ -225,9 +236,30 @@ export class BoardUi extends Component {
     const sides = resolveSidesForCpuSide(cpuSide);
     this.engineClient.ignoreIncomingMove();
     if (sides.cpuSide !== CpuSide.NONE) {
-      this.engineClient.configure({ side: sides.cpuSide });
+      const { maxDepth, timeLimitMillis } = getDifficultyConfig(this.difficulty);
+      this.engineClient.configure({
+        side: sides.cpuSide,
+        maxDepth,
+        timeLimitMillis
+      });
     }
     this._startNewGame(sides);
+  }
+
+  selectDifficulty(level) {
+    const config = getDifficultyConfig(level);
+    this.updateState({ difficulty: config.id });
+    this.engineClient.configure({
+      maxDepth: config.maxDepth,
+      timeLimitMillis: config.timeLimitMillis
+    });
+    if (this.opponentSide !== null &&
+      this.state.battleAnimation === null &&
+      this.board.gameStatus === GameStatus.IN_PROGRESS &&
+      !this.board.pendingPromotion &&
+      this.currentSide === this.opponentSide) {
+      this.opponentMove(this.board, this.opponentSide);
+    }
   }
 
   pushState(undoState) {
@@ -268,6 +300,7 @@ export class BoardUi extends Component {
 
     this.engineClient.ignoreIncomingMove();
     const nextState = Object.assign({}, oldState, {
+      difficulty: this.difficulty,
       invalidFeedback: null,
       invalidPos: null,
       battleAnimation: null
@@ -303,6 +336,7 @@ export class BoardUi extends Component {
 
     this.engineClient.ignoreIncomingMove();
     const nextState = Object.assign({}, restored, {
+      difficulty: this.difficulty,
       invalidFeedback: null,
       invalidPos: null,
       battleAnimation: null
@@ -553,6 +587,7 @@ export class BoardUi extends Component {
       playerSide = Side.WHITE,
       opponentSide = Side.BLACK,
       cpuSide = CpuSide.BLACK,
+      difficulty = DifficultyLevel.HARD,
       invalidFeedback = null,
       invalidPos = null,
       battleAnimation = null
@@ -632,6 +667,8 @@ export class BoardUi extends Component {
     toggleHelp=${() => this.toggleHelpMessage()}
     cpuSide=${cpuSide}
     onCpuSideChange=${(side) => this.selectCpuSide(side)}
+    difficulty=${difficulty}
+    onDifficultyChange=${(level) => this.selectDifficulty(level)}
 />`;
 
     if (showHelp === true) {
