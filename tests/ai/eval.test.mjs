@@ -605,8 +605,8 @@ addTest(
       whtPawn(4, 1, 1),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(midgame, Side.WHITE), -56.425);
-    assert.equals(evaluate(midgame, Side.BLACK), 56.425);
+    assert.equals(evaluate(midgame, Side.WHITE), -42.175);
+    assert.equals(evaluate(midgame, Side.BLACK), 42.175);
     assert.deepEquals(formatActions(genActions(midgame, Side.WHITE)), [
       '4,1->4,0:PROMOTION',
       '2,2->2,1:MOVE',
@@ -694,8 +694,8 @@ addTest(
       whtKnight(2, 3, 2),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(knightAttacks, Side.WHITE), -27.407);
-    assert.equals(evaluate(knightAttacks, Side.BLACK), 27.407);
+    assert.equals(evaluate(knightAttacks, Side.WHITE), -8.407);
+    assert.equals(evaluate(knightAttacks, Side.BLACK), 8.407);
     assert.deepEquals(formatActions(genActions(knightAttacks, Side.WHITE)), [
       '1,2->1,1:MOVE',
       '1,2->1,0:PROMOTION',
@@ -891,7 +891,7 @@ const refEvaluateWithComputeMoveType = (board, side) => {
           return acc;
         }, 0);
       posMultiplier =
-        ((actions.length + useful / 20.0) / 2.0) + refRookXYMultiplier(piece);
+        (((actions.length + useful) / 20.0) / 2.0) + refRookXYMultiplier(piece);
     } else if (piece.type === PieceType.KNIGHT) {
       const actions = genActions(board, piece.side).filter(
         (a) => a.src[0] === piece.x && a.src[1] === piece.y
@@ -1027,14 +1027,14 @@ addTest(
     });
 
     // Explicitly lock in exact Rook usefulAttackCount math:
-    // (actionsCount + usefulAttackCount / 20.0) / 2.0
+    // ((actionsCount + usefulAttackCount) / 20.0) / 2.0
     // White rook (power 2) at (2, 4):
     //   up: (2,3) MOVE, (2,2) ATTACK blkRook(0) -> useful +4
     //   down: (2,5) MOVE, (2,6) friendly KING -> excluded, stops ray
     //   right: (3,4) MOVE, (4,4) ATTACK blkKnight(0) -> useful +2
     //   left: (1,4) MOVE, (0,4) ATTACK blkKing -> useful +4
-    // actionsCount = 7, useful = 10 -> movementMult = (7 + 10/20)/2 = 3.75
-    // xyMult = 0.25 -> mult = 1 + 0.875 + 3.75 + 0.25 = 5.875 -> score = 29.375
+    // actionsCount = 7, useful = 10 -> movementMult = (7 + 10)/40 = 0.425
+    // xyMult = 0.25 -> mult = 1 + 0.875 + 0.425 + 0.25 = 2.55 -> score = 12.75
     const formulaBoard = makeBoard([
       new Rook({ side: Side.WHITE, position: [2, 4], power: 2 }),
       new King({ side: Side.WHITE, position: [2, 6], power: 0 }),
@@ -1055,17 +1055,35 @@ addTest(
       ])
     );
     // Expected total for WHITE:
-    //   whtRook(2,4,p=2):   5.0 * (1 + 0.875 + 3.75 + 0.25) = +29.375
+    //   whtRook(2,4,p=2):   5.0 * (1 + 0.875 + 0.425 + 0.25) = +12.75
     //   whtKing(2,6,p=0):   184 * 1.5 = +276
-    //   blkRook(2,2,p=0):   -5.0 * (1 + 0.5 + 4.0 + 0.25) = -28.75
+    //   blkRook(2,2,p=0):   -5.0 * (1 + 0.5 + 0.2 + 0.25) = -9.75
     //   blkKnight(4,4,p=0): -2.5 * (1 + 0.5 + 0.33 + 0.125) = -4.8875
     //                       (5 single-square moves; 2-square moves lack a piece to jump)
     //   blkKing(0,4,p=0):   -184 * 1.5 = -276
-    //   total = trunc(-4.2625 * 1000) / 1000 = -4.262
-    assert.equals(evaluate(formulaBoard, Side.WHITE), -4.262);
+    //   total = trunc(-1.8875 * 1000) / 1000 = -1.887
+    assert.equals(evaluate(formulaBoard, Side.WHITE), -1.887);
     assert.equals(
       evaluate(formulaBoard, Side.WHITE),
       refEvaluateWithComputeMoveType(formulaBoard, Side.WHITE)
     );
   }
 );
+addTest('evaluate: open Rook mobility multiplier scales actions by 1/40', () => {
+  // Single open White Rook at (2, 3) on 8x5 board:
+  // actionsCount = 11, usefulAttackCount = 0, xyMultiplier = 0.25
+  // 5.0 * (1 + 0.5 + 0.25 + 11/40) = 5.0 * 2.025 = 10.125
+  const openRookBoard = makeBoard([ whtRook(2, 3) ]);
+  assert.equals(evaluate(openRookBoard, Side.WHITE), 10.125);
+});
+
+addTest('evaluate: Rook mobility multiplier scales useful attacks with actions by 1/40', () => {
+  // White Rook (power 0) at (2, 3) attacking weaker Black Rook (power -1) at (2, 1):
+  // White Rook: actionsCount = 10, usefulAttackCount = 2, xy = 0.25, winOdds = 0.5
+  //   -> 5.0 * (1 + 0.5 + 0.25 + (10 + 2) / 40) = 5.0 * 2.05 = 10.25
+  // Black Rook: actionsCount = 7, usefulAttackCount = 0, xy = 0.25, winOdds = 0.25
+  //   -> 5.0 * (1 + 0.25 + 0.25 + 7 / 40) = 5.0 * 1.675 = 8.375
+  // Net for White: 10.25 - 8.375 = 1.875
+  const attackRookBoard = makeBoard([ whtRook(2, 3), blkRook(2, 1, -1) ]);
+  assert.equals(evaluate(attackRookBoard, Side.WHITE), 1.875);
+});

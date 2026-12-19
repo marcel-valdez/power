@@ -142,7 +142,7 @@ const getRookMovementMultiplier = (board, rook) => {
     }
   }
 
-  return (actionsCount + usefulAttackCount / 20.0) / 2.0;
+  return ((actionsCount + usefulAttackCount) / 20.0) / 2.0;
 };
 
 const getRookPositionMultiplier = (board, rook) => {
