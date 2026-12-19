@@ -16,6 +16,11 @@ import {
 import {
   SearchBoard
 } from './searchBoard.mjs';
+import {
+  MOVE_TYPE_CODE,
+  NO_PACKED_MOVE,
+  packAction
+} from './transpositionTable.mjs';
 
 
 export class BoardEvaluationError extends Error {
@@ -35,8 +40,10 @@ const KNIGHT_DIRS = [
 ];
 const KNIGHT_DX = new Int8Array([0, 0, 1, 1, 1, -1, -1, -1]);
 const KNIGHT_DY = new Int8Array([1, -1, -1, 0, 1, -1, 0, 1]);
+const KNIGHT_DY_WHITE = new Int8Array([-1, 1, 1, 0, -1, 1, 0, -1]);
 const ROOK_DX = new Int8Array([0, 0, 1, -1]);
 const ROOK_DY = new Int8Array([-1, 1, 0, 0]);
+const ROOK_DY_BLACK = new Int8Array([1, -1, 0, 0]);
 
 const WIN_ODDS_OFFSET = 16;
 const WIN_ODDS_LUT = new Float64Array(33);
@@ -795,6 +802,172 @@ export const genActions = (board, side) => {
     }
   }
   return actions;
+};
+
+const genPackedActionsStd8x5 = (board, rows, side, outMoves) => {
+  const isWhite = side === Side.WHITE;
+  const rookDy = isWhite ? ROOK_DY : ROOK_DY_BLACK;
+  const knightDy = isWhite ? KNIGHT_DY_WHITE : KNIGHT_DY;
+  const dirY = isWhite ? -1 : 1;
+  const promoY = isWhite ? 0 : 7;
+  const ep = board.enPassant;
+  let count = 0;
+
+  for (let y = 0; y < 8; y++) {
+    const row = rows[y];
+    for (let x = 0; x < 5; x++) {
+      const piece = row[x];
+      if (piece === null || piece === undefined || piece.side !== side) {
+        continue;
+      }
+      const pType = piece.type;
+      const srcShift = (y * 5 + x) << 6;
+
+      if (pType === PieceType.ROOK) {
+        for (let d = 0; d < 4; d++) {
+          const dx = ROOK_DX[d];
+          const dy = rookDy[d];
+          let nx = x + dx;
+          let ny = y + dy;
+          while (ny >= 0 && ny < 8 && nx >= 0 && nx < 5) {
+            const target = rows[ny][nx];
+            if (target === null || target === undefined) {
+              outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | (ny * 5 + nx);
+            } else {
+              if (target.side !== side) {
+                outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | (ny * 5 + nx);
+              } else if (target.type !== PieceType.KING) {
+                outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | (ny * 5 + nx);
+              }
+              break;
+            }
+            nx += dx;
+            ny += dy;
+          }
+        }
+      } else if (pType === PieceType.KNIGHT) {
+        let jumpMask = 0;
+        for (let d = 0; d < 8; d++) {
+          const mx = x + KNIGHT_DX[d];
+          const my = y + knightDy[d];
+          if (my < 0 || my >= 8 || mx < 0 || mx >= 5) {
+            continue;
+          }
+          const mid = rows[my][mx];
+          if (mid === null || mid === undefined) {
+            outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | (my * 5 + mx);
+          } else {
+            jumpMask |= (1 << d);
+          }
+        }
+        if (jumpMask !== 0) {
+          for (let d = 0; d < 8; d++) {
+            if ((jumpMask & (1 << d)) === 0) {
+              continue;
+            }
+            const jx = x + KNIGHT_DX[d] * 2;
+            const jy = y + knightDy[d] * 2;
+            if (jy < 0 || jy >= 8 || jx < 0 || jx >= 5) {
+              continue;
+            }
+            const target = rows[jy][jx];
+            if (target === null || target === undefined) {
+              outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | (jy * 5 + jx);
+            } else if (target.side !== side) {
+              outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | (jy * 5 + jx);
+            } else if (target.type !== PieceType.KING) {
+              outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | (jy * 5 + jx);
+            }
+          }
+        }
+      } else if (pType === PieceType.PAWN) {
+        const ny1 = y + dirY;
+        if (ny1 < 0 || ny1 >= 8) {
+          continue;
+        }
+        const row1 = rows[ny1];
+        if (row1[x] === null || row1[x] === undefined) {
+          const tc1 = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.MOVE;
+          outMoves[count++] = (tc1 << 12) | srcShift | (ny1 * 5 + x);
+          const ny2 = ny1 + dirY;
+          if (ny2 >= 0 && ny2 < 8 && (rows[ny2][x] === null || rows[ny2][x] === undefined)) {
+            const tc2 = ny2 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.MOVE;
+            outMoves[count++] = (tc2 << 12) | srcShift | (ny2 * 5 + x);
+          }
+        }
+        for (let dx = -1; dx <= 1; dx += 2) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= 5) {
+            continue;
+          }
+          const target = row1[nx];
+          if (target !== null && target !== undefined) {
+            if (target.side === side) {
+              if (target.type !== PieceType.KING) {
+                outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | (ny1 * 5 + nx);
+              }
+            } else {
+              const tc = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
+              outMoves[count++] = (tc << 12) | srcShift | (ny1 * 5 + nx);
+            }
+          } else if (ep !== null && ep !== undefined &&
+                     ep.side !== side && ep.x === nx && ep.y === y) {
+            outMoves[count++] = (MOVE_TYPE_CODE.EN_PASSANT_ATTACK << 12) | srcShift | (ny1 * 5 + nx);
+          }
+        }
+      } else {
+        // King
+        for (let d = 0; d < 8; d++) {
+          const nx = x + KNIGHT_DX[d];
+          const ny = y + knightDy[d];
+          if (ny < 0 || ny >= 8 || nx < 0 || nx >= 5) {
+            continue;
+          }
+          const target = rows[ny][nx];
+          if (target === null || target === undefined) {
+            outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | (ny * 5 + nx);
+          } else if (target.side !== side) {
+            outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | (ny * 5 + nx);
+          }
+        }
+        if (piece.canCastle) {
+          const qx = x - 2;
+          if (qx >= 0 && (row[x - 1] === null || row[x - 1] === undefined)) {
+            const rook = row[qx];
+            if (rook !== null && rook !== undefined &&
+                rook.type === PieceType.ROOK && rook.side === side && rook.canCastle) {
+              outMoves[count++] = (MOVE_TYPE_CODE.CASTLE << 12) | srcShift | (y * 5 + qx);
+            }
+          }
+          const kx = x + 2;
+          if (kx < 5 && (row[x + 1] === null || row[x + 1] === undefined)) {
+            const rook = row[kx];
+            if (rook !== null && rook !== undefined &&
+                rook.type === PieceType.ROOK && rook.side === side && rook.canCastle) {
+              outMoves[count++] = (MOVE_TYPE_CODE.CASTLE << 12) | srcShift | (y * 5 + kx);
+            }
+          }
+        }
+      }
+    }
+  }
+  return count;
+};
+
+export const genPackedActions = (board, side, outMoves) => {
+  const rows = board.getRows();
+  if ((board instanceof SearchBoard) || isStd8x5Board(rows)) {
+    return genPackedActionsStd8x5(board, rows, side, outMoves);
+  }
+  const actions = genActions(board, side);
+  let count = 0;
+  for (let i = 0; i < actions.length; i++) {
+    const packed = packAction(actions[i]);
+    if (packed !== NO_PACKED_MOVE) {
+      outMoves[count++] = packed;
+    }
+  }
+  return count;
 };
 
 const evaluateStd8x5 = (rows, side, sideToMove) => {

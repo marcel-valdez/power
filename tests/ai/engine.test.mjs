@@ -8,6 +8,7 @@ import {Engine} from '../../ai/engine.mjs';
 import {TT_BOUND} from '../../ai/transpositionTable.mjs';
 import {genActions, evaluate} from '../../ai/eval.mjs';
 import {computeBoardHash} from '../../ai/boardHash.mjs';
+import {fromBoard} from '../../ai/searchBoard.mjs';
 import {
   blkPawn, blkKnight, blkRook, whtPawn, whtKnight, whtRook, whtKing, blkKing
 } from '../../tests/power_test_utils.mjs';
@@ -746,4 +747,51 @@ addTest('Engine.computeMove: enforces remainingDepth on TT cache hits.', () => {
   assert.equals(hitResult.score, 456);
   assert.deepEquals(hitResult.action, legalAction);
   assert.equals(hitResult.remainingDepth, 1);
+});
+
+addTest('B29 packed search path: matches across SearchBoard, raw Board, depth>0, promotions, en passant, and TT hits', () => {
+  // 1. SearchBoard vs raw 4x4 Board with promotion & en passant.
+  const epSquares = [
+    [blkKing(0, 0, 0), blkRook(1, 0, 0), null, null],
+    [whtPawn(0, 1, 0), null, null, null],
+    [null, blkPawn(1, 2, 0), whtPawn(2, 2, 1), null],
+    [null, null, whtKing(2, 3, 0), null]
+  ];
+  const rawBoard = new Board({ squares: epSquares, enPassant: [1, 1], sideToMove: Side.WHITE });
+  const engRaw = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const rRaw = engRaw.computeMove(rawBoard);
+  const rRawHit = engRaw.computeMove(rawBoard);
+  utils.enableLogging();
+  assert.equals(isLegalAction(rawBoard, Side.WHITE, rRaw.action), true);
+  assert.deepEquals(rRawHit.action, rRaw.action);
+  assert.equals(rRawHit.score, rRaw.score);
+  assert.equals(engRaw.cacheHits, 1);
+
+  // 2. Non-zero initial depth on SearchBoard with null-action TT hit stays valid.
+  const startBoard = new Board();
+  const sb = fromBoard(startBoard);
+  const engSub = new Engine({ maxDepth: 2, playingSide: Side.BLACK });
+  utils.disableLogging();
+  const subRes = engSub.computeMove(
+    sb, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  const subHit = engSub.computeMove(
+    sb, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  utils.enableLogging();
+  assert.equals(isLegalAction(startBoard, Side.BLACK, subRes.action), true);
+  assert.equals(subRes.depth, 1);
+  assert.equals(subRes.remainingDepth, 1);
+  assert.deepEquals(subHit.action, subRes.action);
+  assert.equals(subHit.score, subRes.score);
+  assert.equals(engSub.cacheHits, 1);
+
+  // 3. Standard 8x5 board starting position: SearchBoard matches Board directly.
+  const engA = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  const engB = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const resA = engA.computeMove(startBoard);
+  const resB = engB.computeMove(sb);
+  utils.enableLogging();
+  assert.equals(Object.is(resA.score, resB.score), true);
+  assert.deepEquals(resA.action, resB.action);
 });

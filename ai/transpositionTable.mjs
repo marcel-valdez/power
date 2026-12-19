@@ -60,7 +60,9 @@ const shouldReplaceSlot = (newDepth, newBound, existingDepth, existingBound) => 
     (newBound === TT_BOUND.EXACT || existingBound !== TT_BOUND.EXACT))
 );
 
-const MOVE_TYPE_BY_CODE = [
+export const NO_PACKED_MOVE = -1;
+
+export const MOVE_TYPE_BY_CODE = [
   MoveType.MOVE,
   MoveType.CASTLE,
   MoveType.ATTACK,
@@ -69,6 +71,16 @@ const MOVE_TYPE_BY_CODE = [
   MoveType.PROMOTION_ATTACK,
   MoveType.SACRIFICE
 ];
+
+export const MOVE_TYPE_CODE = Object.freeze({
+  MOVE: 0,
+  CASTLE: 1,
+  ATTACK: 2,
+  EN_PASSANT_ATTACK: 3,
+  PROMOTION: 4,
+  PROMOTION_ATTACK: 5,
+  SACRIFICE: 6
+});
 
 const CODE_BY_MOVE_TYPE = Object.assign(Object.create(null), {
   [MoveType.MOVE]: 0,
@@ -89,6 +101,56 @@ const sideToBit = (side) => {
   }
   throw new RangeError(`Invalid side: ${side}`);
 };
+
+const decodePackedMove = (metaWord) => {
+  if ((metaWord & META_HAS_ACTION) === 0) {
+    return NO_PACKED_MOVE;
+  }
+  const moveTypeCode = (metaWord >>> META_MOVE_TYPE_SHIFT) & META_MOVE_TYPE_MASK;
+  const srcIdx = (metaWord >>> META_SRC_SHIFT) & META_SQ_MASK;
+  const dstIdx = (metaWord >>> META_DST_SHIFT) & META_SQ_MASK;
+  if (moveTypeCode >= MOVE_TYPE_BY_CODE.length ||
+      srcIdx >= BOARD_SQUARES || dstIdx >= BOARD_SQUARES) {
+    return NO_PACKED_MOVE;
+  }
+  return (moveTypeCode << 12) | (srcIdx << 6) | dstIdx;
+};
+
+export function packAction(action) {
+  if (action === null || action === undefined) {
+    return NO_PACKED_MOVE;
+  }
+  const moveTypeCode = CODE_BY_MOVE_TYPE[action.type];
+  if (moveTypeCode === undefined ||
+      !isValidCoordPair(action.src) ||
+      !isValidCoordPair(action.dst)) {
+    return NO_PACKED_MOVE;
+  }
+  const srcIdx = action.src[1] * BOARD_COLS + action.src[0];
+  const dstIdx = action.dst[1] * BOARD_COLS + action.dst[0];
+  return (moveTypeCode << 12) | (srcIdx << 6) | dstIdx;
+}
+
+export function unpackAction(packed) {
+  if (!Number.isInteger(packed) || packed < 0) {
+    return null;
+  }
+  const moveTypeCode = (packed >>> 12) & META_MOVE_TYPE_MASK;
+  const type = MOVE_TYPE_BY_CODE[moveTypeCode];
+  if (type === undefined) {
+    return null;
+  }
+  const srcIdx = (packed >>> 6) & META_SQ_MASK;
+  const dstIdx = packed & META_SQ_MASK;
+  if (srcIdx >= BOARD_SQUARES || dstIdx >= BOARD_SQUARES) {
+    return null;
+  }
+  return {
+    src: [srcIdx % BOARD_COLS, (srcIdx / BOARD_COLS) | 0],
+    dst: [dstIdx % BOARD_COLS, (dstIdx / BOARD_COLS) | 0],
+    type
+  };
+}
 
 export function decodeAction(metaWord) {
   if ((metaWord & META_HAS_ACTION) === 0) {
@@ -256,6 +318,55 @@ export class TranspositionTable {
     return false;
   }
 
+  probePacked(h1, h2, side, depth, out) {
+    const u1 = h1 >>> 0;
+    const u2 = h2 >>> 0;
+    const sideBit = sideToBit(side);
+    const s0 = ((u1 ^ u2) & this._bucketMask) << 1;
+    const s1 = s0 + 1;
+
+    const meta = this._meta;
+    const keyHi = this._keyHi;
+    const keyLo = this._keyLo;
+
+    const m0 = meta[s0];
+    if ((m0 & META_OCCUPIED) !== 0 &&
+        keyHi[s0] === u1 &&
+        keyLo[s0] === u2 &&
+        ((m0 >>> META_SIDE_SHIFT) & 1) === sideBit) {
+      const d0 = (m0 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK;
+      out.packedMove = decodePackedMove(m0);
+      if (d0 <= depth) {
+        this.hits++;
+        out.score = this._score[s0];
+        out.depth = d0;
+        out.bound = (m0 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
+        return true;
+      }
+      return false;
+    }
+
+    const m1 = meta[s1];
+    if ((m1 & META_OCCUPIED) !== 0 &&
+        keyHi[s1] === u1 &&
+        keyLo[s1] === u2 &&
+        ((m1 >>> META_SIDE_SHIFT) & 1) === sideBit) {
+      const d1 = (m1 >>> META_DEPTH_SHIFT) & META_DEPTH_MASK;
+      out.packedMove = decodePackedMove(m1);
+      if (d1 <= depth) {
+        this.hits++;
+        out.score = this._score[s1];
+        out.depth = d1;
+        out.bound = (m1 >>> META_BOUND_SHIFT) & META_BOUND_MASK;
+        return true;
+      }
+      return false;
+    }
+
+    out.packedMove = NO_PACKED_MOVE;
+    return false;
+  }
+
   get(h1, h2, side) {
     const u1 = h1 >>> 0;
     const u2 = h2 >>> 0;
@@ -320,6 +431,43 @@ export class TranspositionTable {
       dstIdx = action.dst[1] * BOARD_COLS + action.dst[0];
     }
 
+    return this._writeSlot(
+      h1, h2, sideBit, score, hasAction, moveTypeCode, srcIdx, dstIdx, depth, bound
+    );
+  }
+
+  storePacked(h1, h2, side, score, packedMove, depth, bound = TT_BOUND.EXACT) {
+    if (!Number.isInteger(depth) || depth < 0 || depth > META_DEPTH_MASK ||
+        !isValidBound(bound)) {
+      return false;
+    }
+
+    const sideBit = sideToBit(side);
+    let hasAction = 0;
+    let moveTypeCode = 0;
+    let srcIdx = 0;
+    let dstIdx = 0;
+
+    if (packedMove !== NO_PACKED_MOVE && packedMove !== undefined && packedMove !== null) {
+      if (!Number.isInteger(packedMove) || packedMove < 0) {
+        return false;
+      }
+      moveTypeCode = (packedMove >>> 12) & META_MOVE_TYPE_MASK;
+      srcIdx = (packedMove >>> 6) & META_SQ_MASK;
+      dstIdx = packedMove & META_SQ_MASK;
+      if (moveTypeCode >= MOVE_TYPE_BY_CODE.length ||
+          srcIdx >= BOARD_SQUARES || dstIdx >= BOARD_SQUARES) {
+        return false;
+      }
+      hasAction = META_HAS_ACTION;
+    }
+
+    return this._writeSlot(
+      h1, h2, sideBit, score, hasAction, moveTypeCode, srcIdx, dstIdx, depth, bound
+    );
+  }
+
+  _writeSlot(h1, h2, sideBit, score, hasAction, moveTypeCode, srcIdx, dstIdx, depth, bound) {
     const u1 = h1 >>> 0;
     const u2 = h2 >>> 0;
     const gen = this._generation;
