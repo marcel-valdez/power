@@ -6,7 +6,8 @@ import { html, Component } from '../ui/renderer.mjs';
 export const DifficultyLevel = Object.freeze({
   EASY: 'EASY',
   MEDIUM: 'MEDIUM',
-  HARD: 'HARD'
+  HARD: 'HARD',
+  XHARD: 'XHARD'
 });
 
 export const DIFFICULTY_CONFIGS = Object.freeze({
@@ -27,13 +28,20 @@ export const DIFFICULTY_CONFIGS = Object.freeze({
     label: 'Hard',
     maxDepth: 3,
     timeLimitMillis: 30000
+  }),
+  [DifficultyLevel.XHARD]: Object.freeze({
+    id: DifficultyLevel.XHARD,
+    label: 'XHard',
+    maxDepth: 10,
+    timeLimitMillis: 1000
   })
 });
 
 const DIFFICULTY_OPTIONS = Object.freeze([
   DIFFICULTY_CONFIGS[DifficultyLevel.EASY],
   DIFFICULTY_CONFIGS[DifficultyLevel.MEDIUM],
-  DIFFICULTY_CONFIGS[DifficultyLevel.HARD]
+  DIFFICULTY_CONFIGS[DifficultyLevel.HARD],
+  DIFFICULTY_CONFIGS[DifficultyLevel.XHARD]
 ]);
 
 export function getDifficultyConfig(level) {
