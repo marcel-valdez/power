@@ -36,15 +36,6 @@ const KNIGHT_MOVES = [
   [0,2], [0,-2], [2,-2], [2,0], [2,2], [-2,-2], [-2,0], [-2,2],
 ];
 
-const ROOK_MOVES = [
-  // vertical moves
-  [0,1], [0,2], [0,3], [0,4], [0,5], [0,6], [0,7],
-  [0,-1], [0,-2], [0,-3], [0,-4], [0,-5], [0,-6], [0,-7],
-  // horizontal moves
-  [1,0], [2,0], [3,0], [4,0], [5,0], [6,0], [7,0],
-  [-1,0], [-2,0], [-3,0], [-4,0], [-5,0], [-6,0], [-7,0],
-];
-
 const KING_MOVES = [
   // single square
   [0,1], [0,-1], [1,-1], [1,0], [1,1], [-1,-1], [-1,0], [-1,1],
@@ -60,7 +51,6 @@ const initialize = () => {
 
   PIECE_MOVES[PieceType.PAWN] = PAWN_MOVES;
   PIECE_MOVES[PieceType.KNIGHT] = KNIGHT_MOVES;
-  PIECE_MOVES[PieceType.ROOK] = ROOK_MOVES;
   PIECE_MOVES[PieceType.KING] = KING_MOVES;
 };
 
@@ -101,33 +91,54 @@ const getRookMovementMultiplier = (board, rook) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(rook);
 
-  const {x, y} = rook;
-  const isWhite = rook.side === Side.WHITE;
-  const pieceMoves = PIECE_MOVES[rook.type];
+  const rows = board.getRows();
+  if (!Array.isArray(rows[0])) {
+    return 0;
+  }
+
+  const {x, y, side, power} = rook;
+  const numRows = rows.length;
   let actionsCount = 0;
   let usefulAttackCount = 0;
 
-  for (let i = 0; i < pieceMoves.length; i++) {
-    const move = pieceMoves[i];
-    const x2 = x + move[0];
-    const y2 = y + (isWhite ? -move[1] : move[1]);
-    const type = rook.computeMoveType(board, x2, y2);
-    if (type === MoveType.INVALID) {
-      continue;
+  for (let d = 0; d < 4; d++) {
+    let dx = 0;
+    let dy = 0;
+    if (d === 0) {
+      dy = side === Side.WHITE ? -1 : 1;
+    } else if (d === 1) {
+      dy = side === Side.WHITE ? 1 : -1;
+    } else if (d === 2) {
+      dx = 1;
+    } else {
+      dx = -1;
     }
 
-    actionsCount++;
-    if (type === MoveType.ATTACK) {
-      const defender = board.getPieceAt(x2, y2);
-      if (defender.type === PieceType.KING) {
-        usefulAttackCount += 4;
-      } else if (defender.type === PieceType.ROOK &&
-          defender.power < rook.power) {
-        usefulAttackCount += (rook.power - defender.power) * 2;
-      } else if (defender.type === PieceType.KNIGHT &&
-          defender.power < rook.power) {
-        usefulAttackCount += rook.power - defender.power;
+    let nx = x + dx;
+    let ny = y + dy;
+    while (ny >= 0 && ny < numRows && nx >= 0 && nx < rows[ny].length) {
+      const target = rows[ny][nx];
+      if (target === null || target === undefined) {
+        actionsCount += 1;
+      } else {
+        if (target.side !== side) {
+          actionsCount += 1;
+          if (target.type === PieceType.KING) {
+            usefulAttackCount += 4;
+          } else if (target.type === PieceType.ROOK &&
+                     target.power < power) {
+            usefulAttackCount += (power - target.power) * 2;
+          } else if (target.type === PieceType.KNIGHT &&
+                     target.power < power) {
+            usefulAttackCount += power - target.power;
+          }
+        } else if (target.type !== PieceType.KING) {
+          actionsCount += 1;
+        }
+        break;
       }
+      nx += dx;
+      ny += dy;
     }
   }
 
@@ -383,6 +394,46 @@ const gameEndedValue = (gameStatus, side) => {
 const appendActionsForPiece = (board, piece, actions) => {
   const {x, y} = piece;
   const isWhite = piece.side === Side.WHITE;
+  if (piece.type === PieceType.ROOK) {
+    const rows = board.getRows();
+    if (!Array.isArray(rows[0])) {
+      return;
+    }
+    const numRows = rows.length;
+    const side = piece.side;
+    for (let d = 0; d < 4; d++) {
+      let dx = 0;
+      let dy = 0;
+      if (d === 0) {
+        dy = isWhite ? -1 : 1;
+      } else if (d === 1) {
+        dy = isWhite ? 1 : -1;
+      } else if (d === 2) {
+        dx = 1;
+      } else {
+        dx = -1;
+      }
+
+      let nx = x + dx;
+      let ny = y + dy;
+      while (ny >= 0 && ny < numRows && nx >= 0 && nx < rows[ny].length) {
+        const target = rows[ny][nx];
+        if (target === null || target === undefined) {
+          actions.push({ src: [x, y], dst: [nx, ny], type: MoveType.MOVE });
+        } else {
+          if (target.side !== side) {
+            actions.push({ src: [x, y], dst: [nx, ny], type: MoveType.ATTACK });
+          } else if (target.type !== PieceType.KING) {
+            actions.push({ src: [x, y], dst: [nx, ny], type: MoveType.SACRIFICE });
+          }
+          break;
+        }
+        nx += dx;
+        ny += dy;
+      }
+    }
+    return;
+  }
   const pieceMoves = PIECE_MOVES[piece.type];
   for (let i = 0; i < pieceMoves.length; i++) {
     const move = pieceMoves[i];
