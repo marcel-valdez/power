@@ -605,8 +605,8 @@ addTest(
       whtPawn(4, 1, 1),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(midgame, Side.WHITE), -42.175);
-    assert.equals(evaluate(midgame, Side.BLACK), 42.175);
+    assert.equals(evaluate(midgame, Side.WHITE), -39.074);
+    assert.equals(evaluate(midgame, Side.BLACK), 39.074);
     assert.deepEquals(formatActions(genActions(midgame, Side.WHITE)), [
       '4,1->4,0:PROMOTION',
       '2,2->2,1:MOVE',
@@ -694,8 +694,8 @@ addTest(
       whtKnight(2, 3, 2),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(knightAttacks, Side.WHITE), -8.407);
-    assert.equals(evaluate(knightAttacks, Side.BLACK), 8.407);
+    assert.equals(evaluate(knightAttacks, Side.WHITE), -2.407);
+    assert.equals(evaluate(knightAttacks, Side.BLACK), 2.407);
     assert.deepEquals(formatActions(genActions(knightAttacks, Side.WHITE)), [
       '1,2->1,1:MOVE',
       '1,2->1,0:PROMOTION',
@@ -869,6 +869,70 @@ const refPawnXYMultiplier = (pawn) => {
   return horizontal + vertical;
 };
 
+const refPawnTacticalForStd8x5 = (board, pawn) => {
+  const rows = board.getRows();
+  const isStd = rows.length === 8 && rows.every((r) => Array.isArray(r) && r.length === 5);
+  if (!isStd || pawn.type !== PieceType.PAWN) {
+    return 0;
+  }
+  const isWhite = pawn.side === Side.WHITE;
+  const promoY = isWhite ? 0 : 7;
+  if (pawn.y === promoY) {
+    return 0;
+  }
+  const dirY = isWhite ? -1 : 1;
+  const frontY = pawn.y + dirY;
+  const frontRow = rows[frontY];
+  const frontPiece = frontRow[pawn.x];
+  const basePromo = pawn.side === board.sideToMove ? 4.0 : 1.5;
+
+  let canPromoQuiet = false;
+  let bestPromoAttackOdds = 0;
+  for (let ty = 0; ty < 8; ty++) {
+    for (let tx = 0; tx < 5; tx++) {
+      const m = pawn.computeMoveType(board, tx, ty);
+      if (m === MoveType.PROMOTION) {
+        canPromoQuiet = true;
+      } else if (m === MoveType.PROMOTION_ATTACK) {
+        const def = rows[ty][tx];
+        const odds = def.type === PieceType.PAWN
+          ? 1.0
+          : (def.type === PieceType.KING
+            ? computeWinOdds(0, def.power)
+            : computeWinOdds(pawn.power, def.power));
+        if (odds > bestPromoAttackOdds) {
+          bestPromoAttackOdds = odds;
+        }
+      }
+    }
+  }
+
+  let bonus = 0;
+  if (canPromoQuiet) {
+    if (pawn.power < 0) {
+      bonus = basePromo + 0.5;
+    } else if (pawn.power >= 2) {
+      bonus = Math.max(0.5, basePromo - Math.min(pawn.power - 1, 3) * 0.5);
+    } else {
+      bonus = basePromo;
+    }
+  } else if (bestPromoAttackOdds > 0) {
+    bonus = basePromo * bestPromoAttackOdds + (pawn.power < 0 ? 0.5 * bestPromoAttackOdds : 0);
+  }
+
+  if (frontPiece !== null && frontPiece !== undefined) {
+    const left = pawn.x > 0 ? frontRow[pawn.x - 1] : null;
+    const right = pawn.x < 4 ? frontRow[pawn.x + 1] : null;
+    const hasDiagEnemy =
+      (left !== null && left !== undefined && left.side !== pawn.side) ||
+      (right !== null && right !== undefined && right.side !== pawn.side);
+    if (!hasDiagEnemy) {
+      bonus -= 0.3;
+    }
+  }
+  return bonus;
+};
+
 const refEvaluateWithComputeMoveType = (board, side) => {
   const pieces = board.getRows().flat(2).filter((p) => p !== null && p !== undefined);
   const total = pieces.reduce((sum, piece) => {
@@ -918,7 +982,9 @@ const refEvaluateWithComputeMoveType = (board, side) => {
         refKnightXYMultiplier(piece) + (((actions.length + useful) / 20.0) / 2.0);
     } else if (piece.type === PieceType.PAWN) {
       posMultiplier =
-        refPawnXYMultiplier(piece) + (isPassedPawn(board, piece) ? 0.5 : 0);
+        refPawnXYMultiplier(piece) +
+        (isPassedPawn(board, piece) ? 0.5 : 0) +
+        refPawnTacticalForStd8x5(board, piece);
     }
 
     const mult = refRoundToMillis(
@@ -1174,7 +1240,10 @@ const refFullEvaluate = (board, side) => {
           }
           posMult = refKnightXYMultiplier(piece) + (((acts.length + useful) / 20.0) / 2.0);
         } else if (piece.type === PieceType.PAWN) {
-          posMult = refPawnXYMultiplier(piece) + (isPassedPawn(board, piece) ? 0.5 : 0);
+          posMult =
+            refPawnXYMultiplier(piece) +
+            (isPassedPawn(board, piece) ? 0.5 : 0) +
+            refPawnTacticalForStd8x5(board, piece);
         }
       } else {
         if (piece.type === PieceType.ROOK) {
@@ -1349,4 +1418,82 @@ addTest('inlined move-gen and fast isPassedPawn: differential parity vs core com
       );
     });
   });
+});
+
+addTest('B19 pawn tactics: 2-step promo jump, tempo, zero-power economics, blocked penalty, and symmetry', () => {
+  const makeStdBoard = (pieces, sideToMove = Side.WHITE) => {
+    const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+    pieces.forEach((p) => { squares[p.y][p.x] = p; });
+    return new Board({ squares, sideToMove });
+  };
+
+  // Starting board remains strictly 0.0.
+  assert.equals(evaluate(new Board(), Side.WHITE), 0.0);
+  assert.equals(evaluate(new Board(), Side.BLACK), 0.0);
+
+  // 1. White pawn at (2, 2) with empty (2, 1) and (2, 0) has immediate 2-step promotion threat
+  //    even with enemy pawns flanking at (1, 1) and (3, 1)!
+  //    Own turn (WHITE): +4.0; off-tempo (BLACK): +1.5; diff = 2.5.
+  const jumpImm = makeStdBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(2, 2, 0), blkPawn(1, 1, 0), blkPawn(3, 1, 0)
+  ], Side.WHITE);
+  const jumpOff = makeStdBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(2, 2, 0), blkPawn(1, 1, 0), blkPawn(3, 1, 0)
+  ], Side.BLACK);
+  const jumpDiff = evaluate(jumpImm, Side.WHITE) - evaluate(jumpOff, Side.WHITE);
+  assert.equals(Math.abs(jumpDiff - 2.5) < 1e-9, true, `Expected 2-step promo diff 2.5, got ${jumpDiff}`);
+  assert.equals(evaluate(jumpImm, Side.WHITE), -evaluate(jumpImm, Side.BLACK));
+
+  // Blocking (2, 1) removes the 2-step promo bonus (diff own vs opp turn = 0).
+  const jumpBlockedImm = makeStdBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(2, 2, 0), blkRook(2, 1, 0)
+  ], Side.WHITE);
+  const jumpBlockedOff = makeStdBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(2, 2, 0), blkRook(2, 1, 0)
+  ], Side.BLACK);
+  assert.equals(evaluate(jumpBlockedImm, Side.WHITE), evaluate(jumpBlockedOff, Side.WHITE));
+
+  // 2. Black pawn at (2, 5) with empty (2, 6) and (2, 7) has 2-step promo threat.
+  const blkJumpImm = makeStdBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0), blkPawn(2, 5, 0)
+  ], Side.BLACK);
+  const blkJumpOff = makeStdBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0), blkPawn(2, 5, 0)
+  ], Side.WHITE);
+  const blkJumpDiff = evaluate(blkJumpImm, Side.BLACK) - evaluate(blkJumpOff, Side.BLACK);
+  assert.equals(Math.abs(blkJumpDiff - 2.5) < 1e-9, true, `Expected Black 2-step diff 2.5, got ${blkJumpDiff}`);
+
+  // 3. Zero-power promotion economics: power=-1 gets extra +0.5 on promo reset vs power=0.
+  const p0Imm = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, 0)], Side.WHITE);
+  const pNegImm = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, -1)], Side.WHITE);
+  const p0Off = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, 0)], Side.BLACK);
+  const pNegOff = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, -1)], Side.BLACK);
+  // (pNegImm - pNegOff) === (p0Imm - p0Off) === 2.5, AND pNeg's extra +0.5 is active on both turns.
+  // Baseline power diff without B19: computeWinOdds(-1,0) - computeWinOdds(0,0) = -0.25.
+  // With B19 +0.5 bonus on negative-power promo: (pNegImm - p0Imm) = +0.25!
+  const negDelta = evaluate(pNegImm, Side.WHITE) - evaluate(p0Imm, Side.WHITE);
+  assert.equals(Math.abs(negDelta - 0.25) < 1e-9, true, `Expected neg promo delta +0.25, got ${negDelta}`);
+  assert.equals(evaluate(pNegOff, Side.WHITE) - evaluate(p0Off, Side.WHITE), negDelta);
+
+  // 4. High-power promotion discount (power=3 vs power=0): discount = -0.5 * min(3-1, 3) = -1.0.
+  //    Baseline power diff: computeWinOdds(3,0) - computeWinOdds(0,0) = 0.9375 - 0.5 = +0.4375.
+  //    With B19 -1.0 discount: +0.4375 - 1.0 = -0.5625 -> truncated diff.
+  const p3Imm = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, 3)], Side.WHITE);
+  const p3Delta = evaluate(p3Imm, Side.WHITE) - evaluate(p0Imm, Side.WHITE);
+  assert.equals(Math.abs(p3Delta - (-0.562)) < 1e-3, true, `Expected p3 promo delta ~-0.562, got ${p3Delta}`);
+
+  // 5. Blocked-pawn penalty (-0.3) when occupied straight ahead with no diagonal capture.
+  const mutualBlock = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 4, 0), blkPawn(0, 3, 0)], Side.WHITE);
+  assert.equals(evaluate(mutualBlock, Side.WHITE), 0.0);
+  const ownBlocked = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 4, 0), whtPawn(0, 3, 0)], Side.WHITE);
+  const ownFree = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 4, 0), whtPawn(2, 3, 0)], Side.WHITE);
+  const blockedDiff = evaluate(ownFree, Side.WHITE) - evaluate(ownBlocked, Side.WHITE);
+  // whtPawn(2,3) vs whtPawn(0,3) adds +0.25 (x=2), plus unblocking whtPawn(0,4) removes -0.3 -> total diff = 0.55!
+  assert.equals(Math.abs(blockedDiff - 0.55) < 1e-9, true, `Expected free-blocked diff 0.55, got ${blockedDiff}`);
+
+  // 6. Blocked front square with diagonal PROMOTION_ATTACK vs enemy PAWN (odds=1.0).
+  const promoAtkImm = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, 0), blkRook(0, 0, 0), blkPawn(1, 0, 0)], Side.WHITE);
+  const promoAtkOff = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, 0), blkRook(0, 0, 0), blkPawn(1, 0, 0)], Side.BLACK);
+  const promoAtkDiff = evaluate(promoAtkImm, Side.WHITE) - evaluate(promoAtkOff, Side.WHITE);
+  assert.equals(Math.abs(promoAtkDiff - 2.5) < 1e-9, true, `Expected promo-attack vs pawn diff 2.5, got ${promoAtkDiff}`);
 });
