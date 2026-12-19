@@ -2,6 +2,7 @@
 
 import {html, Component} from '../ui/renderer.mjs';
 import {CellUi} from '../ui/cell.mjs';
+import {getDisplayCells} from '../ui/boardOrientation.mjs';
 
 
 export class RowUi extends Component {
@@ -9,6 +10,7 @@ export class RowUi extends Component {
     {
       y = 0,
       row = [],
+      flipped = false,
       selectedPos = [],
       markedSrc = [],
       markedDst = [],
@@ -24,7 +26,8 @@ export class RowUi extends Component {
     const [srcX = -1, srcY = -1] = markedSrc || [];
     const [dstX = -1, dstY = -1] = markedDst || [];
     const [invX = -1, invY = -1] = invalidPos || [];
-    const pieces = row.map((piece = null, x = 0) => html`<${CellUi}
+    const pieces = getDisplayCells(row, flipped).map(({ piece = null, x = 0 }) => html`<${CellUi}
+    key=${x}
     x=${x}
     y=${y}
     piece=${piece}

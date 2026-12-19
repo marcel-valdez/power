@@ -27,6 +27,7 @@ import {
   BattlePhase,
   detectBattle
 } from '../ui/battleAnimation.mjs';
+import { getDisplayRows, isBoardFlipped } from './boardOrientation.mjs';
 import { CpuSide, resolveSidesForCpuSide } from './sideSelector.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
@@ -549,6 +550,7 @@ export class BoardUi extends Component {
       dst = [],
       currentSide = Side.WHITE,
       showHelp = false,
+      playerSide = Side.WHITE,
       opponentSide = Side.BLACK,
       cpuSide = CpuSide.BLACK,
       invalidFeedback = null,
@@ -590,11 +592,14 @@ export class BoardUi extends Component {
       return computePieceWinOdds(attacker, defender);
     };
 
-    const rows = board.getRows()
-      .map((row = [], y = 0) =>
+    const flipped = isBoardFlipped(playerSide);
+    const rows = getDisplayRows(board.getRows(), flipped)
+      .map(({ row = [], y = 0 }) =>
         html`
-<${RowUi} y=${y}
+<${RowUi} key=${y}
+          y=${y}
           row=${row}
+          flipped=${flipped}
           onClickPiece=${(pos = []) => this.clickPiece(pos)}
           isValidMovePositionFn=${isValidMovePositionFn}
           oddsForPieceFn=${oddsForPieceFn}
