@@ -1,15 +1,12 @@
 // jshint esversion: 8
 
 import { checkNotNullOrUndefined } from '../core/preconditions.mjs';
+import { GameStatus } from '../core/power.common.mjs';
 import utils from '../core/utils.mjs';
 import { MessageType } from '../multiplayer/common.mjs';
 
 async function debug(...args) {
   await utils.debug('[MatchmakingService]', ...args);
-}
-
-async function log(...args) {
-  await utils.log('[MatchmakingService]', ...args);
 }
 
 export default class MatchmakingService {
@@ -23,6 +20,10 @@ export default class MatchmakingService {
     multiplayer.on('connection', (socket) => {
       debug('connection:', socket.id);
       socket.on(MessageType.FIND_MATCH, () => {
+        if (this.matchmaker.getMatchByPlayerId(socket.id)) {
+          debug(`player ${socket.id} is already in an active match.`);
+          return;
+        }
         debug(`player ${socket.id} is looking for a match.`);
         this.matchmaker.findOpponent({
           id: socket.id,
@@ -35,6 +36,11 @@ export default class MatchmakingService {
       });
 
       socket.on(MessageType.PLAYER_ACTION, (data) => {
+        if (!data || typeof data !== 'object') {
+          debug(`Ignored malformed player action from ${socket.id}`);
+          return;
+        }
+
         const {
           matchId,
           opponentId,
@@ -50,22 +56,40 @@ export default class MatchmakingService {
           `\n  matchId: ${matchId}`,
           `\n  src: ${src} dst: ${dst} promotion: ${promotion} resign: ${resign}`);
 
-        if (resign === true) {
-          // TODO: This should also be a board update where the board state is set to ended
-          // where the opponent's side wins.
-          io.to(opponentId)
-            .emit(MessageType.OPPONENT_ACTION, { resign });
-        } else {
-          debug('this.matchmaker.performUserAction');
-          const { board } =
-            this.matchmaker.performUserAction(matchId, { src, dst, promotion });
-          debug('board.toJson');
-          const payload = { board: board.toJson(), src, dst };
-          // Inform both players of the new board (post-move)
-          // debug('socket.emit MessageType.BOARD_UPDATE');
-          // socket.emit(MessageType.BOARD_UPDATE, payload);
-          debug(`multiplayer.to(${matchId}).emit MessageType.BOARD_UPDATE`);
-          multiplayer.to(matchId).emit(MessageType.BOARD_UPDATE, payload);
+        const updatedMatch = this.matchmaker.performUserAction(matchId, {
+          playerId: socket.id,
+          src,
+          dst,
+          promotion,
+          resign
+        });
+
+        if (!updatedMatch) {
+          debug(`Rejected invalid or unauthorized action from ${socket.id} on match ${matchId}`);
+          return;
+        }
+
+        const { board, id, resignedSide } = updatedMatch;
+        const payload = resign === true
+          ? {
+            board: board.toJson(),
+            src: null,
+            dst: null,
+            resign: true,
+            resignedSide
+          }
+          : {
+            board: board.toJson(),
+            src,
+            dst,
+            promotion: promotion || null
+          };
+
+        debug(`multiplayer.to(${id}).emit MessageType.BOARD_UPDATE`);
+        multiplayer.to(id).emit(MessageType.BOARD_UPDATE, payload);
+
+        if (board.gameStatus !== GameStatus.IN_PROGRESS) {
+          multiplayer.in(id).socketsLeave(id);
         }
       });
 
@@ -73,8 +97,16 @@ export default class MatchmakingService {
         debug('[disconnect]', socket.id);
         // When a player disconnects, regardless of reason, remove the player from the queue.
         this.matchmaker.removePlayerFromQueue(socket.id);
-        // TODO: If this player was in a match, then tell their opponent that they left.
-        // TODO: Handle what to do about a match where the opponent left.
+        const abandoned = this.matchmaker.leaveMatch(socket.id);
+        if (abandoned) {
+          const { match, leavingSide, opponentId } = abandoned;
+          debug(`player ${socket.id} left match ${match.id}; notifying ${opponentId}`);
+          multiplayer.to(opponentId).emit(MessageType.OPPONENT_LEFT, {
+            matchId: match.id,
+            side: leavingSide
+          });
+          multiplayer.in(match.id).socketsLeave(match.id);
+        }
       });
     });
   }

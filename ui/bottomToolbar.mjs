@@ -14,6 +14,7 @@ export class BottomToolbar extends Component {
     resetGame = () => {},
     undoLastMove = () => {},
     redoLastMove = () => {},
+    undoDisabled = false,
     canRedo = false,
     resignGame = () => {},
     toggleHelp = () => {},
@@ -27,12 +28,12 @@ export class BottomToolbar extends Component {
 <div class='btn-container'>
   <${ResetButton} onClick=${resetGame} />
   <${ResignButton} onClick=${resignGame} />
-  <${UndoButton} onClick=${undoLastMove} />
+  <${UndoButton} onClick=${undoLastMove} disabled=${undoDisabled} />
   <${RedoButton} onClick=${redoLastMove} disabled=${!canRedo} />
   <${SideSelector} cpuSide=${cpuSide} onChange=${onCpuSideChange} />
   <${DifficultySelector}
     difficulty=${difficulty}
-    disabled=${cpuSide === CpuSide.NONE}
+    disabled=${cpuSide === CpuSide.NONE || cpuSide === CpuSide.ONLINE}
     onChange=${onDifficultyChange} />
   <${HelpButton} onClick=${toggleHelp} />
 </div>`;
