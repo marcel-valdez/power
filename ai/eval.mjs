@@ -22,37 +22,32 @@ export class BoardEvaluationError extends Error {
 }
 
 let PIECE_SCORES = {};
-let PIECE_MOVES = {};
 
-const PAWN_MOVES = [
-  [ 0, 1 ], [ 0, 2 ],
-  [ -1, 1 ], [ 1, 1 ],
+const KNIGHT_DIRS = [
+  [0, 1], [0, -1], [1, -1], [1, 0], [1, 1], [-1, -1], [-1, 0], [-1, 1]
 ];
 
-const KNIGHT_MOVES = [
-  // single square
-  [0,1], [0,-1], [1,-1], [1,0], [1,1], [-1,-1], [-1,0], [-1,1],
-  // two square
-  [0,2], [0,-2], [2,-2], [2,0], [2,2], [-2,-2], [-2,0], [-2,2],
-];
-
-const KING_MOVES = [
-  // single square
-  [0,1], [0,-1], [1,-1], [1,0], [1,1], [-1,-1], [-1,0], [-1,1],
-  // castle
-  [-2,0], [2,0]
-];
+const _whiteMaxPawnY = new Int8Array(5);
+const _blackMinPawnY = new Int8Array(5);
 
 const initialize = () => {
   PIECE_SCORES[PieceType.PAWN] = 1.0;
   PIECE_SCORES[PieceType.KNIGHT] = 2.5;
   PIECE_SCORES[PieceType.ROOK] = 5.0;
   PIECE_SCORES[PieceType.KING] = ((1*8) + (2.5*2) + (5.0*2)) * 8;
-
-  PIECE_MOVES[PieceType.PAWN] = PAWN_MOVES;
-  PIECE_MOVES[PieceType.KNIGHT] = KNIGHT_MOVES;
-  PIECE_MOVES[PieceType.KING] = KING_MOVES;
 };
+
+const isStd8x5Board = (rows) => (
+  rows.length === 8 &&
+  Array.isArray(rows[0]) && rows[0].length === 5 &&
+  Array.isArray(rows[1]) && rows[1].length === 5 &&
+  Array.isArray(rows[2]) && rows[2].length === 5 &&
+  Array.isArray(rows[3]) && rows[3].length === 5 &&
+  Array.isArray(rows[4]) && rows[4].length === 5 &&
+  Array.isArray(rows[5]) && rows[5].length === 5 &&
+  Array.isArray(rows[6]) && rows[6].length === 5 &&
+  Array.isArray(rows[7]) && rows[7].length === 5
+);
 
 const roundToMillis = (number) => {
   return Math.trunc(number * 1000) / 1000;
@@ -159,35 +154,60 @@ const getKnightMovementMultiplier = (board, knight) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(knight);
 
-  const {x, y} = knight;
-  const isWhite = knight.side === Side.WHITE;
-  const pieceMoves = PIECE_MOVES[knight.type];
+  const rows = board.getRows();
+  if (!Array.isArray(rows[0])) {
+    return 0;
+  }
+
+  const {x, y, side, power} = knight;
+  const numRows = rows.length;
   let moveCount = 0;
   let usefulAttackCount = 0;
 
-  for (let i = 0; i < pieceMoves.length; i++) {
-    const move = pieceMoves[i];
-    const x2 = x + move[0];
-    const y2 = y + (isWhite ? -move[1] : move[1]);
-    const type = knight.computeMoveType(board, x2, y2);
-    if (type === MoveType.INVALID) {
+  for (let d = 0; d < 8; d++) {
+    const dir = KNIGHT_DIRS[d];
+    const dx = dir[0];
+    const dy = dir[1];
+    const mx = x + dx;
+    const my = y + dy;
+    if (my < 0 || my >= numRows) {
+      continue;
+    }
+    const midRow = rows[my];
+    if (!Array.isArray(midRow) || mx < 0 || mx >= midRow.length) {
+      continue;
+    }
+    const mid = midRow[mx];
+    if (mid === null || mid === undefined) {
+      moveCount++;
       continue;
     }
 
-    moveCount++;
-    if (type === MoveType.ATTACK) {
-      const defender = board.getPieceAt(x2, y2);
-      if (defender.type === PieceType.ROOK) {
-        usefulAttackCount += 2 + (Math.max(0, knight.power - defender.power) * 3);
-      } else if (defender.type === PieceType.KING) {
+    const jx = mx + dx;
+    const jy = my + dy;
+    if (jy < 0 || jy >= numRows) {
+      continue;
+    }
+    const jumpRow = rows[jy];
+    if (!Array.isArray(jumpRow) || jx < 0 || jx >= jumpRow.length) {
+      continue;
+    }
+    const target = jumpRow[jx];
+    if (target === null || target === undefined) {
+      moveCount++;
+    } else if (target.side !== side) {
+      moveCount++;
+      if (target.type === PieceType.ROOK) {
+        usefulAttackCount += 2 + (Math.max(0, power - target.power) * 3);
+      } else if (target.type === PieceType.KING) {
         usefulAttackCount += 4;
-      } else if (defender.type === PieceType.KNIGHT &&
-          defender.power < knight.power) {
-        usefulAttackCount += (knight.power - defender.power) * 2;
-      } else if (defender.type === PieceType.PAWN &&
-          defender.power < knight.power) {
-        usefulAttackCount += knight.power - defender.power;
+      } else if (target.type === PieceType.KNIGHT && target.power < power) {
+        usefulAttackCount += (power - target.power) * 2;
+      } else if (target.type === PieceType.PAWN && target.power < power) {
+        usefulAttackCount += power - target.power;
       }
+    } else if (target.type !== PieceType.KING) {
+      moveCount++;
     }
   }
 
@@ -286,14 +306,34 @@ export const isPassedPawn = (board, pawn) => {
   return true;
 };
 
-const getPawnMovementMultiplier = (board, pawn) => {
+const isPassedPawnFast = (x, y, side) => {
+  if (side === Side.WHITE) {
+    if (y <= 0) {
+      return false;
+    }
+    return _blackMinPawnY[x] >= y &&
+      (x === 0 || _blackMinPawnY[x - 1] >= y) &&
+      (x === 4 || _blackMinPawnY[x + 1] >= y);
+  }
+  if (y >= 7) {
+    return false;
+  }
+  return _whiteMaxPawnY[x] <= y &&
+    (x === 0 || _whiteMaxPawnY[x - 1] <= y) &&
+    (x === 4 || _whiteMaxPawnY[x + 1] <= y);
+};
+
+const getPawnMovementMultiplier = (board, pawn, useFastPassed = false) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(pawn);
 
-  return isPassedPawn(board, pawn) ? PASSED_PAWN_BONUS : 0;
+  const passed = useFastPassed
+    ? isPassedPawnFast(pawn.x, pawn.y, pawn.side)
+    : isPassedPawn(board, pawn);
+  return passed ? PASSED_PAWN_BONUS : 0;
 };
 
-const getPawnPositionMultiplier = (board, pawn) => {
+const getPawnPositionMultiplier = (board, pawn, useFastPassed = false) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(pawn);
 
@@ -334,10 +374,10 @@ const getPawnPositionMultiplier = (board, pawn) => {
   }
 
   return horizontalMultiplier + verticalMultiplier +
-    getPawnMovementMultiplier(board, pawn);
+    getPawnMovementMultiplier(board, pawn, useFastPassed);
 };
 
-const getMultiplierForPiece = (board, piece) => {
+const getMultiplierForPiece = (board, piece, useFastPassed = false) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(piece);
 
@@ -350,13 +390,13 @@ const getMultiplierForPiece = (board, piece) => {
     positionMultiplier = getRookPositionMultiplier(board, piece);
     break;
   case PieceType.PAWN:
-    positionMultiplier = getPawnPositionMultiplier(board, piece);
+    positionMultiplier = getPawnPositionMultiplier(board, piece, useFastPassed);
     break;
   }
   return roundToMillis(1 + computeWinOdds(piece.power, 0) + positionMultiplier);
 };
 
-const getValueForPiece = (board, side, piece) => {
+const getValueForPiece = (board, side, piece, useFastPassed = false) => {
   checkNotNullOrUndefined(board);
   checkNotNullOrUndefined(side);
   checkNotNullOrUndefined(piece);
@@ -366,7 +406,7 @@ const getValueForPiece = (board, side, piece) => {
   }
 
   const pieceValue = PIECE_SCORES[piece.type];
-  const pieceScore = pieceValue * getMultiplierForPiece(board, piece);
+  const pieceScore = pieceValue * getMultiplierForPiece(board, piece, useFastPassed);
   if (piece.side === side) {
     return pieceScore;
   } else {
@@ -392,15 +432,16 @@ const gameEndedValue = (gameStatus, side) => {
 };
 
 const appendActionsForPiece = (board, piece, actions) => {
-  const {x, y} = piece;
-  const isWhite = piece.side === Side.WHITE;
-  if (piece.type === PieceType.ROOK) {
-    const rows = board.getRows();
-    if (!Array.isArray(rows[0])) {
-      return;
-    }
-    const numRows = rows.length;
-    const side = piece.side;
+  const rows = board.getRows();
+  if (!Array.isArray(rows[0])) {
+    return;
+  }
+
+  const {x, y, side, type} = piece;
+  const isWhite = side === Side.WHITE;
+  const numRows = rows.length;
+
+  if (type === PieceType.ROOK) {
     for (let d = 0; d < 4; d++) {
       let dx = 0;
       let dy = 0;
@@ -434,18 +475,154 @@ const appendActionsForPiece = (board, piece, actions) => {
     }
     return;
   }
-  const pieceMoves = PIECE_MOVES[piece.type];
-  for (let i = 0; i < pieceMoves.length; i++) {
-    const move = pieceMoves[i];
-    const x2 = x + move[0];
-    const y2 = y + (isWhite ? -move[1] : move[1]);
-    const type = piece.computeMoveType(board, x2, y2);
-    if (type !== MoveType.INVALID) {
+
+  if (type === PieceType.KNIGHT) {
+    let jumpMask = 0;
+    for (let d = 0; d < 8; d++) {
+      const dir = KNIGHT_DIRS[d];
+      const mx = x + dir[0];
+      const my = y + (isWhite ? -dir[1] : dir[1]);
+      if (my < 0 || my >= numRows) {
+        continue;
+      }
+      const midRow = rows[my];
+      if (!Array.isArray(midRow) || mx < 0 || mx >= midRow.length) {
+        continue;
+      }
+      const mid = midRow[mx];
+      if (mid === null || mid === undefined) {
+        actions.push({ src: [x, y], dst: [mx, my], type: MoveType.MOVE });
+      } else {
+        jumpMask |= (1 << d);
+      }
+    }
+    if (jumpMask !== 0) {
+      for (let d = 0; d < 8; d++) {
+        if ((jumpMask & (1 << d)) === 0) {
+          continue;
+        }
+        const dir = KNIGHT_DIRS[d];
+        const jx = x + dir[0] * 2;
+        const jy = y + (isWhite ? -dir[1] * 2 : dir[1] * 2);
+        if (jy < 0 || jy >= numRows) {
+          continue;
+        }
+        const jumpRow = rows[jy];
+        if (!Array.isArray(jumpRow) || jx < 0 || jx >= jumpRow.length) {
+          continue;
+        }
+        const target = jumpRow[jx];
+        if (target === null || target === undefined) {
+          actions.push({ src: [x, y], dst: [jx, jy], type: MoveType.MOVE });
+        } else if (target.side !== side) {
+          actions.push({ src: [x, y], dst: [jx, jy], type: MoveType.ATTACK });
+        } else if (target.type !== PieceType.KING) {
+          actions.push({ src: [x, y], dst: [jx, jy], type: MoveType.SACRIFICE });
+        }
+      }
+    }
+    return;
+  }
+
+  if (type === PieceType.PAWN) {
+    const dirY = isWhite ? -1 : 1;
+    const promoY = isWhite ? 0 : 7;
+    const ny1 = y + dirY;
+    if (ny1 < 0 || ny1 >= numRows) {
+      return;
+    }
+    const row1 = rows[ny1];
+    if (!Array.isArray(row1)) {
+      return;
+    }
+    const row1Len = row1.length;
+
+    if (x >= 0 && x < row1Len && (row1[x] === null || row1[x] === undefined)) {
       actions.push({
         src: [x, y],
-        dst: [x2, y2],
-        type
+        dst: [x, ny1],
+        type: ny1 === promoY ? MoveType.PROMOTION : MoveType.MOVE
       });
+      const ny2 = ny1 + dirY;
+      if (ny2 >= 0 && ny2 < numRows) {
+        const row2 = rows[ny2];
+        if (Array.isArray(row2) && x < row2.length &&
+            (row2[x] === null || row2[x] === undefined)) {
+          actions.push({
+            src: [x, y],
+            dst: [x, ny2],
+            type: ny2 === promoY ? MoveType.PROMOTION : MoveType.MOVE
+          });
+        }
+      }
+    }
+
+    const ep = board.enPassant;
+    for (let dx = -1; dx <= 1; dx += 2) {
+      const nx = x + dx;
+      if (nx < 0 || nx >= row1Len) {
+        continue;
+      }
+      const target = row1[nx];
+      if (target !== null && target !== undefined) {
+        if (target.side === side) {
+          if (target.type !== PieceType.KING) {
+            actions.push({ src: [x, y], dst: [nx, ny1], type: MoveType.SACRIFICE });
+          }
+        } else {
+          actions.push({
+            src: [x, y],
+            dst: [nx, ny1],
+            type: ny1 === promoY ? MoveType.PROMOTION_ATTACK : MoveType.ATTACK
+          });
+        }
+      } else if (ep !== null && ep !== undefined &&
+                 ep.side !== side && ep.x === nx && ny1 === ep.y + dirY) {
+        actions.push({ src: [x, y], dst: [nx, ny1], type: MoveType.EN_PASSANT_ATTACK });
+      }
+    }
+    return;
+  }
+
+  // King
+  for (let d = 0; d < 8; d++) {
+    const dir = KNIGHT_DIRS[d];
+    const nx = x + dir[0];
+    const ny = y + (isWhite ? -dir[1] : dir[1]);
+    if (ny < 0 || ny >= numRows) {
+      continue;
+    }
+    const row = rows[ny];
+    if (!Array.isArray(row) || nx < 0 || nx >= row.length) {
+      continue;
+    }
+    const target = row[nx];
+    if (target === null || target === undefined) {
+      actions.push({ src: [x, y], dst: [nx, ny], type: MoveType.MOVE });
+    } else if (target.side !== side) {
+      actions.push({ src: [x, y], dst: [nx, ny], type: MoveType.ATTACK });
+    }
+  }
+  if (piece.canCastle && y >= 0 && y < numRows) {
+    const row = rows[y];
+    if (Array.isArray(row)) {
+      const rowLen = row.length;
+      const qx = x - 2;
+      if (qx >= 0 && qx < rowLen && (row[x - 1] === null || row[x - 1] === undefined)) {
+        const rook = row[qx];
+        if (rook !== null && rook !== undefined &&
+            rook.type === PieceType.ROOK && rook.side === side && rook.canCastle) {
+          actions.push({ src: [x, y], dst: [qx, y], type: MoveType.CASTLE });
+        }
+      }
+      const kx = x + 2;
+      if (kx >= 0 && kx < rowLen && (row[x + 1] === null || row[x + 1] === undefined)) {
+        const rook = row[kx];
+        if (rook !== null && rook !== undefined &&
+            rook.type === PieceType.ROOK && rook.side === side && rook.canCastle) {
+          actions.push({ src: [x, y], dst: [kx, y], type: MoveType.CASTLE });
+        }
+      }
     }
   }
 };
@@ -479,17 +656,57 @@ export const evaluate = (board, side) => {
 
   let boardValue = 0;
   const rows = board.getRows();
+  if (isStd8x5Board(rows)) {
+    _whiteMaxPawnY[0] = -1;
+    _whiteMaxPawnY[1] = -1;
+    _whiteMaxPawnY[2] = -1;
+    _whiteMaxPawnY[3] = -1;
+    _whiteMaxPawnY[4] = -1;
+    _blackMinPawnY[0] = 8;
+    _blackMinPawnY[1] = 8;
+    _blackMinPawnY[2] = 8;
+    _blackMinPawnY[3] = 8;
+    _blackMinPawnY[4] = 8;
+
+    for (let r = 0; r < 8; r++) {
+      const row = rows[r];
+      for (let c = 0; c < 5; c++) {
+        const piece = row[c];
+        if (piece !== null && piece !== undefined && piece.type === PieceType.PAWN) {
+          if (piece.side === Side.WHITE) {
+            if (r > _whiteMaxPawnY[c]) {
+              _whiteMaxPawnY[c] = r;
+            }
+          } else if (r < _blackMinPawnY[c]) {
+            _blackMinPawnY[c] = r;
+          }
+        }
+      }
+    }
+
+    for (let r = 0; r < 8; r++) {
+      const row = rows[r];
+      for (let c = 0; c < 5; c++) {
+        const piece = row[c];
+        if (piece !== null && piece !== undefined) {
+          boardValue += getValueForPiece(board, side, piece, true);
+        }
+      }
+    }
+    return roundToMillis(boardValue);
+  }
+
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
     if (Array.isArray(row)) {
       for (let c = 0; c < row.length; c++) {
         const piece = row[c];
         if (piece !== null && piece !== undefined) {
-          boardValue += getValueForPiece(board, side, piece);
+          boardValue += getValueForPiece(board, side, piece, false);
         }
       }
     } else if (row !== null && row !== undefined) {
-      boardValue += getValueForPiece(board, side, row);
+      boardValue += getValueForPiece(board, side, row, false);
     }
   }
 

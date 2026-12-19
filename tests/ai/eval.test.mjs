@@ -1087,3 +1087,266 @@ addTest('evaluate: Rook mobility multiplier scales useful attacks with actions b
   const attackRookBoard = makeBoard([ whtRook(2, 3), blkRook(2, 1, -1) ]);
   assert.equals(evaluate(attackRookBoard, Side.WHITE), 1.875);
 });
+
+const refAllActionsByComputeMoveType = (board, side) => {
+  const rows = board.getRows();
+  if (!Array.isArray(rows[0])) {
+    return [];
+  }
+  const actions = [];
+  for (let y = 0; y < rows.length; y++) {
+    const row = rows[y];
+    if (!Array.isArray(row)) {
+      continue;
+    }
+    for (let x = 0; x < row.length; x++) {
+      const piece = row[x];
+      if (piece === null || piece === undefined || piece.side !== side) {
+        continue;
+      }
+      for (let ty = 0; ty < rows.length; ty++) {
+        const targetRow = rows[ty];
+        if (!Array.isArray(targetRow)) {
+          continue;
+        }
+        for (let tx = 0; tx < targetRow.length; tx++) {
+          const type = piece.computeMoveType(board, tx, ty);
+          if (type !== MoveType.INVALID) {
+            actions.push({ src: [x, y], dst: [tx, ty], type });
+          }
+        }
+      }
+    }
+  }
+  return actions;
+};
+
+const refFullEvaluate = (board, side) => {
+  if (board.gameStatus !== GameStatus.IN_PROGRESS) {
+    return evaluate(board, side);
+  }
+  const rows = board.getRows();
+  let total = 0;
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    const items = Array.isArray(row) ? row : [row];
+    for (let c = 0; c < items.length; c++) {
+      const piece = items[c];
+      if (piece === null || piece === undefined) {
+        continue;
+      }
+      let posMult = 0;
+      if (Array.isArray(rows[0])) {
+        if (piece.type === PieceType.ROOK) {
+          const acts = refRookActionsByComputeMoveType(board, piece);
+          let useful = 0;
+          for (const a of acts) {
+            if (a.type === MoveType.ATTACK) {
+              const def = board.getPieceAt(a.dst[0], a.dst[1]);
+              if (def.type === PieceType.KING) {
+                useful += 4;
+              } else if (def.type === PieceType.ROOK && def.power < piece.power) {
+                useful += (piece.power - def.power) * 2;
+              } else if (def.type === PieceType.KNIGHT && def.power < piece.power) {
+                useful += piece.power - def.power;
+              }
+            }
+          }
+          posMult = refRookXYMultiplier(piece) + (((acts.length + useful) / 20.0) / 2.0);
+        } else if (piece.type === PieceType.KNIGHT) {
+          const acts = refAllActionsByComputeMoveType(board, piece.side).filter(
+            (a) => a.src[0] === piece.x && a.src[1] === piece.y
+          );
+          let useful = 0;
+          for (const a of acts) {
+            if (a.type === MoveType.ATTACK) {
+              const def = board.getPieceAt(a.dst[0], a.dst[1]);
+              if (def.type === PieceType.ROOK) {
+                useful += 2 + (Math.max(0, piece.power - def.power) * 3);
+              } else if (def.type === PieceType.KING) {
+                useful += 4;
+              } else if (def.type === PieceType.KNIGHT && def.power < piece.power) {
+                useful += (piece.power - def.power) * 2;
+              } else if (def.type === PieceType.PAWN && def.power < piece.power) {
+                useful += piece.power - def.power;
+              }
+            }
+          }
+          posMult = refKnightXYMultiplier(piece) + (((acts.length + useful) / 20.0) / 2.0);
+        } else if (piece.type === PieceType.PAWN) {
+          posMult = refPawnXYMultiplier(piece) + (isPassedPawn(board, piece) ? 0.5 : 0);
+        }
+      } else {
+        if (piece.type === PieceType.ROOK) {
+          posMult = refRookXYMultiplier(piece);
+        } else if (piece.type === PieceType.KNIGHT) {
+          posMult = refKnightXYMultiplier(piece);
+        } else if (piece.type === PieceType.PAWN) {
+          posMult = refPawnXYMultiplier(piece);
+        }
+      }
+      const mult = refRoundToMillis(1 + computeWinOdds(piece.power, 0) + posMult);
+      const val = refPieceScore[piece.type] * mult;
+      total += piece.side === side ? val : -val;
+    }
+  }
+  return refRoundToMillis(total);
+};
+
+addTest('inlined move-gen and fast isPassedPawn: differential parity vs core computeMoveType', () => {
+  const makeBoardWithEp = (pieces, enPassant = null) => {
+    const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+    pieces.forEach((p) => { squares[p.y][p.x] = p; });
+    return new Board({ squares, enPassant });
+  };
+
+  const epBlkPawn = blkPawn(2, 3, 1);
+  const epWhtPawn = whtPawn(1, 4, 0);
+
+  const scenarios = [
+    { name: 'starting board', board: new Board() },
+    {
+      name: 'castling permutations (both sides, blocked, moved rook/king)',
+      board: makeBoard([
+        new Rook({ position: [0, 0], side: Side.BLACK, canCastle: true }),
+        new King({ position: [2, 0], side: Side.BLACK, canCastle: true }),
+        new Rook({ position: [4, 0], side: Side.BLACK, canCastle: false }),
+        new Rook({ position: [0, 7], side: Side.WHITE, canCastle: true }),
+        new King({ position: [2, 7], side: Side.WHITE, canCastle: true }),
+        new Knight({ position: [3, 7], side: Side.WHITE }), // blocks kingside
+        new Rook({ position: [4, 7], side: Side.WHITE, canCastle: true }),
+      ]),
+    },
+    {
+      name: 'knight stepping stones (ally, foe, king exclusion, corners, empty)',
+      board: makeBoard([
+        new Knight({ position: [2, 3], side: Side.WHITE, power: 2 }),
+        new Pawn({ position: [2, 2], side: Side.WHITE }), // vertical stone
+        new King({ position: [2, 1], side: Side.WHITE }), // ally king 2-step excluded
+        new Knight({ position: [3, 3], side: Side.BLACK }), // horizontal stone
+        new Rook({ position: [4, 3], side: Side.BLACK, power: 0 }), // 2-step attack rook
+        new Pawn({ position: [1, 4], side: Side.WHITE }), // diag stone
+        new Pawn({ position: [0, 5], side: Side.WHITE }), // 2-step sacrifice
+        new Pawn({ position: [3, 4], side: Side.BLACK }), // diag stone
+        new King({ position: [4, 5], side: Side.BLACK, power: -1 }), // 2-step attack king
+        new Pawn({ position: [1, 2], side: Side.WHITE }), // diag stone
+        new Knight({ position: [0, 1], side: Side.BLACK, power: 0 }), // 2-step attack knight
+        new Pawn({ position: [3, 2], side: Side.BLACK }), // diag stone
+        new Pawn({ position: [4, 1], side: Side.BLACK, power: 3 }), // 2-step attack stronger pawn
+        new Knight({ position: [0, 0], side: Side.BLACK, power: -1 }), // corner knight
+      ]),
+    },
+    {
+      name: 'pawn double-step promotions, blocked, friendly king diag, promo attack',
+      board: makeBoard([
+        new King({ position: [0, 0], side: Side.BLACK }),
+        new Rook({ position: [2, 0], side: Side.BLACK }),
+        new Pawn({ position: [1, 1], side: Side.WHITE, power: 1 }), // promo-attack king + promo-attack rook + promo
+        new Pawn({ position: [3, 2], side: Side.WHITE }), // 2-step promo from y=2
+        new Pawn({ position: [4, 2], side: Side.WHITE }),
+        new Pawn({ position: [4, 1], side: Side.BLACK }), // blocks 2-step
+        new King({ position: [2, 5], side: Side.WHITE }),
+        new Pawn({ position: [1, 6], side: Side.WHITE }), // ally king on diag excluded
+        new Pawn({ position: [0, 5], side: Side.BLACK }), // 2-step promo from y=5
+        new King({ position: [1, 7], side: Side.WHITE }),
+        new Pawn({ position: [2, 6], side: Side.BLACK }), // promo-attack king + promo
+        new Pawn({ position: [4, 6], side: Side.BLACK }),
+        new Pawn({ position: [4, 7], side: Side.BLACK }), // ally blocks promo
+      ]),
+    },
+    {
+      name: 'en passant white captures black',
+      board: makeBoardWithEp([
+        new King({ position: [2, 7], side: Side.WHITE }),
+        new King({ position: [2, 0], side: Side.BLACK }),
+        epBlkPawn,
+        whtPawn(1, 3),
+        whtPawn(3, 3),
+      ], epBlkPawn),
+    },
+    {
+      name: 'en passant black captures white',
+      board: makeBoardWithEp([
+        new King({ position: [2, 7], side: Side.WHITE }),
+        new King({ position: [2, 0], side: Side.BLACK }),
+        epWhtPawn,
+        blkPawn(0, 4),
+        blkPawn(2, 4),
+      ], epWhtPawn),
+    },
+    {
+      name: 'non-8x5 4x6 board fallback',
+      board: makeBoard([
+        whtKing(1, 5),
+        blkKing(1, 0),
+        whtPawn(0, 3),
+        blkPawn(1, 1),
+        whtKnight(2, 3),
+      ], 4, 6),
+    },
+    {
+      name: 'passed pawn boundary columns and rows',
+      board: makeBoard([
+        whtPawn(0, 0),
+        whtPawn(0, 4),
+        blkPawn(2, 2),
+        whtPawn(4, 3),
+        blkPawn(4, 7),
+        blkPawn(3, 3),
+      ]),
+    },
+  ];
+
+  // Deterministic pseudo-random 8x5 positions covering mixed densities and powers.
+  let seed = 0xB25F00D1;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const types = [PieceType.PAWN, PieceType.KNIGHT, PieceType.ROOK];
+  for (let i = 0; i < 30; i++) {
+    const squares = Array.from({ length: 8 }, () => Array(5).fill(null));
+    const place = (piece) => { squares[piece.y][piece.x] = piece; };
+    const wx = Math.floor(rand() * 5);
+    const wy = 5 + Math.floor(rand() * 3);
+    const wk = new King({ position: [wx, wy], side: Side.WHITE, power: Math.floor(rand() * 4) - 1, canCastle: wx === 2 && wy === 7 && rand() < 0.5 });
+    place(wk);
+    const bx = Math.floor(rand() * 5);
+    const by = Math.floor(rand() * 3);
+    place(new King({ position: [bx, by], side: Side.BLACK, power: Math.floor(rand() * 4) - 1, canCastle: bx === 2 && by === 0 && rand() < 0.5 }));
+    const count = 4 + Math.floor(rand() * 14);
+    for (let k = 0; k < count; k++) {
+      const x = Math.floor(rand() * 5);
+      const y = Math.floor(rand() * 8);
+      if (squares[y][x] !== null) {
+        continue;
+      }
+      const side = rand() < 0.5 ? Side.WHITE : Side.BLACK;
+      const type = types[Math.floor(rand() * types.length)];
+      const power = Math.floor(rand() * 6) - 2;
+      if (type === PieceType.PAWN) {
+        place(new Pawn({ position: [x, y], side, power }));
+      } else if (type === PieceType.KNIGHT) {
+        place(new Knight({ position: [x, y], side, power }));
+      } else {
+        place(new Rook({ position: [x, y], side, power, canCastle: rand() < 0.5 }));
+      }
+    }
+    scenarios.push({ name: `rand-${i}`, board: new Board({ squares }) });
+  }
+
+  scenarios.forEach(({ name, board }) => {
+    [Side.WHITE, Side.BLACK].forEach((side) => {
+      assert.deepEquals(
+        sortActions(genActions(board, side)),
+        sortActions(refAllActionsByComputeMoveType(board, side)),
+        `${name} genActions(${side})`
+      );
+      assert.equals(
+        evaluate(board, side),
+        refFullEvaluate(board, side),
+        `${name} evaluate(${side})`
+      );
+    });
+  });
+});
