@@ -27,6 +27,7 @@ import {
   BattlePhase,
   detectBattle
 } from '../ui/battleAnimation.mjs';
+import { CpuSide, resolveSidesForCpuSide } from './sideSelector.mjs';
 import MultiplayerClient from '../client/matchmakingWorkerClient.mjs';
 import EngineClient from '../ai/engineWorkerClient.mjs';
 
@@ -42,6 +43,7 @@ const DEFAULT_STATE = Object.freeze({
   currentSide: Side.WHITE,
   playerSide: Side.WHITE,
   opponentSide: Side.BLACK,
+  cpuSide: CpuSide.BLACK,
   invalidFeedback: null,
   invalidPos: null,
   battleAnimation: null
@@ -90,6 +92,10 @@ export class BoardUi extends Component {
 
   get opponentSide() {
     return this.state.opponentSide;
+  }
+
+  get cpuSide() {
+    return this.state.cpuSide;
   }
 
   get showHelp() {
@@ -197,11 +203,30 @@ export class BoardUi extends Component {
     }, INVALID_FEEDBACK_DURATION_MS);
   }
 
-  resetState() {
+  _startNewGame(sides = resolveSidesForCpuSide(this.cpuSide)) {
     this.clearInvalidFeedbackTimer();
     this.clearBattleAnimation();
-    this.history.reset(DEFAULT_STATE);
-    this.updateState(DEFAULT_STATE);
+    const newBoard = new Board();
+    const initialState = Object.assign({}, DEFAULT_STATE, { board: newBoard }, sides);
+    this.history.reset(initialState);
+    this.updateState(initialState);
+    if (sides.opponentSide === Side.WHITE) {
+      this.opponentMove(newBoard, Side.WHITE);
+    }
+  }
+
+  resetState() {
+    this.engineClient.ignoreIncomingMove();
+    this._startNewGame(resolveSidesForCpuSide(this.cpuSide));
+  }
+
+  selectCpuSide(cpuSide) {
+    const sides = resolveSidesForCpuSide(cpuSide);
+    this.engineClient.ignoreIncomingMove();
+    if (sides.cpuSide !== CpuSide.NONE) {
+      this.engineClient.configure({ side: sides.cpuSide });
+    }
+    this._startNewGame(sides);
   }
 
   pushState(undoState) {
@@ -241,11 +266,15 @@ export class BoardUi extends Component {
     }
 
     this.engineClient.ignoreIncomingMove();
-    this.setState(Object.assign({}, oldState, {
+    const nextState = Object.assign({}, oldState, {
       invalidFeedback: null,
       invalidPos: null,
       battleAnimation: null
-    }));
+    });
+    this.setState(nextState);
+    if (this.opponentSide !== null && this._isOpponentTurn(nextState)) {
+      this.opponentMove(nextState.board, this.opponentSide);
+    }
   }
 
   redoLastMove() {
@@ -278,7 +307,7 @@ export class BoardUi extends Component {
       battleAnimation: null
     });
     this.setState(nextState);
-    if (this._isOpponentTurn(nextState)) {
+    if (this.opponentSide !== null && this._isOpponentTurn(nextState)) {
       this.opponentMove(nextState.board, this.opponentSide);
     }
   }
@@ -389,7 +418,8 @@ export class BoardUi extends Component {
       this.pushState(prevStateSnapshot);
       this.updateState(nextState);
       if (newBoard.gameStatus === GameStatus.IN_PROGRESS &&
-        !newBoard.pendingPromotion) {
+        !newBoard.pendingPromotion &&
+        this.opponentSide !== null) {
         this.opponentMove(newBoard, this.opponentSide);
       }
     };
@@ -403,6 +433,9 @@ export class BoardUi extends Component {
   }
 
   onEngineMove(move) {
+    if (!move || !move.src || !move.dst) {
+      return;
+    }
     this.onOpponentMove(this.genEngineMoveBoard(move), move);
   }
 
@@ -455,6 +488,9 @@ export class BoardUi extends Component {
   }
 
   opponentMove(board = this.board, side = this.opponentSide) {
+    if (side === null) {
+      return;
+    }
     // [pvp] TODO: Select engine or matchmaking client depending
     //             on current state.
     this.engineClient.makeMove(board, side);
@@ -479,11 +515,19 @@ export class BoardUi extends Component {
   }
 
   resignGame() {
+    if (this.board.gameStatus !== GameStatus.IN_PROGRESS) {
+      return;
+    }
+
     this.clearInvalidFeedbackTimer();
     this.clearBattleAnimation();
-    const winner = this.opponentSide == Side.WHITE ?
-      GameStatus.WHITE_WON : GameStatus.BLACK_WON;
 
+    const resigningSide = this.opponentSide === null ?
+      this.currentSide : this.playerSide;
+    const winner = resigningSide === Side.WHITE ?
+      GameStatus.BLACK_WON : GameStatus.WHITE_WON;
+
+    this.engineClient.ignoreIncomingMove();
     const newBoard = this.board.copy({ gameStatus: winner });
     // [pvp] TODO: If we're in PvP mode, we should send a signal
     // and update the board only if we get a board update back
@@ -505,8 +549,8 @@ export class BoardUi extends Component {
       dst = [],
       currentSide = Side.WHITE,
       showHelp = false,
-      playerSide = Side.WHITE,
       opponentSide = Side.BLACK,
+      cpuSide = CpuSide.BLACK,
       invalidFeedback = null,
       invalidPos = null,
       battleAnimation = null
@@ -581,6 +625,8 @@ export class BoardUi extends Component {
     canRedo=${this.canRedo}
     resignGame=${() => this.resignGame()}
     toggleHelp=${() => this.toggleHelpMessage()}
+    cpuSide=${cpuSide}
+    onCpuSideChange=${(side) => this.selectCpuSide(side)}
 />`;
 
     if (showHelp === true) {

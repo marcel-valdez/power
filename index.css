@@ -223,6 +223,13 @@ h1, h2, h3 {
   cursor: not-allowed;
 }
 
+.side-selector {
+  background-color: buttonface;
+  color: buttontext;
+  cursor: pointer;
+  text-transform: none;
+}
+
 .modal {
   position: absolute;
   float: left;

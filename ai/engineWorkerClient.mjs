@@ -23,16 +23,24 @@ async function error(...args) {
 
 export class EngineWorkerClient {
   constructor({
-    onEngineMove = () => { }
-  }) {
+    onEngineMove = () => { },
+    worker = null
+  } = {}) {
     this.onEngineMove = onEngineMove;
-    this.worker = new Worker('ai/engineWorker.mjs', { type: 'module' });
+    this.worker = worker === null ?
+      new Worker('ai/engineWorker.mjs', { type: 'module' }) :
+      worker;
     this.engineMoveId = 0;
   }
 
   _updateEngineMoveId() {
     debug('[_updateEngineMoveId]', this.engineMoveId);
-    this.engineMoveId = Math.floor(RNG() * 10000000);
+    const prevMoveId = this.engineMoveId;
+    let nextMoveId = Math.floor(RNG() * 10000000);
+    if (nextMoveId === prevMoveId) {
+      nextMoveId = (nextMoveId + 1) % 10000000;
+    }
+    this.engineMoveId = nextMoveId;
     return this.engineMoveId;
   }
 
@@ -41,14 +49,25 @@ export class EngineWorkerClient {
     this._updateEngineMoveId();
   }
 
+  configure({ side, maxDepth, timeLimitMillis } = {}) {
+    debug('[configure]', { side, maxDepth, timeLimitMillis });
+    this.ignoreIncomingMove();
+    this.worker.postMessage({
+      type: 'configure',
+      side,
+      maxDepth,
+      timeLimitMillis
+    });
+  }
+
   genMoveHandler(id, resolve, reject) {
     debug('[genMoveHandler]', id);
     const moveHandler = ({ data: action }) => {
       debug('[genMoveHandler] [moveHandler]', action);
-      if (id !== action.engineMoveId) {
+      if (!action || id !== action.engineMoveId) {
         debug(
           '[genMoveHandler] [moveHandler]',
-          `The move with id ${action.engineMoveId} was ignored by handler for id ${id}`
+          `The move with id ${action && action.engineMoveId} was ignored by handler for id ${id}`
         );
         return;
       }
@@ -56,7 +75,7 @@ export class EngineWorkerClient {
       if (action.engineMoveId !== this.engineMoveId) {
         const msg =
           `Ignored AI's move with id: ${action.engineMoveId}, ` +
-          `because we expected id: ${this.state.engineMoveId}`;
+          `because we expected id: ${this.engineMoveId}`;
         reject(msg);
       } else {
         resolve(action);
@@ -70,16 +89,17 @@ export class EngineWorkerClient {
 
   makeMove(board, cpuSide) {
     debug('[makeMove]');
-    new Promise((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const moveId = this._updateEngineMoveId();
+      this.worker.addEventListener(
+        'message',
+        this.genMoveHandler(moveId, resolve, reject));
       this.worker.postMessage({
+        type: 'computeMove',
         board: board.toJson(),
         side: cpuSide,
         engineMoveId: moveId
       });
-      this.worker.addEventListener(
-        'message',
-        this.genMoveHandler(moveId, resolve, reject));
     })
       .then(this.onEngineMove)
       .catch(warn);
