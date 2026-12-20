@@ -51,26 +51,45 @@ const DRAW_RISK_HALF_MOVE_THRESHOLD = 34;
 
 export const drawContemptScore = (board, playingSide) => {
   let matDiff = 0;
-  const rows = board.getRows();
-  for (let y = 0; y < rows.length; y++) {
-    const row = rows[y];
-    for (let x = 0; x < row.length; x++) {
-      const piece = row[x];
-      if (piece === null || piece === undefined) {
-        continue;
-      }
+  if (board._isMutable === true) {
+    const codes = board._codes;
+    const powers = board._powers;
+    const sideBit = playingSide === Side.BLACK ? 8 : 0;
+    for (let sq = 0; sq < 40; sq++) {
+      const code = codes[sq];
+      if (code === 0) continue;
+      const t = code & 7;
       let base = 0;
-      if (piece.type === PieceType.PAWN) {
-        base = 1.0;
-      } else if (piece.type === PieceType.KNIGHT) {
-        base = 2.5;
-      } else if (piece.type === PieceType.ROOK) {
-        base = 5.0;
-      }
-      if (base !== 0) {
-        const powMult = 1 + 0.2 * (piece.power || 0);
-        const val = base * (powMult < 0.25 ? 0.25 : powMult);
-        matDiff += piece.side === playingSide ? val : -val;
+      if (t === 1) base = 1.0;
+      else if (t === 2) base = 2.5;
+      else if (t === 3) base = 5.0;
+      else continue;
+      const powMult = 1 + 0.2 * powers[sq];
+      const val = base * (powMult < 0.25 ? 0.25 : powMult);
+      matDiff += (code & 8) === sideBit ? val : -val;
+    }
+  } else {
+    const rows = board.getRows();
+    for (let y = 0; y < rows.length; y++) {
+      const row = rows[y];
+      for (let x = 0; x < row.length; x++) {
+        const piece = row[x];
+        if (piece === null || piece === undefined) {
+          continue;
+        }
+        let base = 0;
+        if (piece.type === PieceType.PAWN) {
+          base = 1.0;
+        } else if (piece.type === PieceType.KNIGHT) {
+          base = 2.5;
+        } else if (piece.type === PieceType.ROOK) {
+          base = 5.0;
+        }
+        if (base !== 0) {
+          const powMult = 1 + 0.2 * (piece.power || 0);
+          const val = base * (powMult < 0.25 ? 0.25 : powMult);
+          matDiff += piece.side === playingSide ? val : -val;
+        }
       }
     }
   }
@@ -322,6 +341,11 @@ const isCachedPackedMoveLegal = (board, packedMove, curSide, depth) => {
     return false;
   }
   const srcIdx = (packedMove >>> 6) & 0x3F;
+  if (board._isMutable === true && depth !== 0) {
+    if (srcIdx >= 40) return false;
+    const code = board._codes[srcIdx];
+    return code !== 0 && (code & 8) === (curSide === Side.BLACK ? 8 : 0);
+  }
   const dstIdx = packedMove & 0x3F;
   const x1 = srcIdx % 5;
   const y1 = (srcIdx / 5) | 0;
@@ -362,6 +386,7 @@ export function Engine({
   const _plyMoves = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
   const _plyPrios = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
   const _mutableBoard = new MutableSearchBoard();
+  _mutableBoard._fastMode = true;
 
   // START: analytics
   this.whiteCache = createSideCacheView(_tt, Side.WHITE);
@@ -732,26 +757,30 @@ export function Engine({
           board, x1, y1, x2, y2, typeCode, EngineOutcome.NONE, true,
           alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
       }
-      const attacker = board._rows[y1][x1];
+      const codes = board._codes;
+      const powers = board._powers;
       if (typeCode === MOVE_TYPE_CODE.ATTACK) {
-        const defender = board._rows[y2][x2];
-        const odds = computePieceWinOdds(attacker, defender);
-        const winFirst = (defender && defender.type === PieceType.KING) || odds >= 0.5;
+        const at = codes[srcIdx] & 7;
+        const dt = codes[dstIdx] & 7;
+        const ap = (dt === 4 && at !== 4) ? 0 : powers[srcIdx];
+        const dp = (at === 4 && dt !== 4) ? 0 : powers[dstIdx];
+        const odds = winOddsFast(ap, dp);
+        const winFirst = dt === 4 || odds >= 0.5;
         return winFirst
           ? evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, false, odds, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
           : evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, EngineOutcome.ALWAYS_WIN, false, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
       }
       if (typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
-        const epPiece = board._rows[y1][x2];
-        const odds = computePieceWinOdds(attacker, epPiece);
+        const odds = winOddsFast(powers[srcIdx], powers[y1 * 5 + x2]);
         return odds >= 0.5
           ? evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, false, odds, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
           : evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, EngineOutcome.ALWAYS_WIN, false, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
       }
       if (typeCode === MOVE_TYPE_CODE.PROMOTION_ATTACK) {
-        const defender = board._rows[y2][x2];
-        const odds = computePieceWinOdds(attacker, defender);
-        const winFirst = (defender && defender.type === PieceType.KING) || odds >= 0.5;
+        const dt = codes[dstIdx] & 7;
+        const ap = dt === 4 ? 0 : powers[srcIdx];
+        const odds = winOddsFast(ap, powers[dstIdx]);
+        const winFirst = dt === 4 || odds >= 0.5;
         return winFirst
           ? evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, true, odds, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
           : evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, EngineOutcome.ALWAYS_WIN, true, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
@@ -843,17 +872,24 @@ export function Engine({
 
   const getDepthLimitForBoard = (board) => {
     let pieceCount = 0;
-    const rows = board.getRows();
-    for (let r = 0; r < rows.length; r++) {
-      const row = rows[r];
-      if (Array.isArray(row)) {
-        for (let c = 0; c < row.length; c++) {
-          if (row[c] !== null && row[c] !== undefined) {
-            pieceCount++;
+    if (board._isMutable === true) {
+      const codes = board._codes;
+      for (let sq = 0; sq < 40; sq++) {
+        if (codes[sq] !== 0) pieceCount++;
+      }
+    } else {
+      const rows = board.getRows();
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        if (Array.isArray(row)) {
+          for (let c = 0; c < row.length; c++) {
+            if (row[c] !== null && row[c] !== undefined) {
+              pieceCount++;
+            }
           }
+        } else if (row !== null && row !== undefined) {
+          pieceCount++;
         }
-      } else if (row !== null && row !== undefined) {
-        pieceCount++;
       }
     }
     if (pieceCount <= 15 && pieceCount > 10) {

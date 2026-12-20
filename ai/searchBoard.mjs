@@ -47,6 +47,34 @@ const VALID_SIDE = {
 const _hBuf = new Uint32Array(2);
 const _keyInv = new Uint32Array(3); // [pieceCount, pawnH1, pawnH2]
 
+// Maps eval code (1=P,2=N,3=R,4=K; bit 3=BLACK) to Zobrist pieceCode (without castle bit).
+const EVAL_CODE_TO_PIECE_HASH = new Uint8Array(16);
+EVAL_CODE_TO_PIECE_HASH[1] = PIECE_TYPE_HASH[PieceType.PAWN] | (SIDE_HASH[Side.WHITE] << 2);
+EVAL_CODE_TO_PIECE_HASH[2] = PIECE_TYPE_HASH[PieceType.KNIGHT] | (SIDE_HASH[Side.WHITE] << 2);
+EVAL_CODE_TO_PIECE_HASH[3] = PIECE_TYPE_HASH[PieceType.ROOK] | (SIDE_HASH[Side.WHITE] << 2);
+EVAL_CODE_TO_PIECE_HASH[4] = PIECE_TYPE_HASH[PieceType.KING] | (SIDE_HASH[Side.WHITE] << 2);
+EVAL_CODE_TO_PIECE_HASH[9] = PIECE_TYPE_HASH[PieceType.PAWN] | (SIDE_HASH[Side.BLACK] << 2);
+EVAL_CODE_TO_PIECE_HASH[10] = PIECE_TYPE_HASH[PieceType.KNIGHT] | (SIDE_HASH[Side.BLACK] << 2);
+EVAL_CODE_TO_PIECE_HASH[11] = PIECE_TYPE_HASH[PieceType.ROOK] | (SIDE_HASH[Side.BLACK] << 2);
+EVAL_CODE_TO_PIECE_HASH[12] = PIECE_TYPE_HASH[PieceType.KING] | (SIDE_HASH[Side.BLACK] << 2);
+
+const xorEvalCodeAt = (sq, code, rawPower, canCastle) => {
+  const pieceCode = EVAL_CODE_TO_PIECE_HASH[code] | (canCastle ? 8 : 0);
+  const pIdx = (sq << 4) | pieceCode;
+  _hBuf[0] ^= PIECE_HI[pIdx];
+  _hBuf[1] ^= PIECE_LO[pIdx];
+
+  const power = rawPower | 0;
+  if (power >= -32 && power <= 31) {
+    const powIdx = (sq << 6) | (power + POWER_OFFSET);
+    _hBuf[0] ^= POWER_HI[powIdx];
+    _hBuf[1] ^= POWER_LO[powIdx];
+  } else {
+    _hBuf[0] ^= mix32(sq * 37 + 3, power);
+    _hBuf[1] ^= mix32(sq * 71 + 19, power ^ 0x7feb352d);
+  }
+};
+
 const xorRawPieceAt = (sq, type, side, rawPower, canCastle) => {
   const pieceCode = PIECE_TYPE_HASH[type] |
     (SIDE_HASH[side] << 2) |
@@ -1073,6 +1101,8 @@ export class MutableSearchBoard {
     this._rows = Array.from({ length: BOARD_HEIGHT }, () => [null, null, null, null, null]);
     this._codes = new Uint8Array(BOARD_HEIGHT * BOARD_WIDTH);
     this._powers = new Int8Array(BOARD_HEIGHT * BOARD_WIDTH);
+    this._castles = new Uint8Array(BOARD_HEIGHT * BOARD_WIDTH);
+    this._fastMode = false;
     this._piecePool = Array.from(
       { length: BOARD_HEIGHT * BOARD_WIDTH },
       () => new SearchPiece(PieceType.PAWN, Side.WHITE, 0, 0, 0, false)
@@ -1271,6 +1301,7 @@ export class MutableSearchBoard {
           dstRow[x] = null;
           this._codes[sq] = 0;
           this._powers[sq] = 0;
+          this._castles[sq] = 0;
           _hBuf[0] ^= EMPTY_HI[sq];
           _hBuf[1] ^= EMPTY_LO[sq];
         } else {
@@ -1289,6 +1320,7 @@ export class MutableSearchBoard {
           dstRow[x] = slot;
           this._codes[sq] = encodeEvalCode(slot.type, slot.side);
           this._powers[sq] = slot.power;
+          this._castles[sq] = slot.canCastle ? 1 : 0;
           xorRawPieceAt(sq, slot.type, slot.side, slot.power, slot.canCastle);
           rootPieceCount++;
           if (slot.type === PieceType.PAWN) {
@@ -1478,45 +1510,59 @@ export class MutableSearchBoard {
     frame.x2 = x2;
     frame.y2 = y2;
 
-    const rows = this._rows;
-    const src = rows[y1][x1];
-    const srcType = src.type;
-    const srcSide = src.side;
-    const srcPower = src.power;
-    const srcCanCastle = src.canCastle;
-    frame.srcPiece = src;
-    frame.srcOldCanCastle = srcCanCastle;
+    const sq1 = y1 * BOARD_WIDTH + x1;
+    const sq2 = y2 * BOARD_WIDTH + x2;
+    const codes = this._codes;
+    const powers = this._powers;
+    const castles = this._castles;
+    const srcCode = codes[sq1];
+    const srcPower = powers[sq1];
+    const srcCanCastle = castles[sq1] !== 0;
+    const srcIsPawn = (srcCode & 7) === 1;
+    const srcSide = (srcCode & 8) === 0 ? Side.WHITE : Side.BLACK;
 
     _hBuf[0] = oldH1;
     _hBuf[1] = oldH2;
     if (oldEp !== null) {
       xorEnPassant(oldEp);
     }
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
-    xorRawPieceAt(sq1, srcType, srcSide, srcPower, srcCanCastle);
+    xorEvalCodeAt(sq1, srcCode, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1] ^ EMPTY_HI[sq2];
     _hBuf[1] ^= EMPTY_LO[sq1] ^ EMPTY_LO[sq2];
 
-    src.x = x2;
-    src.y = y2;
-    src.canCastle = false;
-    rows[y1][x1] = null;
-    rows[y2][x2] = src;
-    const codes = this._codes;
-    const powers = this._powers;
-    codes[sq2] = codes[sq1];
-    powers[sq2] = powers[sq1];
+    if (!this._fastMode) {
+      const rows = this._rows;
+      const src = rows[y1][x1];
+      frame.srcPiece = src;
+      src.x = x2;
+      src.y = y2;
+      src.canCastle = false;
+      rows[y1][x1] = null;
+      rows[y2][x2] = src;
+    }
+    frame.srcOldCanCastle = srcCanCastle;
+    codes[sq2] = srcCode;
+    powers[sq2] = srcPower;
     codes[sq1] = 0;
     powers[sq1] = 0;
-    xorRawPieceAt(sq2, srcType, srcSide, srcPower, false);
+    castles[sq1] = 0;
+    castles[sq2] = 0;
+    xorEvalCodeAt(sq2, srcCode, srcPower, false);
 
     let nextEp = null;
     let resetHalfMove = false;
-    if (srcType === PieceType.PAWN) {
+    if (srcIsPawn) {
       resetHalfMove = true;
       if (y1 - y2 === 2 || y2 - y1 === 2) {
-        nextEp = src;
+        if (this._fastMode) {
+          const epObj = this._epPool[ply];
+          epObj.side = srcSide;
+          epObj.x = x2;
+          epObj.y = y2;
+          nextEp = epObj;
+        } else {
+          nextEp = frame.srcPiece;
+        }
         xorEnPassant(nextEp);
       }
     }
@@ -1538,25 +1584,30 @@ export class MutableSearchBoard {
     this._hasRepRisk = frame.hasRepRisk;
     this._isSearchRep = frame.isSearchRep;
 
-    const rows = this._rows;
     const x1 = frame.x1;
     const y1 = frame.y1;
     const x2 = frame.x2;
     const y2 = frame.y2;
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
-    const src = frame.srcPiece;
-    src.x = x1;
-    src.y = y1;
-    src.canCastle = frame.srcOldCanCastle;
-    rows[y1][x1] = src;
-    rows[y2][x2] = null;
+    if (!this._fastMode) {
+      const rows = this._rows;
+      const src = frame.srcPiece;
+      src.x = x1;
+      src.y = y1;
+      src.canCastle = frame.srcOldCanCastle;
+      rows[y1][x1] = src;
+      rows[y2][x2] = null;
+    }
     const codes = this._codes;
     const powers = this._powers;
+    const castles = this._castles;
     codes[sq1] = codes[sq2];
     powers[sq1] = powers[sq2];
     codes[sq2] = 0;
     powers[sq2] = 0;
+    castles[sq1] = frame.srcOldCanCastle ? 1 : 0;
+    castles[sq2] = 0;
   }
 
   makeAttackMove(x1, y1, x2, y2, attackerWins) {
@@ -1583,22 +1634,23 @@ export class MutableSearchBoard {
     frame.x2 = x2;
     frame.y2 = y2;
 
-    const rows = this._rows;
-    const src = rows[y1][x1];
-    const dst = rows[y2][x2];
-    const srcType = src.type;
-    const srcSide = src.side;
-    const srcPower = src.power;
-    const srcCanCastle = src.canCastle;
-    const dstType = dst.type;
-    const dstSide = dst.side;
-    const dstPower = dst.power;
-    const dstCanCastle = dst.canCastle;
-    frame.srcPiece = src;
+    const sq1 = y1 * BOARD_WIDTH + x1;
+    const sq2 = y2 * BOARD_WIDTH + x2;
+    const codes = this._codes;
+    const powers = this._powers;
+    const castles = this._castles;
+    const srcCode = codes[sq1];
+    const dstCode = codes[sq2];
+    const srcPower = powers[sq1];
+    const dstPower = powers[sq2];
+    const srcCanCastle = castles[sq1] !== 0;
+    const dstCanCastle = castles[sq2] !== 0;
+    const srcSide = (srcCode & 8) === 0 ? Side.WHITE : Side.BLACK;
+    frame.srcOldCode = srcCode;
+    frame.dstOldCode = dstCode;
     frame.srcOldPower = srcPower;
-    frame.srcOldCanCastle = srcCanCastle;
-    frame.dstPiece = dst;
     frame.dstOldPower = dstPower;
+    frame.srcOldCanCastle = srcCanCastle;
     frame.dstOldCanCastle = dstCanCastle;
 
     _hBuf[0] = oldH1;
@@ -1606,42 +1658,52 @@ export class MutableSearchBoard {
     if (oldEp !== null) {
       xorEnPassant(oldEp);
     }
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
-    const codes = this._codes;
-    const powers = this._powers;
-    frame.srcOldCode = codes[sq1];
-    frame.dstOldCode = codes[sq2];
-    xorRawPieceAt(sq1, srcType, srcSide, srcPower, srcCanCastle);
+    xorEvalCodeAt(sq1, srcCode, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
-    xorRawPieceAt(sq2, dstType, dstSide, dstPower, dstCanCastle);
-    rows[y1][x1] = null;
+    xorEvalCodeAt(sq2, dstCode, dstPower, dstCanCastle);
     codes[sq1] = 0;
     powers[sq1] = 0;
+    castles[sq1] = 0;
+    castles[sq2] = 0;
 
     let nextStatus = oldStatus;
+    const fast = this._fastMode;
     if (attackerWins) {
       const newPower = srcPower - 1;
-      src.power = newPower;
-      src.x = x2;
-      src.y = y2;
-      src.canCastle = false;
-      rows[y2][x2] = src;
-      codes[sq2] = frame.srcOldCode;
+      codes[sq2] = srcCode;
       powers[sq2] = newPower;
-      xorRawPieceAt(sq2, srcType, srcSide, newPower, false);
-      if (dstType === PieceType.KING) {
-        nextStatus = srcSide === Side.WHITE ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
+      xorEvalCodeAt(sq2, srcCode, newPower, false);
+      if ((dstCode & 7) === 4) {
+        nextStatus = (srcCode & 8) === 0 ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
+      }
+      if (!fast) {
+        const rows = this._rows;
+        const src = rows[y1][x1];
+        frame.srcPiece = src;
+        frame.dstPiece = rows[y2][x2];
+        src.power = newPower;
+        src.x = x2;
+        src.y = y2;
+        src.canCastle = false;
+        rows[y1][x1] = null;
+        rows[y2][x2] = src;
       }
     } else {
       const newPower = dstPower - 1;
-      dst.power = newPower;
-      dst.canCastle = false;
       powers[sq2] = newPower;
-      xorRawPieceAt(sq2, dstType, dstSide, newPower, false);
-      if (srcType === PieceType.KING) {
-        nextStatus = dstSide === Side.BLACK ? GameStatus.BLACK_WON : GameStatus.WHITE_WON;
+      xorEvalCodeAt(sq2, dstCode, newPower, false);
+      if ((srcCode & 7) === 4) {
+        nextStatus = (dstCode & 8) !== 0 ? GameStatus.BLACK_WON : GameStatus.WHITE_WON;
+      }
+      if (!fast) {
+        const rows = this._rows;
+        const dst = rows[y2][x2];
+        frame.srcPiece = rows[y1][x1];
+        frame.dstPiece = dst;
+        dst.power = newPower;
+        dst.canCastle = false;
+        rows[y1][x1] = null;
       }
     }
 
@@ -1662,285 +1724,388 @@ export class MutableSearchBoard {
     this._hasRepRisk = frame.hasRepRisk;
     this._isSearchRep = frame.isSearchRep;
 
-    const rows = this._rows;
     const x1 = frame.x1;
     const y1 = frame.y1;
     const x2 = frame.x2;
     const y2 = frame.y2;
-    const src = frame.srcPiece;
-    src.power = frame.srcOldPower;
-    src.x = x1;
-    src.y = y1;
-    src.canCastle = frame.srcOldCanCastle;
-    rows[y1][x1] = src;
+    if (!this._fastMode) {
+      const rows = this._rows;
+      const src = frame.srcPiece;
+      src.power = frame.srcOldPower;
+      src.x = x1;
+      src.y = y1;
+      src.canCastle = frame.srcOldCanCastle;
+      rows[y1][x1] = src;
 
-    const dst = frame.dstPiece;
-    dst.power = frame.dstOldPower;
-    dst.x = x2;
-    dst.y = y2;
-    dst.canCastle = frame.dstOldCanCastle;
-    rows[y2][x2] = dst;
+      const dst = frame.dstPiece;
+      dst.power = frame.dstOldPower;
+      dst.x = x2;
+      dst.y = y2;
+      dst.canCastle = frame.dstOldCanCastle;
+      rows[y2][x2] = dst;
+    }
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
     const codes = this._codes;
     const powers = this._powers;
+    const castles = this._castles;
     codes[sq1] = frame.srcOldCode;
     powers[sq1] = frame.srcOldPower;
     codes[sq2] = frame.dstOldCode;
     powers[sq2] = frame.dstOldPower;
+    castles[sq1] = frame.srcOldCanCastle ? 1 : 0;
+    castles[sq2] = frame.dstOldCanCastle ? 1 : 0;
   }
 
   _makeCastle(frame, src, x1, y1, x2, y2, oldEp, oldStatus) {
     if (oldEp !== null) {
       xorEnPassant(oldEp);
     }
-    const rows = this._rows;
-    const rook = rows[y2][x2];
     const rookX = (x1 < x2 ? x1 : x2) + 1;
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
     const sqR = y2 * BOARD_WIDTH + rookX;
-    frame.dstPiece = rook;
-    frame.dstOldPower = rook.power;
-    frame.dstOldCanCastle = rook.canCastle;
+    const codes = this._codes;
+    const powers = this._powers;
+    const castles = this._castles;
+    const srcCode = codes[sq1];
+    const rookCode = codes[sq2];
+    const srcPower = powers[sq1];
+    const rookPower = powers[sq2];
+    const srcCanCastle = castles[sq1] !== 0;
+    const rookCanCastle = castles[sq2] !== 0;
+    const srcSide = (srcCode & 8) === 0 ? Side.WHITE : Side.BLACK;
+    frame.srcOldCode = srcCode;
+    frame.dstOldCode = rookCode;
+    frame.dstOldPower = rookPower;
+    frame.dstOldCanCastle = rookCanCastle;
     frame.auxX1 = rookX;
     frame.auxY1 = y2;
 
-    xorRawPieceAt(sq1, src.type, src.side, src.power, src.canCastle);
+    xorEvalCodeAt(sq1, srcCode, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1] ^ EMPTY_HI[sqR];
     _hBuf[1] ^= EMPTY_LO[sq1] ^ EMPTY_LO[sqR];
-    xorRawPieceAt(sq2, rook.type, rook.side, rook.power, rook.canCastle);
+    xorEvalCodeAt(sq2, rookCode, rookPower, rookCanCastle);
 
-    src.x = x2;
-    src.y = y2;
-    src.canCastle = false;
-    rook.x = rookX;
-    rook.y = y2;
-    rook.canCastle = false;
-    rows[y1][x1] = null;
-    rows[y2][x2] = src;
-    rows[y2][rookX] = rook;
-    const codes = this._codes;
-    const powers = this._powers;
-    frame.srcOldCode = codes[sq1];
-    frame.dstOldCode = codes[sq2];
-    codes[sq2] = frame.srcOldCode;
-    powers[sq2] = src.power;
-    codes[sqR] = frame.dstOldCode;
-    powers[sqR] = rook.power;
+    codes[sq2] = srcCode;
+    powers[sq2] = srcPower;
+    codes[sqR] = rookCode;
+    powers[sqR] = rookPower;
     codes[sq1] = 0;
     powers[sq1] = 0;
+    castles[sq1] = 0;
+    castles[sq2] = 0;
+    castles[sqR] = 0;
+    if (!this._fastMode) {
+      const rows = this._rows;
+      const rook = rows[y2][x2];
+      frame.dstPiece = rook;
+      src.x = x2;
+      src.y = y2;
+      src.canCastle = false;
+      rook.x = rookX;
+      rook.y = y2;
+      rook.canCastle = false;
+      rows[y1][x1] = null;
+      rows[y2][x2] = src;
+      rows[y2][rookX] = rook;
+    }
 
-    xorRawPieceAt(sq2, src.type, src.side, src.power, false);
-    xorRawPieceAt(sqR, rook.type, rook.side, rook.power, false);
-    this._finishTurn(frame, src.side, null, oldStatus, false, false);
+    xorEvalCodeAt(sq2, srcCode, srcPower, false);
+    xorEvalCodeAt(sqR, rookCode, rookPower, false);
+    this._finishTurn(frame, srcSide, null, oldStatus, false, false);
   }
 
   _makeSacrifice(frame, src, x1, y1, x2, y2, oldEp, oldStatus) {
-    const rows = this._rows;
-    const dst = rows[y2][x2];
-    if (dst.type === PieceType.KING) {
+    const sq1 = y1 * BOARD_WIDTH + x1;
+    const sq2 = y2 * BOARD_WIDTH + x2;
+    const codes = this._codes;
+    const powers = this._powers;
+    const castles = this._castles;
+    const srcCode = codes[sq1];
+    const dstCode = codes[sq2];
+    if ((dstCode & 7) === 4) {
       frame.moveTypeCode = -1;
       return;
     }
     if (oldEp !== null) {
       xorEnPassant(oldEp);
     }
-    frame.dstPiece = dst;
-    frame.dstOldPower = dst.power;
-    frame.dstOldCanCastle = dst.canCastle;
-    const newPower = computeSacrificePower(src.power, dst.power);
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
+    const srcPower = powers[sq1];
+    const dstPower = powers[sq2];
+    const srcCanCastle = castles[sq1] !== 0;
+    const dstCanCastle = castles[sq2] !== 0;
+    const srcSide = (srcCode & 8) === 0 ? Side.WHITE : Side.BLACK;
+    frame.srcOldCode = srcCode;
+    frame.dstOldCode = dstCode;
+    frame.dstOldPower = dstPower;
+    frame.dstOldCanCastle = dstCanCastle;
+    const newPower = computeSacrificePower(srcPower, dstPower);
 
-    xorRawPieceAt(sq1, src.type, src.side, src.power, src.canCastle);
+    xorEvalCodeAt(sq1, srcCode, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
-    xorRawPieceAt(sq2, dst.type, dst.side, dst.power, dst.canCastle);
+    xorEvalCodeAt(sq2, dstCode, dstPower, dstCanCastle);
 
-    src.power = newPower;
-    src.x = x2;
-    src.y = y2;
-    src.canCastle = false;
-    rows[y1][x1] = null;
-    rows[y2][x2] = src;
-    const codes = this._codes;
-    const powers = this._powers;
-    frame.srcOldCode = codes[sq1];
-    frame.dstOldCode = codes[sq2];
-    codes[sq2] = frame.srcOldCode;
+    codes[sq2] = srcCode;
     powers[sq2] = newPower;
     codes[sq1] = 0;
     powers[sq1] = 0;
-    xorRawPieceAt(sq2, src.type, src.side, newPower, false);
-    this._finishTurn(frame, src.side, null, oldStatus, true, false);
+    castles[sq1] = 0;
+    castles[sq2] = 0;
+    if (!this._fastMode) {
+      const rows = this._rows;
+      const dst = rows[y2][x2];
+      frame.dstPiece = dst;
+      src.power = newPower;
+      src.x = x2;
+      src.y = y2;
+      src.canCastle = false;
+      rows[y1][x1] = null;
+      rows[y2][x2] = src;
+    }
+    xorEvalCodeAt(sq2, srcCode, newPower, false);
+    this._finishTurn(frame, srcSide, null, oldStatus, true, false);
   }
 
   _makeEnPassant(frame, src, x1, y1, x2, y2, oldEp, oldStatus, predefinedOutcome) {
     if (oldEp !== null) {
       xorEnPassant(oldEp);
     }
-    const rows = this._rows;
     const ep = oldEp;
     const ex = ep.x;
     const ey = ep.y;
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
     const sqEp = ey * BOARD_WIDTH + ex;
-    frame.auxPiece = ep;
-    frame.auxX1 = ex;
-    frame.auxY1 = ey;
-    frame.auxOldPower = ep.power;
-    frame.auxOldCanCastle = ep.canCastle;
-    const attackerWins = resolveAttackerWins(src, ep, predefinedOutcome);
-
     const codes = this._codes;
     const powers = this._powers;
-    frame.srcOldCode = codes[sq1];
-    frame.auxOldCode = codes[sqEp];
-    xorRawPieceAt(sq1, src.type, src.side, src.power, src.canCastle);
+    const castles = this._castles;
+    const srcCode = codes[sq1];
+    const epCode = codes[sqEp];
+    const srcPower = powers[sq1];
+    const epPower = powers[sqEp];
+    const srcCanCastle = castles[sq1] !== 0;
+    const epCanCastle = castles[sqEp] !== 0;
+    const srcSide = (srcCode & 8) === 0 ? Side.WHITE : Side.BLACK;
+    frame.srcOldCode = srcCode;
+    frame.auxOldCode = epCode;
+    frame.auxX1 = ex;
+    frame.auxY1 = ey;
+    frame.auxOldPower = epPower;
+    frame.auxOldCanCastle = epCanCastle;
+    const attackerWins = predefinedOutcome === EngineOutcome.ALWAYS_WIN
+      ? true
+      : (predefinedOutcome === EngineOutcome.ALWAYS_LOSE
+        ? false
+        : resolveAttackerWins(src, ep, predefinedOutcome));
+
+    xorEvalCodeAt(sq1, srcCode, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
-    rows[y1][x1] = null;
     codes[sq1] = 0;
     powers[sq1] = 0;
+    castles[sq1] = 0;
 
     if (attackerWins) {
-      xorRawPieceAt(sqEp, ep.type, ep.side, ep.power, ep.canCastle);
+      xorEvalCodeAt(sqEp, epCode, epPower, epCanCastle);
       _hBuf[0] ^= EMPTY_HI[sqEp] ^ EMPTY_HI[sq2];
       _hBuf[1] ^= EMPTY_LO[sqEp] ^ EMPTY_LO[sq2];
-      rows[ey][ex] = null;
+      const newPower = srcPower - 1;
       codes[sqEp] = 0;
       powers[sqEp] = 0;
-
-      src.power -= 1;
-      src.x = x2;
-      src.y = y2;
-      src.canCastle = false;
-      rows[y2][x2] = src;
-      codes[sq2] = frame.srcOldCode;
-      powers[sq2] = src.power;
-      xorRawPieceAt(sq2, src.type, src.side, src.power, false);
+      castles[sqEp] = 0;
+      codes[sq2] = srcCode;
+      powers[sq2] = newPower;
+      castles[sq2] = 0;
+      xorEvalCodeAt(sq2, srcCode, newPower, false);
+      if (!this._fastMode) {
+        const rows = this._rows;
+        frame.auxPiece = ep;
+        rows[y1][x1] = null;
+        rows[ey][ex] = null;
+        src.power = newPower;
+        src.x = x2;
+        src.y = y2;
+        src.canCastle = false;
+        rows[y2][x2] = src;
+      }
     } else {
-      xorRawPieceAt(sqEp, ep.type, ep.side, ep.power, ep.canCastle);
-      ep.power -= 1;
-      ep.canCastle = false;
-      powers[sqEp] = ep.power;
-      xorRawPieceAt(sqEp, ep.type, ep.side, ep.power, false);
+      xorEvalCodeAt(sqEp, epCode, epPower, epCanCastle);
+      const newPower = epPower - 1;
+      powers[sqEp] = newPower;
+      castles[sqEp] = 0;
+      xorEvalCodeAt(sqEp, epCode, newPower, false);
+      if (!this._fastMode) {
+        const rows = this._rows;
+        frame.auxPiece = ep;
+        rows[y1][x1] = null;
+        ep.power = newPower;
+        ep.canCastle = false;
+      }
     }
-    this._finishTurn(frame, src.side, null, oldStatus, true, false);
+    this._finishTurn(frame, srcSide, null, oldStatus, true, false);
   }
 
   _makePromotion(ply, frame, src, x1, y1, x2, y2, oldEp, oldStatus, promoType) {
     if (oldEp !== null) {
       xorEnPassant(oldEp);
     }
-    const rows = this._rows;
+    const sq1 = y1 * BOARD_WIDTH + x1;
+    const sq2 = y2 * BOARD_WIDTH + x2;
+    const codes = this._codes;
+    const powers = this._powers;
+    const castles = this._castles;
+    const srcCode = codes[sq1];
+    const dstCode = codes[sq2];
+    const srcPower = powers[sq1];
+    const dstPower = powers[sq2];
+    const srcCanCastle = castles[sq1] !== 0;
+    const dstCanCastle = castles[sq2] !== 0;
+    const srcSide = (srcCode & 8) === 0 ? Side.WHITE : Side.BLACK;
+    const srcSideBit = srcCode & 8;
+
     let nextEp = null;
-    if (src.type === PieceType.PAWN && (y1 - y2 === 2 || y2 - y1 === 2)) {
+    if ((srcCode & 7) === 1 && (y1 - y2 === 2 || y2 - y1 === 2)) {
       const epObj = this._epPool[ply];
-      epObj.type = src.type;
-      epObj.side = src.side;
-      epObj.power = src.power;
+      epObj.type = PieceType.PAWN;
+      epObj.side = srcSide;
+      epObj.power = srcPower;
       epObj.x = x2;
       epObj.y = y2;
       epObj.canCastle = false;
       nextEp = epObj;
     }
 
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
-    const dst = rows[y2][x2];
-    frame.dstPiece = dst;
-    xorRawPieceAt(sq1, src.type, src.side, src.power, src.canCastle);
+    xorEvalCodeAt(sq1, srcCode, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
-    if (dst !== null) {
-      xorRawPieceAt(sq2, dst.type, dst.side, dst.power, dst.canCastle);
+    if (dstCode !== 0) {
+      xorEvalCodeAt(sq2, dstCode, dstPower, dstCanCastle);
     } else {
       _hBuf[0] ^= EMPTY_HI[sq2];
       _hBuf[1] ^= EMPTY_LO[sq2];
     }
 
     let promoPending = false;
+    let nextCode = srcCode;
+    let nextPower = srcPower;
     if (promoType !== null) {
-      src.type = promoType === PieceType.ROOK ? PieceType.ROOK : PieceType.KNIGHT;
-      src.power = 0;
+      nextCode = srcSideBit | (promoType === PieceType.ROOK ? 3 : 2);
+      nextPower = 0;
     } else {
       promoPending = true;
     }
-    src.x = x2;
-    src.y = y2;
-    src.canCastle = false;
-    rows[y1][x1] = null;
-    rows[y2][x2] = src;
-    const codes = this._codes;
-    const powers = this._powers;
-    frame.srcOldCode = codes[sq1];
-    frame.dstOldCode = dst !== null ? codes[sq2] : 0;
-    frame.dstOldPower = dst !== null ? powers[sq2] : 0;
-    codes[sq2] = encodeEvalCode(src.type, src.side);
-    powers[sq2] = src.power;
+    frame.srcOldCode = srcCode;
+    frame.dstOldCode = dstCode;
+    frame.dstOldPower = dstCode !== 0 ? dstPower : 0;
+    frame.dstOldCanCastle = dstCode !== 0 ? dstCanCastle : false;
+    codes[sq2] = nextCode;
+    powers[sq2] = nextPower;
     codes[sq1] = 0;
     powers[sq1] = 0;
-    xorRawPieceAt(sq2, src.type, src.side, src.power, false);
+    castles[sq1] = 0;
+    castles[sq2] = 0;
+    if (!this._fastMode) {
+      const rows = this._rows;
+      frame.dstPiece = rows[y2][x2];
+      if (promoType !== null) {
+        src.type = promoType === PieceType.ROOK ? PieceType.ROOK : PieceType.KNIGHT;
+        src.power = 0;
+      }
+      src.x = x2;
+      src.y = y2;
+      src.canCastle = false;
+      rows[y1][x1] = null;
+      rows[y2][x2] = src;
+    }
+    xorEvalCodeAt(sq2, nextCode, nextPower, false);
     if (nextEp !== null) {
       xorEnPassant(nextEp);
     }
-    this._finishTurn(frame, src.side, nextEp, oldStatus, true, promoPending);
+    this._finishTurn(frame, srcSide, nextEp, oldStatus, true, promoPending);
   }
 
   _makePromotionAttack(frame, src, x1, y1, x2, y2, oldEp, oldStatus, predefinedOutcome, promoType) {
     if (oldEp !== null) {
       xorEnPassant(oldEp);
     }
-    const rows = this._rows;
-    const dst = rows[y2][x2];
-    frame.dstPiece = dst;
-    frame.dstOldPower = dst.power;
-    frame.dstOldCanCastle = dst.canCastle;
-    const attackerWins = resolveAttackerWins(src, dst, predefinedOutcome);
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
-
     const codes = this._codes;
     const powers = this._powers;
-    frame.srcOldCode = codes[sq1];
-    frame.dstOldCode = codes[sq2];
-    xorRawPieceAt(sq1, src.type, src.side, src.power, src.canCastle);
+    const castles = this._castles;
+    const srcCode = codes[sq1];
+    const dstCode = codes[sq2];
+    const srcPower = powers[sq1];
+    const dstPower = powers[sq2];
+    const srcCanCastle = castles[sq1] !== 0;
+    const dstCanCastle = castles[sq2] !== 0;
+    const srcSide = (srcCode & 8) === 0 ? Side.WHITE : Side.BLACK;
+    const srcSideBit = srcCode & 8;
+    frame.srcOldCode = srcCode;
+    frame.dstOldCode = dstCode;
+    frame.dstOldPower = dstPower;
+    frame.dstOldCanCastle = dstCanCastle;
+    const attackerWins = predefinedOutcome === EngineOutcome.ALWAYS_WIN
+      ? true
+      : (predefinedOutcome === EngineOutcome.ALWAYS_LOSE
+        ? false
+        : resolveAttackerWins(src, this._rows[y2][x2], predefinedOutcome));
+
+    xorEvalCodeAt(sq1, srcCode, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
-    xorRawPieceAt(sq2, dst.type, dst.side, dst.power, dst.canCastle);
-    rows[y1][x1] = null;
+    xorEvalCodeAt(sq2, dstCode, dstPower, dstCanCastle);
     codes[sq1] = 0;
     powers[sq1] = 0;
+    castles[sq1] = 0;
+    castles[sq2] = 0;
 
     let nextStatus = oldStatus;
     let promoPending = false;
-    if (attackerWins || dst.type === PieceType.PAWN) {
-      if (attackerWins && dst.type === PieceType.KING) {
-        nextStatus = src.side === Side.WHITE ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
+    if (attackerWins || (dstCode & 7) === 1) {
+      if (attackerWins && (dstCode & 7) === 4) {
+        nextStatus = srcSide === Side.WHITE ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
       }
+      let nextCode = srcCode;
+      let nextPower = srcPower;
       if (promoType !== null) {
-        src.type = promoType === PieceType.ROOK ? PieceType.ROOK : PieceType.KNIGHT;
-        src.power = 0;
+        nextCode = srcSideBit | (promoType === PieceType.ROOK ? 3 : 2);
+        nextPower = 0;
       } else {
         promoPending = true;
       }
-      src.x = x2;
-      src.y = y2;
-      src.canCastle = false;
-      rows[y2][x2] = src;
-      codes[sq2] = encodeEvalCode(src.type, src.side);
-      powers[sq2] = src.power;
-      xorRawPieceAt(sq2, src.type, src.side, src.power, false);
+      codes[sq2] = nextCode;
+      powers[sq2] = nextPower;
+      xorEvalCodeAt(sq2, nextCode, nextPower, false);
+      if (!this._fastMode) {
+        const rows = this._rows;
+        frame.dstPiece = rows[y2][x2];
+        if (promoType !== null) {
+          src.type = promoType === PieceType.ROOK ? PieceType.ROOK : PieceType.KNIGHT;
+          src.power = 0;
+        }
+        src.x = x2;
+        src.y = y2;
+        src.canCastle = false;
+        rows[y1][x1] = null;
+        rows[y2][x2] = src;
+      }
     } else {
-      dst.power -= 1;
-      dst.canCastle = false;
-      powers[sq2] = dst.power;
-      xorRawPieceAt(sq2, dst.type, dst.side, dst.power, false);
+      const newPower = dstPower - 1;
+      powers[sq2] = newPower;
+      xorEvalCodeAt(sq2, dstCode, newPower, false);
+      if (!this._fastMode) {
+        const rows = this._rows;
+        const dst = rows[y2][x2];
+        frame.dstPiece = dst;
+        rows[y1][x1] = null;
+        dst.power = newPower;
+        dst.canCastle = false;
+      }
     }
-    this._finishTurn(frame, src.side, null, nextStatus, true, promoPending);
+    this._finishTurn(frame, srcSide, null, nextStatus, true, promoPending);
   }
 
   makeMoveCoords(
@@ -1951,8 +2116,11 @@ export class MutableSearchBoard {
       return;
     }
     if (typeCode === MOVE_TYPE_CODE.ATTACK) {
-      const rows = this._rows;
-      const attackerWins = resolveAttackerWins(rows[y1][x1], rows[y2][x2], predefinedOutcome);
+      const attackerWins = predefinedOutcome === EngineOutcome.ALWAYS_WIN
+        ? true
+        : (predefinedOutcome === EngineOutcome.ALWAYS_LOSE
+          ? false
+          : resolveAttackerWins(this._rows[y1][x1], this._rows[y2][x2], predefinedOutcome));
       this.makeAttackMove(x1, y1, x2, y2, attackerWins);
       return;
     }
@@ -1977,11 +2145,16 @@ export class MutableSearchBoard {
     frame.y1 = y1;
     frame.x2 = x2;
     frame.y2 = y2;
-    const src = this._rows[y1][x1];
-    frame.srcPiece = src;
-    frame.srcOldType = src.type;
-    frame.srcOldPower = src.power;
-    frame.srcOldCanCastle = src.canCastle;
+    const fast = this._fastMode;
+    let src = null;
+    if (!fast) {
+      src = this._rows[y1][x1];
+      frame.srcPiece = src;
+      frame.srcOldType = src.type;
+    }
+    const sq1Init = y1 * BOARD_WIDTH + x1;
+    frame.srcOldPower = this._powers[sq1Init];
+    frame.srcOldCanCastle = this._castles[sq1Init] !== 0;
     frame.dstPiece = null;
     frame.auxPiece = null;
     _hBuf[0] = oldH1;
@@ -2029,70 +2202,91 @@ export class MutableSearchBoard {
     this._hasRepRisk = frame.hasRepRisk;
     this._isSearchRep = frame.isSearchRep;
 
-    const rows = this._rows;
     const codes = this._codes;
     const powers = this._powers;
+    const castles = this._castles;
     const x1 = frame.x1;
     const y1 = frame.y1;
     const x2 = frame.x2;
     const y2 = frame.y2;
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
-    const src = frame.srcPiece;
-    src.type = frame.srcOldType;
-    src.power = frame.srcOldPower;
-    src.x = x1;
-    src.y = y1;
-    src.canCastle = frame.srcOldCanCastle;
-    rows[y1][x1] = src;
+    const fast = this._fastMode;
     codes[sq1] = frame.srcOldCode;
     powers[sq1] = frame.srcOldPower;
+    castles[sq1] = frame.srcOldCanCastle ? 1 : 0;
+    if (!fast) {
+      const rows = this._rows;
+      const src = frame.srcPiece;
+      src.type = frame.srcOldType;
+      src.power = frame.srcOldPower;
+      src.x = x1;
+      src.y = y1;
+      src.canCastle = frame.srcOldCanCastle;
+      rows[y1][x1] = src;
+    }
 
     if (code === MOVE_TYPE_CODE.PROMOTION) {
-      rows[y2][x2] = frame.dstPiece;
       codes[sq2] = frame.dstOldCode;
       powers[sq2] = frame.dstOldPower;
+      castles[sq2] = frame.dstOldCanCastle ? 1 : 0;
+      if (!fast) {
+        this._rows[y2][x2] = frame.dstPiece;
+      }
       return;
     }
     if (code === MOVE_TYPE_CODE.CASTLE) {
-      const rook = frame.dstPiece;
       const sqR = frame.auxY1 * BOARD_WIDTH + frame.auxX1;
-      rows[frame.auxY1][frame.auxX1] = null;
       codes[sqR] = 0;
       powers[sqR] = 0;
-      rook.power = frame.dstOldPower;
-      rook.x = x2;
-      rook.y = y2;
-      rook.canCastle = frame.dstOldCanCastle;
-      rows[y2][x2] = rook;
+      castles[sqR] = 0;
       codes[sq2] = frame.dstOldCode;
       powers[sq2] = frame.dstOldPower;
+      castles[sq2] = frame.dstOldCanCastle ? 1 : 0;
+      if (!fast) {
+        const rows = this._rows;
+        const rook = frame.dstPiece;
+        rows[frame.auxY1][frame.auxX1] = null;
+        rook.power = frame.dstOldPower;
+        rook.x = x2;
+        rook.y = y2;
+        rook.canCastle = frame.dstOldCanCastle;
+        rows[y2][x2] = rook;
+      }
       return;
     }
     if (code === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
-      const ep = frame.auxPiece;
       const sqEp = frame.auxY1 * BOARD_WIDTH + frame.auxX1;
-      rows[y2][x2] = null;
       codes[sq2] = 0;
       powers[sq2] = 0;
-      ep.power = frame.auxOldPower;
-      ep.x = frame.auxX1;
-      ep.y = frame.auxY1;
-      ep.canCastle = frame.auxOldCanCastle;
-      rows[frame.auxY1][frame.auxX1] = ep;
+      castles[sq2] = 0;
       codes[sqEp] = frame.auxOldCode;
       powers[sqEp] = frame.auxOldPower;
+      castles[sqEp] = frame.auxOldCanCastle ? 1 : 0;
+      if (!fast) {
+        const rows = this._rows;
+        const ep = frame.auxPiece;
+        rows[y2][x2] = null;
+        ep.power = frame.auxOldPower;
+        ep.x = frame.auxX1;
+        ep.y = frame.auxY1;
+        ep.canCastle = frame.auxOldCanCastle;
+        rows[frame.auxY1][frame.auxX1] = ep;
+      }
       return;
     }
     // SACRIFICE, PROMOTION_ATTACK
-    const dst = frame.dstPiece;
-    dst.power = frame.dstOldPower;
-    dst.x = x2;
-    dst.y = y2;
-    dst.canCastle = frame.dstOldCanCastle;
-    rows[y2][x2] = dst;
     codes[sq2] = frame.dstOldCode;
     powers[sq2] = frame.dstOldPower;
+    castles[sq2] = frame.dstOldCanCastle ? 1 : 0;
+    if (!fast) {
+      const dst = frame.dstPiece;
+      dst.power = frame.dstOldPower;
+      dst.x = x2;
+      dst.y = y2;
+      dst.canCastle = frame.dstOldCanCastle;
+      this._rows[y2][x2] = dst;
+    }
   }
 
   unmakeMove() {
