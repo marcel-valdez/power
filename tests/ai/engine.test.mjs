@@ -95,7 +95,7 @@ const bruteForceReference = (board, playingSide, maxDepth) => {
     if (boards.length === 1) {
       return search(boards[0], curSide, depth).score;
     }
-    const isMax = playingSide === curSide;
+    const isMax = playingSide !== curSide;
     let best = search(boards[0], curSide, depth).score;
     for (let i = 1; i < boards.length; i++) {
       const cand = search(boards[i], curSide, depth).score;
@@ -629,7 +629,8 @@ addTest('Engine.computeMove: Star1 matches unpruned expectiminimax reference exa
       Math.abs(result.score - ref.score) <= 1e-9,
       true,
       `${name}: Star1 score ${result.score} !== ref score ${ref.score}`);
-    const chosenRefScore = ref.actionScores.get(JSON.stringify(result.action));
+    const baseAction = { src: result.action.src, dst: result.action.dst, type: result.action.type };
+    const chosenRefScore = ref.actionScores.get(JSON.stringify(baseAction));
     assert.equals(
       chosenRefScore !== undefined && Math.abs(chosenRefScore - ref.score) <= 1e-9,
       true,
@@ -938,4 +939,123 @@ addTest('Engine restores MutableSearchBoard cleanly after mid-search timeout', (
   utils.enableLogging();
   assert.equals(afterPrev.score, expected2.score);
   assert.deepEquals(afterPrev.action, expected2.action);
+});
+
+addTest('B44: promotion choice polarity picks best piece for MAX/MIN and propagates action.promotion', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+
+  // 1) MAX (WHITE) promotes at (0,1)->(0,0): ROOK (+5+...) strictly beats KNIGHT (+2.5+...).
+  const wPromoSq = empty8x5();
+  wPromoSq[0][4] = blkKing(4, 0, 0);
+  wPromoSq[7][4] = whtKing(4, 7, 0);
+  wPromoSq[1][0] = whtPawn(0, 1, 0);
+  const wPromoBoard = new Board({ squares: wPromoSq, sideToMove: Side.WHITE });
+  const wRookBoard = wPromoBoard.makeMove([0, 1], [0, 0]).setPromotion(PieceType.ROOK);
+  const wKnightBoard = wPromoBoard.makeMove([0, 1], [0, 0]).setPromotion(PieceType.KNIGHT);
+  const wRookScore = evaluate(wRookBoard, Side.WHITE);
+  const wKnightScore = evaluate(wKnightBoard, Side.WHITE);
+  assert.equals(wRookScore > wKnightScore + 2.0, true, `expected ROOK (${wRookScore}) > KNIGHT (${wKnightScore})`);
+
+  const wEngine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const wRes = wEngine.computeMove(wPromoBoard);
+  utils.enableLogging();
+  assert.equals(wRes.action.type, MoveType.PROMOTION);
+  assert.equals(wRes.action.promotion, PieceType.ROOK);
+  assert.equals(wRes.score, wRookScore, `expected MAX promo score=${wRookScore}, got ${wRes.score}`);
+
+  // 2) MIN (BLACK) promotes at (0,6)->(0,7): MIN must pick ROOK (lower WHITE score), not KNIGHT.
+  const bPromoSq = empty8x5();
+  bPromoSq[0][4] = blkKing(4, 0, 0);
+  bPromoSq[7][4] = whtKing(4, 7, 0);
+  bPromoSq[6][0] = blkPawn(0, 6, 0);
+  const bPromoBoard = new Board({ squares: bPromoSq, sideToMove: Side.BLACK });
+  const bRookScore = evaluate(bPromoBoard.makeMove([0, 6], [0, 7]).setPromotion(PieceType.ROOK), Side.WHITE);
+  const bKnightScore = evaluate(bPromoBoard.makeMove([0, 6], [0, 7]).setPromotion(PieceType.KNIGHT), Side.WHITE);
+  assert.equals(bRookScore < bKnightScore - 2.0, true, `expected ROOK (${bRookScore}) < KNIGHT (${bKnightScore})`);
+
+  const mEngine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const mRes = mEngine.computeMove(bPromoBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 0);
+  utils.enableLogging();
+  assert.equals(mRes.action.type, MoveType.PROMOTION);
+  assert.equals(mRes.action.promotion, PieceType.ROOK);
+  assert.equals(mRes.score, bRookScore, `expected MIN promo score=${bRookScore}, got ${mRes.score}`);
+
+  // 3) Non-mutable evalTwoChoices path (depth=1 with immutable Board) matches MAX/MIN polarity.
+  const nonMutW = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  const nonMutM = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const nmW = nonMutW.computeMove(wPromoBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  const nmM = nonMutM.computeMove(bPromoBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  utils.enableLogging();
+  assert.equals(nmW.action.promotion, PieceType.ROOK);
+  assert.equals(nmW.score, wRookScore);
+  assert.equals(nmM.action.promotion, PieceType.ROOK);
+  assert.equals(nmM.score, bRookScore);
+
+  // 4) Tactical KNIGHT promotion jumps over immobilized blkPawn(1,1,5) to snipe trapped blkKing(2,2,-4) -> propagates PieceType.KNIGHT.
+  const kPromoSq = empty8x5();
+  kPromoSq[1][0] = whtPawn(0, 1, 0);
+  kPromoSq[1][1] = blkPawn(1, 1, 5); // stepping stone (0,0)->(2,2); blocked forward by blkPawn(1,2)
+  kPromoSq[2][2] = blkKing(2, 2, -4);
+  kPromoSq[2][1] = blkPawn(1, 2, 5);
+  kPromoSq[1][2] = blkPawn(2, 1, 5);
+  kPromoSq[1][3] = blkPawn(3, 1, 5);
+  kPromoSq[2][3] = blkPawn(3, 2, 5);
+  kPromoSq[3][1] = blkPawn(1, 3, 5);
+  kPromoSq[3][2] = blkPawn(2, 3, 5);
+  kPromoSq[3][3] = blkPawn(3, 3, 5);
+  kPromoSq[7][4] = whtKing(4, 7, 0);
+  const kPromoBoard = new Board({ squares: kPromoSq, sideToMove: Side.WHITE });
+  const kEngine = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const kRes = kEngine.computeMove(kPromoBoard);
+  utils.enableLogging();
+  assert.equals(kRes.action.type, MoveType.PROMOTION);
+  assert.deepEquals(kRes.action.src, [0, 1]);
+  assert.deepEquals(kRes.action.dst, [0, 0]);
+  assert.equals(kRes.action.promotion, PieceType.KNIGHT, `expected KNIGHT tactic promo, got ${JSON.stringify(kRes)}`);
+
+  // 5) Repeat computeMove on warm TT must not drop action.promotion (root TT hit bypass for promotions).
+  utils.disableLogging();
+  const kResRepeat = kEngine.computeMove(kPromoBoard);
+  const kResNested = kEngine.computeMove(kPromoBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(kResRepeat.action.type, MoveType.PROMOTION);
+  assert.equals(kResRepeat.action.promotion, PieceType.KNIGHT, `repeat TT hit dropped promotion: ${JSON.stringify(kResRepeat)}`);
+  assert.equals(kResNested.action.type, MoveType.PROMOTION);
+  assert.equals(kResNested.action.promotion, PieceType.KNIGHT, `nested TT hit dropped promotion: ${JSON.stringify(kResNested)}`);
+
+  // 6) Root PROMOTION_ATTACK (winFirst=true and winFirst=false) propagates KNIGHT tactic promotion cleanly.
+  const paSq = empty8x5();
+  paSq[1][0] = whtPawn(0, 1, 0);
+  paSq[0][1] = blkPawn(1, 0, -2); // weak target -> winFirst=true (75%+)
+  paSq[1][2] = blkPawn(2, 1, 5); // stepping stone (1,0)->(3,2)
+  paSq[2][3] = blkKing(3, 2, -4);
+  paSq[1][3] = blkPawn(3, 1, 5);
+  paSq[2][2] = blkPawn(2, 2, 5);
+  paSq[2][4] = blkPawn(4, 2, 5);
+  paSq[3][2] = blkPawn(2, 3, 5);
+  paSq[3][3] = blkPawn(3, 3, 5);
+  paSq[3][4] = blkPawn(4, 3, 5);
+  paSq[1][4] = blkPawn(4, 1, 5);
+  paSq[7][0] = whtKing(0, 7, 0);
+  const paBoardWinFirst = new Board({ squares: paSq, sideToMove: Side.WHITE });
+  const paEngine1 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const paRes1 = paEngine1.computeMove(paBoardWinFirst);
+  utils.enableLogging();
+  assert.equals(paRes1.action.type, MoveType.PROMOTION_ATTACK);
+  assert.equals(paRes1.action.promotion, PieceType.KNIGHT, `winFirst PROMOTION_ATTACK promo: ${JSON.stringify(paRes1)}`);
+
+  // Underdog target (power=1 vs 0 -> odds=0.25 -> winFirst=false) still propagates KNIGHT.
+  paSq[0][1] = blkPawn(1, 0, 1);
+  const paBoardLoseFirst = new Board({ squares: paSq, sideToMove: Side.WHITE });
+  const paEngine2 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const paRes2 = paEngine2.computeMove(paBoardLoseFirst);
+  utils.enableLogging();
+  assert.equals(paRes2.action.type, MoveType.PROMOTION_ATTACK);
+  assert.equals(paRes2.action.promotion, PieceType.KNIGHT, `loseFirst PROMOTION_ATTACK promo: ${JSON.stringify(paRes2)}`);
 });
