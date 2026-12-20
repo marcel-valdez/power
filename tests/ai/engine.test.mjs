@@ -10,7 +10,9 @@ import {
   Engine,
   drawContemptScore,
   computeBoardBounds,
-  isPackedMoveLegalMutable
+  isPackedMoveLegalMutable,
+  isQuietPackedMove,
+  recordKillerMove
 } from '../../ai/engine.mjs';
 import {
   TT_BOUND,
@@ -1738,5 +1740,213 @@ addTest('B60 staged ttMove-first: exact d2 parity vs bruteForceReference across 
       true,
       `${id}: got ${res.score}, ref ${ref.score}`
     );
+  }
+});
+
+addTest('B63 killer slots: quiet-only recording, 2-slot shift, dedup, depth bounds, and reset per search', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const mMove1 = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5);
+  const mCastle = pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 0, 7);
+  const mSac = pack(MOVE_TYPE_CODE.SACRIFICE, 1, 5, 1, 4);
+  const mAtk = pack(MOVE_TYPE_CODE.ATTACK, 1, 5, 1, 4);
+  const mEp = pack(MOVE_TYPE_CODE.EN_PASSANT_ATTACK, 1, 3, 2, 2);
+  const mPromo = pack(MOVE_TYPE_CODE.PROMOTION, 1, 1, 1, 0);
+  const mPromoAtk = pack(MOVE_TYPE_CODE.PROMOTION_ATTACK, 1, 1, 2, 0);
+
+  // Quiet move type classification
+  assert.equals(isQuietPackedMove(mMove1), true, 'MOVE is quiet');
+  assert.equals(isQuietPackedMove(mCastle), true, 'CASTLE is quiet');
+  assert.equals(isQuietPackedMove(mSac), true, 'SACRIFICE is quiet');
+  assert.equals(isQuietPackedMove(mAtk), false, 'ATTACK is not quiet');
+  assert.equals(isQuietPackedMove(mEp), false, 'EN_PASSANT_ATTACK is not quiet');
+  assert.equals(isQuietPackedMove(mPromo), false, 'PROMOTION is not quiet');
+  assert.equals(isQuietPackedMove(mPromoAtk), false, 'PROMOTION_ATTACK is not quiet');
+  assert.equals(isQuietPackedMove(NO_PACKED_MOVE), false, 'NO_PACKED_MOVE is not quiet');
+
+  const k1 = new Int32Array(64).fill(NO_PACKED_MOVE);
+  const k2 = new Int32Array(64).fill(NO_PACKED_MOVE);
+
+  // Depth bounds: depth <= 0 and depth >= 64 must be ignored
+  recordKillerMove(k1, k2, 0, mMove1);
+  assert.equals(k1[0], NO_PACKED_MOVE, 'depth 0 ignored');
+  recordKillerMove(k1, k2, -1, mMove1);
+  recordKillerMove(k1, k2, 64, mMove1);
+
+  // Tacticals must be ignored
+  for (const tac of [mAtk, mEp, mPromo, mPromoAtk]) {
+    recordKillerMove(k1, k2, 2, tac);
+  }
+  assert.equals(k1[2], NO_PACKED_MOVE, 'tacticals must not populate k1');
+  assert.equals(k2[2], NO_PACKED_MOVE, 'tacticals must not populate k2');
+
+  // Quiet recording & 2-slot shifting
+  recordKillerMove(k1, k2, 2, mMove1);
+  assert.equals(k1[2], mMove1, 'first quiet -> k1');
+  assert.equals(k2[2], NO_PACKED_MOVE, 'k2 remains empty');
+
+  // Recording duplicate of k1 must NOT wipe k2
+  recordKillerMove(k1, k2, 2, mCastle);
+  assert.equals(k1[2], mCastle, 'second quiet -> k1');
+  assert.equals(k2[2], mMove1, 'previous k1 shifted -> k2');
+  recordKillerMove(k1, k2, 2, mCastle);
+  assert.equals(k1[2], mCastle, 'duplicate k1 keeps k1');
+  assert.equals(k2[2], mMove1, 'duplicate k1 preserves k2');
+
+  // Distinct k2 cutoff promotes k2 to k1 and demotes k1 to k2
+  recordKillerMove(k1, k2, 2, mMove1);
+  assert.equals(k1[2], mMove1, 'k2 promoted to k1');
+  assert.equals(k2[2], mCastle, 'old k1 demoted to k2');
+
+  // Third distinct quiet move (SACRIFICE) shifts out oldest
+  recordKillerMove(k1, k2, 2, mSac);
+  assert.equals(k1[2], mSac, 'SACRIFICE -> k1');
+  assert.equals(k2[2], mMove1, 'previous k1 -> k2');
+
+  // Root computeMove resets killer tables before searching (sentinel check with depth 0)
+  const engine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  engine._killer1[3] = mMove1;
+  engine._killer2[3] = mCastle;
+  const board = Board.fromJson(PERF_POSITIONS[0].boardJson);
+  utils.disableLogging();
+  engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(engine._killer1[3], NO_PACKED_MOVE, 'root computeMove resets _killer1');
+  assert.equals(engine._killer2[3], NO_PACKED_MOVE, 'root computeMove resets _killer2');
+});
+
+addTest('B63 staged killers: cutoff skips movegen, rejects illegal killers, deduplicates, and updates bestMove', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const toMut = (board) => {
+    const mb = new MutableSearchBoard();
+    mb._fastMode = true;
+    assert.equals(mb.loadFromBoard(board), true);
+    return mb;
+  };
+
+  // White plays depth=1 root (isRoot=true); Black replies at depth=2 (!isRoot, depth>0).
+  const board = mkBoard([
+    whtKing(2, 7, 0), whtRook(0, 6, 0), whtPawn(2, 6, 0), whtPawn(4, 6, 0),
+    blkKing(2, 0, 0), blkRook(4, 1, 0), blkPawn(1, 2, 0)
+  ]);
+  const mb = toMut(board);
+  const blackQuiet1 = pack(MOVE_TYPE_CODE.MOVE, 4, 1, 4, 2);
+  const blackQuiet2 = pack(MOVE_TYPE_CODE.MOVE, 1, 2, 1, 3);
+  const illegalKiller = pack(MOVE_TYPE_CODE.CASTLE, 4, 1, 2, 1);
+  const childAfterW = board.makeMove([0, 6], [0, 5]);
+  const childMb = toMut(childAfterW);
+  assert.equals(isPackedMoveLegalMutable(childMb, blackQuiet1, Side.BLACK), true);
+  assert.equals(isPackedMoveLegalMutable(childMb, blackQuiet2, Side.BLACK), true);
+  assert.equals(isPackedMoveLegalMutable(childMb, illegalKiller, Side.BLACK), false);
+
+  // 1. Staged killer cutoff at depth=2 (!isRoot) skips movegen (engine.killerCutoffs > 0)
+  {
+    const e = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e._killer1[2] = blackQuiet1;
+    e._killer2[2] = blackQuiet2;
+    e.killerCutoffs = 0;
+    utils.disableLogging();
+    // High alpha forces immediate MIN alpha cutoff at depth=2 once a legal quiet killer is searched.
+    const res = e.computeMove(mb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(e.killerCutoffs > 0, true, `expected staged killer cutoff > 0, got ${e.killerCutoffs}`);
+    assert.equals(res.bound, TT_BOUND.UPPER);
+  }
+
+  // 2. Illegal killer in _killer1[2] is rejected safely; valid _killer2[2] still cuts off
+  {
+    const e = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e._killer1[2] = illegalKiller;
+    e._killer2[2] = blackQuiet1;
+    e.killerCutoffs = 0;
+    utils.disableLogging();
+    const res = e.computeMove(mb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(e.killerCutoffs > 0, true, 'valid _killer2 must cut off after rejecting illegal _killer1');
+    assert.equals(res.bound, TT_BOUND.UPPER);
+  }
+
+  // 3. Deduplication against preferred (ttMove) and each other: exact parity with bruteForceReference
+  {
+    const ref = bruteForceReference(board, Side.WHITE, 1);
+    const e = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e.blackCache.set(computeBoardHash(childAfterW), {
+      score: 500, // loose UPPER bound: does not cut off, only seeds preferred move
+      action: { src: [4, 1], dst: [4, 2], type: MoveType.MOVE },
+      remainingDepth: 0,
+      bound: TT_BOUND.UPPER
+    });
+    e._killer1[2] = blackQuiet1; // duplicate of preferred
+    e._killer2[2] = blackQuiet1; // duplicate of k1
+    utils.disableLogging();
+    const res = e.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(Math.abs(res.score - ref.score) < 1e-9, true, `dedup score got ${res.score}, ref ${ref.score}`);
+    assert.equals(isLegalAction(board, Side.WHITE, res.action), true, 'dedup action legal');
+  }
+
+  // 4. Non-cutoff bestMove update at depth=2 when killer improves beta without cutting off
+  {
+    const ref2 = bruteForceReference(board, Side.WHITE, 1);
+    const e2 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e2._killer1[2] = blackQuiet1;
+    e2._killer2[2] = blackQuiet2;
+    e2.killerCutoffs = 0;
+    utils.disableLogging();
+    const res2 = e2.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(Math.abs(res2.score - ref2.score) < 1e-9, true, `non-cutoff got ${res2.score}, ref ${ref2.score}`);
+    assert.equals(isLegalAction(board, Side.WHITE, res2.action), true);
+    const ttChild = e2.blackCache.get(computeBoardHash(childAfterW));
+    assert.equals(ttChild !== null && isLegalAction(childAfterW, Side.BLACK, ttChild.action), true, 'child TT action valid');
+  }
+
+  // 5. MAX-side staged killer cutoff at depth=2 (playingSide=BLACK, White moves at depth=1 -> Black MAX at depth=2)
+  {
+    const e = new Engine({ maxDepth: 2, playingSide: Side.BLACK, timeLimitMillis: 30000 });
+    e._killer1[2] = blackQuiet1;
+    e.killerCutoffs = 0;
+    utils.disableLogging();
+    // For MAX Black at depth=2, very low beta (-400) forces immediate beta cutoff.
+    const res = e.computeMove(mb, { alpha: -500, beta: -400, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(e.killerCutoffs > 0, true, `MAX-side expected killer cutoff > 0, got ${e.killerCutoffs}`);
+    assert.equals(res.bound, TT_BOUND.LOWER);
+  }
+});
+
+addTest('B63 staged killers: exact d2 parity vs bruteForceReference across representative PERF_POSITIONS', () => {
+  const sampleIds = [
+    'pos-03-midgame-en-passant',
+    'pos-05-midgame-rook-open-file-castle',
+    'pos-07-tactical-black-king-threat',
+    'pos-09-promotion-race',
+    'pos-12-endgame-5-pieces'
+  ];
+  for (const id of sampleIds) {
+    const pos = PERF_POSITIONS.find((p) => p.id === id);
+    const board = Board.fromJson(pos.boardJson);
+    for (const side of [Side.WHITE, Side.BLACK]) {
+      const engine = new Engine({ maxDepth: 2, playingSide: side, timeLimitMillis: 30000 });
+      utils.disableLogging();
+      const res = engine.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: side });
+      utils.enableLogging();
+      assert.equals(isLegalAction(board, side, res.action), true, `${id} ${side} legal`);
+      const ref = bruteForceReference(board, side, 2);
+      assert.equals(
+        Math.abs(res.score - ref.score) < 1e-9,
+        true,
+        `${id} ${side}: got ${res.score}, ref ${ref.score}`
+      );
+    }
   }
 });
