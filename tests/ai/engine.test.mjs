@@ -12,6 +12,7 @@ import {
   computeBoardBounds,
   isPackedMoveLegalMutable,
   isQuietPackedMove,
+  isDeterministicMoveTypeCode,
   recordKillerMove
 } from '../../ai/engine.mjs';
 import {
@@ -19,8 +20,8 @@ import {
   MOVE_TYPE_CODE,
   NO_PACKED_MOVE
 } from '../../ai/transpositionTable.mjs';
-import {genActions, genPackedActionsMutable, evaluate} from '../../ai/eval.mjs';
-import {computeBoardHash} from '../../ai/boardHash.mjs';
+import {genActions, genPackedActionsMutable, evaluate, evaluateMutable} from '../../ai/eval.mjs';
+import {computeBoardHash, SIDE_TO_MOVE_HI, SIDE_TO_MOVE_LO} from '../../ai/boardHash.mjs';
 import {fromBoard, MutableSearchBoard} from '../../ai/searchBoard.mjs';
 import {PERF_POSITIONS} from './arena/perfPositions.mjs';
 import {
@@ -118,14 +119,19 @@ const bruteForceReference = (board, playingSide, maxDepth) => {
     return best;
   };
 
+  const evalMb = new MutableSearchBoard();
+  const evalLeaf = (b) => (b.gameStatus === GameStatus.IN_PROGRESS && evalMb.loadFromBoard(b)
+    ? evaluateMutable(evalMb, playingSide)
+    : evaluate(b, playingSide));
+
   const actionScores = new Map();
   const search = (b, curSide, depth) => {
     if (b.gameStatus !== GameStatus.IN_PROGRESS || depth > depthLimit) {
-      return { score: evaluate(b, playingSide), action: null };
+      return { score: evalLeaf(b), action: null };
     }
     const actions = genActions(b, curSide);
     if (actions.length === 0) {
-      return { score: evaluate(b, playingSide), action: null };
+      return { score: evalLeaf(b), action: null };
     }
     const isMax = curSide === playingSide;
     let bestScore = isMax ? -Infinity : Infinity;
@@ -1925,6 +1931,426 @@ addTest('B63 staged killers: cutoff skips movegen, rejects illegal killers, dedu
 });
 
 addTest('B63 staged killers: exact d2 parity vs bruteForceReference across representative PERF_POSITIONS', () => {
+  const sampleIds = [
+    'pos-03-midgame-en-passant',
+    'pos-05-midgame-rook-open-file-castle',
+    'pos-07-tactical-black-king-threat',
+    'pos-09-promotion-race',
+    'pos-12-endgame-5-pieces'
+  ];
+  for (const id of sampleIds) {
+    const pos = PERF_POSITIONS.find((p) => p.id === id);
+    const board = Board.fromJson(pos.boardJson);
+    for (const side of [Side.WHITE, Side.BLACK]) {
+      const engine = new Engine({ maxDepth: 2, playingSide: side, timeLimitMillis: 30000 });
+      utils.disableLogging();
+      const res = engine.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: side });
+      utils.enableLogging();
+      assert.equals(isLegalAction(board, side, res.action), true, `${id} ${side} legal`);
+      const ref = bruteForceReference(board, side, 2);
+      assert.equals(
+        Math.abs(res.score - ref.score) < 1e-9,
+        true,
+        `${id} ${side}: got ${res.score}, ref ${ref.score}`
+      );
+    }
+  }
+});
+
+addTest('B70 evalCache AoS: 512 KiB interleaved layout, exact hit including score === 0, NaN sentinel', () => {
+  const EVAL_CACHE_SIZE = 32768;
+  const EVAL_CACHE_MASK = EVAL_CACHE_SIZE - 1;
+  const engine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+
+  // Verify single shared 512 KiB ArrayBuffer with Uint32 keys and Float64 values.
+  assert.equals(engine._evalKeys instanceof Uint32Array, true);
+  assert.equals(engine._evalVals instanceof Float64Array, true);
+  assert.equals(engine._evalKeys.buffer === engine._evalVals.buffer, true);
+  assert.equals(engine._evalKeys.buffer.byteLength, EVAL_CACHE_SIZE * 16);
+  assert.equals(engine._evalKeys.buffer.byteLength, 524288);
+
+  // Fresh cache must be initialized with NaN sentinels in Float64 view.
+  assert.equals(Number.isNaN(engine._evalVals[1]), true);
+  assert.equals(Number.isNaN(engine._evalVals[(EVAL_CACHE_SIZE - 1) * 2 + 1]), true);
+
+  // Standard starting position is exactly symmetric -> evaluateMutable === 0.
+  const startBoard = new Board();
+  const mb = new MutableSearchBoard();
+  assert.equals(mb.loadFromBoard(startBoard), true);
+  const expectedScore = evaluateMutable(mb, Side.WHITE);
+  assert.equals(expectedScore, 0, 'Expected symmetric start position eval === 0');
+
+  const eh1 = mb._h1 >>> 0;
+  const eh2 = mb._h2 >>> 0;
+  const eIdx = (eh1 ^ eh2) & EVAL_CACHE_MASK;
+  const kOff = eIdx << 2;
+  const vOff = (eIdx << 1) + 1;
+
+  // Even if keys happen to equal (eh1, eh2) while value is NaN, must NOT hit.
+  engine._evalKeys[kOff] = eh1;
+  engine._evalKeys[kOff + 1] = eh2;
+  engine._evalVals[vOff] = NaN;
+  utils.disableLogging();
+  const r1 = engine.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(r1.score, 0);
+  assert.equals(engine.evalCacheHits, 0, 'NaN sentinel must prevent false hit even when keys match');
+  assert.equals(engine._evalKeys[kOff], eh1);
+  assert.equals(engine._evalKeys[kOff + 1], eh2);
+  assert.equals(engine._evalVals[vOff], 0);
+  assert.equals(Number.isNaN(engine._evalVals[vOff]), false);
+
+  // Second probe with identical (board, WHITE) must hit and return exact 0 (not confused with NaN).
+  utils.disableLogging();
+  const r2 = engine.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(r2.score, 0);
+  assert.equals(engine.evalCacheHits, 1, 'score === 0 must produce an exact evalCache hit');
+});
+
+addTest('B70 evalCache AoS: WHITE vs BLACK on same position hash to distinct keys and never cross-hit', () => {
+  const EVAL_CACHE_SIZE = 32768;
+  const EVAL_CACHE_MASK = EVAL_CACHE_SIZE - 1;
+  const engine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const sq = empty8x5();
+  sq[0][2] = blkKing(2, 0, 0);
+  sq[2][2] = whtRook(2, 2, 0);
+  sq[1][1] = whtPawn(1, 1, 0);
+  sq[7][4] = whtKing(4, 7, 0);
+  const baseBoard = new Board({ squares: sq, sideToMove: Side.WHITE });
+  const mbWhite = new MutableSearchBoard();
+  assert.equals(mbWhite.loadFromBoard(baseBoard), true);
+  assert.equals(mbWhite._stmBit, 0);
+
+  const blackBoard = new Board({ squares: sq, sideToMove: Side.BLACK });
+  const mbBlack = new MutableSearchBoard();
+  assert.equals(mbBlack.loadFromBoard(blackBoard), true);
+  assert.equals(mbBlack._stmBit, 1);
+
+  // Underlying board-only Zobrist hashes match for WHITE and BLACK.
+  assert.equals(mbWhite._h1 >>> 0, mbBlack._h1 >>> 0);
+  assert.equals(mbWhite._h2 >>> 0, mbBlack._h2 >>> 0);
+
+  const eh1W = mbWhite._h1 >>> 0;
+  const eh2W = mbWhite._h2 >>> 0;
+  const eh1B = (mbBlack._h1 ^ SIDE_TO_MOVE_HI[1]) >>> 0;
+  const eh2B = (mbBlack._h2 ^ SIDE_TO_MOVE_LO[1]) >>> 0;
+  assert.equals(eh1W !== eh1B || eh2W !== eh2B, true, 'WHITE and BLACK evalCache keys must differ');
+
+  const eIdxW = (eh1W ^ eh2W) & EVAL_CACHE_MASK;
+  const eIdxB = (eh1B ^ eh2B) & EVAL_CACHE_MASK;
+  const kOffW = eIdxW << 2;
+  const vOffW = (eIdxW << 1) + 1;
+  const kOffB = eIdxB << 2;
+  const vOffB = (eIdxB << 1) + 1;
+
+  // Populate WHITE slot, then poison its stored value to detect any cross-hit.
+  utils.disableLogging();
+  const rw1 = engine.computeMove(mbWhite, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(engine._evalKeys[kOffW], eh1W);
+  assert.equals(engine._evalKeys[kOffW + 1], eh2W);
+  assert.equals(engine._evalVals[vOffW], rw1.score);
+  engine._evalVals[vOffW] = 123.45;
+
+  // Probing BLACK must miss, NOT return WHITE's poisoned 123.45, and store under (eh1B, eh2B).
+  const expectedBlack = evaluateMutable(mbBlack, Side.WHITE);
+  utils.disableLogging();
+  const rb1 = engine.computeMove(mbBlack, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  utils.enableLogging();
+  assert.equals(engine.evalCacheHits, 0, 'BLACK must not cross-hit WHITE entry');
+  assert.equals(rb1.score, expectedBlack);
+  assert.notEquals(rb1.score, 123.45);
+  assert.equals(engine._evalKeys[kOffB], eh1B);
+  assert.equals(engine._evalKeys[kOffB + 1], eh2B);
+  assert.equals(engine._evalVals[vOffB], expectedBlack);
+
+  // Even if BLACK's index slot holds WHITE's exact key/value, BLACK must still miss (no cross-hit).
+  engine._evalKeys[kOffB] = eh1W;
+  engine._evalKeys[kOffB + 1] = eh2W;
+  engine._evalVals[vOffB] = 123.45;
+  utils.disableLogging();
+  const rb2 = engine.computeMove(mbBlack, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  utils.enableLogging();
+  assert.equals(engine.evalCacheHits, 0, 'BLACK must not cross-hit WHITE key even on slot collision');
+  assert.equals(rb2.score, expectedBlack);
+
+  // Re-probe BLACK (now cached) -> hit; re-probe WHITE -> hits poisoned 123.45.
+  utils.disableLogging();
+  const rb3 = engine.computeMove(mbBlack, { alpha: -Infinity, beta: Infinity, curSide: Side.BLACK }, 1);
+  utils.enableLogging();
+  assert.equals(engine.evalCacheHits, 1);
+  assert.equals(rb3.score, expectedBlack);
+
+  if (eIdxW !== eIdxB) {
+    utils.disableLogging();
+    const rw2 = engine.computeMove(mbWhite, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(engine.evalCacheHits, 2);
+    assert.equals(rw2.score, 123.45);
+  }
+});
+
+addTest('B70 resetCache: fills Float64Array view with NaN sentinel and clears hits', () => {
+  const EVAL_CACHE_SIZE = 32768;
+  const EVAL_CACHE_MASK = EVAL_CACHE_SIZE - 1;
+  const engine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  const board = new Board();
+  const mb = new MutableSearchBoard();
+  assert.equals(mb.loadFromBoard(board), true);
+
+  const eh1 = mb._h1 >>> 0;
+  const eh2 = mb._h2 >>> 0;
+  const eIdx = (eh1 ^ eh2) & EVAL_CACHE_MASK;
+  const vOff = (eIdx << 1) + 1;
+
+  utils.disableLogging();
+  engine.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  engine.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(engine.evalCacheHits, 1);
+  assert.equals(Number.isNaN(engine._evalVals[vOff]), false);
+  engine.cacheHits = 5;
+  engine.killerCutoffs = 3;
+
+  engine._resetCache();
+
+  assert.equals(engine.cacheHits, 0);
+  assert.equals(engine.evalCacheHits, 0);
+  assert.equals(engine.killerCutoffs, 0);
+  for (let i = 0; i < EVAL_CACHE_SIZE; i++) {
+    if (!Number.isNaN(engine._evalVals[(i << 1) + 1])) {
+      assert.equals(true, false, `slot ${i} Float64 sentinel was not NaN after resetCache`);
+    }
+  }
+
+  // Also ensure zeroed key (0, 0) cannot produce a false hit after resetCache.
+  engine._evalKeys[0] = 0;
+  engine._evalKeys[1] = 0;
+  assert.equals(Number.isNaN(engine._evalVals[1]), true);
+
+  // Re-probing original board must miss after resetCache.
+  utils.disableLogging();
+  const afterReset = engine.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(afterReset.score, 0);
+  assert.equals(engine.evalCacheHits, 0, 'evalCache must miss immediately after resetCache');
+});
+
+addTest('B70 isDet bitmask: ((0x53 >>> tc) & 1) !== 0 matches deterministic move type codes', () => {
+  assert.equals(MOVE_TYPE_CODE.MOVE, 0);
+  assert.equals(MOVE_TYPE_CODE.CASTLE, 1);
+  assert.equals(MOVE_TYPE_CODE.ATTACK, 2);
+  assert.equals(MOVE_TYPE_CODE.EN_PASSANT_ATTACK, 3);
+  assert.equals(MOVE_TYPE_CODE.PROMOTION, 4);
+  assert.equals(MOVE_TYPE_CODE.PROMOTION_ATTACK, 5);
+  assert.equals(MOVE_TYPE_CODE.SACRIFICE, 6);
+
+  assert.equals(isDeterministicMoveTypeCode(MOVE_TYPE_CODE.MOVE), true);
+  assert.equals(isDeterministicMoveTypeCode(MOVE_TYPE_CODE.CASTLE), true);
+  assert.equals(isDeterministicMoveTypeCode(MOVE_TYPE_CODE.PROMOTION), true);
+  assert.equals(isDeterministicMoveTypeCode(MOVE_TYPE_CODE.SACRIFICE), true);
+  assert.equals(isDeterministicMoveTypeCode(MOVE_TYPE_CODE.ATTACK), false);
+  assert.equals(isDeterministicMoveTypeCode(MOVE_TYPE_CODE.EN_PASSANT_ATTACK), false);
+  assert.equals(isDeterministicMoveTypeCode(MOVE_TYPE_CODE.PROMOTION_ATTACK), false);
+
+  for (let tc = 0; tc < 16; tc++) {
+    const expected = tc === MOVE_TYPE_CODE.MOVE ||
+      tc === MOVE_TYPE_CODE.CASTLE ||
+      tc === MOVE_TYPE_CODE.PROMOTION ||
+      tc === MOVE_TYPE_CODE.SACRIFICE;
+    const mask = ((0x53 >>> tc) & 1) !== 0;
+    assert.equals(mask, expected, `bitmask mismatch for tc=${tc}`);
+    assert.equals(isDeterministicMoveTypeCode(tc), expected, `helper mismatch for tc=${tc}`);
+  }
+});
+
+addTest('B73 follow-up table: _followUpMoves Int32Array(1600) reset at root computeMove and resetCache', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const mMove = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5);
+  const engine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+
+  assert.equals(engine._followUpMoves instanceof Int32Array, true, '_followUpMoves is Int32Array');
+  assert.equals(engine._followUpMoves.length, 1600, '_followUpMoves length is 1600');
+  assert.equals(engine._moveStack instanceof Int32Array, true, '_moveStack is Int32Array');
+  assert.equals(engine._moveStack.length, 64, '_moveStack length is 64');
+  assert.equals(typeof engine.resetCache, 'function', 'resetCache exposed');
+
+  // 1. Root computeMove resets _followUpMoves, _moveStack, and followUpCutoffs
+  engine._followUpMoves[123] = mMove;
+  engine._followUpMoves[1599] = mMove;
+  engine._moveStack[0] = 42;
+  engine._moveStack[5] = 77;
+  engine.followUpCutoffs = 9;
+  const board = Board.fromJson(PERF_POSITIONS[0].boardJson);
+  utils.disableLogging();
+  engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(engine._followUpMoves[123], 0, 'root computeMove resets _followUpMoves[123]');
+  assert.equals(engine._followUpMoves[1599], 0, 'root computeMove resets _followUpMoves[1599]');
+  assert.equals(engine._moveStack[0], -1, 'root computeMove resets _moveStack[0]');
+  assert.equals(engine._moveStack[5], -1, 'root computeMove resets _moveStack[5]');
+  assert.equals(engine.followUpCutoffs, 0, 'root computeMove resets followUpCutoffs');
+
+  // 2. resetCache resets _followUpMoves, _moveStack, and followUpCutoffs
+  engine._followUpMoves[456] = mMove;
+  engine._moveStack[2] = 88;
+  engine.followUpCutoffs = 7;
+  engine.resetCache();
+  assert.equals(engine._followUpMoves[456], 0, 'resetCache resets _followUpMoves');
+  assert.equals(engine._moveStack[2], -1, 'resetCache resets _moveStack');
+  assert.equals(engine.followUpCutoffs, 0, 'resetCache resets followUpCutoffs');
+});
+
+addTest('B73 staged follow-up: records quiet cutoff, skips movegen, rejects illegal, deduplicates against preferred/cm/k1/k2/moves', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const moveKey = (x1, y1, x2, y2) => (y1 * 5 + x1) * 40 + (y2 * 5 + x2);
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const toMut = (board) => {
+    const mb = new MutableSearchBoard();
+    mb._fastMode = true;
+    assert.equals(mb.loadFromBoard(board), true);
+    return mb;
+  };
+
+  // White plays depth=1 root (isRoot=true); Black replies at depth=2 (!isRoot, depth>=2).
+  // Grandparent White move key lives in _moveStack[0].
+  const board = mkBoard([
+    whtKing(2, 7, 0), whtRook(0, 6, 0), whtPawn(2, 6, 0), whtPawn(4, 6, 0),
+    blkKing(2, 0, 0), blkRook(4, 1, 0), blkPawn(1, 2, 0)
+  ]);
+  const mb = toMut(board);
+  const prevOwnKey = moveKey(2, 7, 1, 7); // hypothetical depth-0 Black move key
+  const blackQuiet1 = pack(MOVE_TYPE_CODE.MOVE, 4, 1, 4, 2);
+  const blackQuiet2 = pack(MOVE_TYPE_CODE.MOVE, 1, 2, 1, 3);
+  const illegalFu = pack(MOVE_TYPE_CODE.CASTLE, 4, 1, 2, 1);
+  const childAfterW = board.makeMove([0, 6], [0, 5]);
+  const childMb = toMut(childAfterW);
+  assert.equals(isPackedMoveLegalMutable(childMb, blackQuiet1, Side.BLACK), true);
+  assert.equals(isPackedMoveLegalMutable(childMb, blackQuiet2, Side.BLACK), true);
+  assert.equals(isPackedMoveLegalMutable(childMb, illegalFu, Side.BLACK), false);
+
+  // 1. Staged follow-up cutoff at depth=2 skips movegen (MIN side, playingSide=WHITE)
+  {
+    const e = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e._moveStack[0] = prevOwnKey;
+    e._followUpMoves[prevOwnKey] = blackQuiet1;
+    e.followUpCutoffs = 0;
+    utils.disableLogging();
+    // High alpha forces immediate MIN alpha cutoff at depth=2 once staged followUp is searched.
+    const res = e.computeMove(mb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(e.followUpCutoffs > 0, true, `expected staged followUp cutoff > 0, got ${e.followUpCutoffs}`);
+    assert.equals(res.bound, TT_BOUND.UPPER);
+  }
+
+  // 2. MAX-side staged follow-up cutoff at depth=2 (playingSide=BLACK)
+  {
+    const e = new Engine({ maxDepth: 2, playingSide: Side.BLACK, timeLimitMillis: 30000 });
+    e._moveStack[0] = prevOwnKey;
+    e._followUpMoves[prevOwnKey] = blackQuiet1;
+    e.followUpCutoffs = 0;
+    utils.disableLogging();
+    const res = e.computeMove(mb, { alpha: -500, beta: -400, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(e.followUpCutoffs > 0, true, `MAX-side expected followUp cutoff > 0, got ${e.followUpCutoffs}`);
+    assert.equals(res.bound, TT_BOUND.LOWER);
+  }
+
+  // 3. Illegal follow-up is rejected safely; valid k1 cuts off first and replaces it in _followUpMoves
+  {
+    const e = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e._moveStack[0] = prevOwnKey;
+    e._followUpMoves[prevOwnKey] = illegalFu;
+    e._killer1[2] = blackQuiet1;
+    e.followUpCutoffs = 0;
+    e.killerCutoffs = 0;
+    utils.disableLogging();
+    const res = e.computeMove(mb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(e.killerCutoffs > 0, true, 'valid k1 must cut off after rejecting illegal followUp');
+    assert.equals(e._followUpMoves[prevOwnKey] !== illegalFu, true, 'k1 cutoff replaces illegal followUp');
+    assert.equals(e._followUpMoves[prevOwnKey], blackQuiet1, 'k1 cutoff records valid blackQuiet1 into _followUpMoves');
+    assert.equals(res.bound, TT_BOUND.UPPER);
+  }
+
+  // 4. Recording a quiet cutoff into _followUpMoves[prevOwnMoveKey] (and NOT recording a capture cutoff)
+  {
+    const eCap = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    eCap._moveStack[0] = prevOwnKey;
+    eCap._followUpMoves[prevOwnKey] = 0;
+    utils.disableLogging();
+    eCap.computeMove(mb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(eCap._followUpMoves[prevOwnKey], 0, 'capture cutoff must not pollute _followUpMoves');
+
+    // Move whtPawn off the 4th file so Black's highest-priority cutoff at depth=2 is a quiet MOVE.
+    const quietBoard = mkBoard([
+      whtKing(2, 7, 0), whtRook(0, 6, 0), whtPawn(2, 6, 0), whtPawn(3, 6, 0),
+      blkKing(2, 0, 0), blkRook(4, 1, 0), blkPawn(1, 2, 0)
+    ]);
+    const quietMb = toMut(quietBoard);
+    const e = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e._moveStack[0] = prevOwnKey;
+    e._followUpMoves[prevOwnKey] = 0;
+    utils.disableLogging();
+    e.computeMove(quietMb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    const recorded = e._followUpMoves[prevOwnKey];
+    assert.equals(recorded !== 0, true, `expected quiet cutoff recorded into _followUpMoves[${prevOwnKey}], got ${recorded}`);
+    assert.equals((recorded >>> 12) & 0xF, MOVE_TYPE_CODE.MOVE, 'recorded follow-up must be MOVE');
+  }
+
+  // 5. Deduplication against preferred (ttMove), k1, k2, and moves[] (and exact parity)
+  {
+    const ref = bruteForceReference(board, Side.WHITE, 1);
+    const e = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    e.blackCache.set(computeBoardHash(childAfterW), {
+      score: 500, // loose UPPER bound: does not cut off, seeds preferred move
+      action: { src: [4, 1], dst: [4, 2], type: MoveType.MOVE },
+      remainingDepth: 0,
+      bound: TT_BOUND.UPPER
+    });
+    e._moveStack[0] = prevOwnKey;
+    e._followUpMoves[prevOwnKey] = blackQuiet1; // duplicate of preferred
+    e._killer1[2] = blackQuiet1; // duplicate of preferred & followUp
+    e._killer2[2] = blackQuiet2;
+    utils.disableLogging();
+    const res = e.computeMove(mb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+    utils.enableLogging();
+    assert.equals(Math.abs(res.score - ref.score) < 1e-9, true, `dedup score got ${res.score}, ref ${ref.score}`);
+    assert.equals(isLegalAction(board, Side.WHITE, res.action), true, 'dedup action legal');
+  }
+
+  // 6. Real root search populates _followUpMoves via _moveStack without throwing
+  {
+    const pBoard = Board.fromJson(PERF_POSITIONS[0].boardJson);
+    const e = new Engine({ maxDepth: 3, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    utils.disableLogging();
+    const res = e.computeMove(pBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+    utils.enableLogging();
+    let nonZero = 0;
+    for (let i = 0; i < 1600; i++) {
+      if (e._followUpMoves[i] !== 0) nonZero++;
+    }
+    assert.equals(nonZero > 0, true, `expected root d3 search to populate _followUpMoves, got ${nonZero}`);
+    assert.equals(e.followUpCutoffs > 0, true, `expected root d3 search to hit followUpCutoffs > 0, got ${e.followUpCutoffs}`);
+    assert.equals(isLegalAction(pBoard, Side.WHITE, res.action), true);
+  }
+});
+
+addTest('B73 staged follow-up: exact d2 parity vs bruteForceReference across representative PERF_POSITIONS', () => {
   const sampleIds = [
     'pos-03-midgame-en-passant',
     'pos-05-midgame-rook-open-file-castle',

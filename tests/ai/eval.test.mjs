@@ -1817,11 +1817,13 @@ addTest('B35: evaluateMutable and MutableSearchBoard _codes/_powers maintain exa
     assert.equals(mb.loadFromBoard(b), true);
     assertCodesMatchRows(`rand-${i}`);
     for (const side of [Side.WHITE, Side.BLACK]) {
-      const expected = evaluate(b, side);
+      const expectedFloat = evaluate(b, side);
+      const expectedHm = refExactHalfMillisEvaluate(b, side);
       const actualMut = evaluateMutable(mb, side);
       const actualViaEval = evaluate(mb, side);
-      assert.equals(Object.is(actualMut, expected), true, `rand-${i}-${side}: mut=${actualMut} expected=${expected}`);
-      assert.equals(Object.is(actualViaEval, expected), true, `rand-${i}-${side}: viaEval=${actualViaEval} expected=${expected}`);
+      assert.equals(Object.is(actualMut, expectedHm), true, `rand-${i}-${side}: mut=${actualMut} expectedHm=${expectedHm}`);
+      assert.equals(Object.is(actualViaEval, actualMut), true, `rand-${i}-${side}: viaEval=${actualViaEval} mut=${actualMut}`);
+      assert.equals(Math.abs(actualMut - expectedFloat) <= 0.002, true, `rand-${i}-${side}: mut=${actualMut} float=${expectedFloat}`);
     }
   }
 
@@ -1922,7 +1924,9 @@ addTest('B35: evaluateMutable and MutableSearchBoard _codes/_powers maintain exa
   assert.equals(mb.loadFromBoard(promoBoard), true);
   mb.makeMoveCoords(0, 1, 0, 0, MOVE_TYPE_CODE.PROMOTION, EngineOutcome.NONE, PieceType.ROOK);
   assertCodesMatchRows('promo-make');
-  assert.equals(Object.is(evaluateMutable(mb, Side.WHITE), evaluate(promoBoard.makeMove([0, 1], [0, 0]).setPromotion(PieceType.ROOK), Side.WHITE)), true);
+  const promoAfterBoard = promoBoard.makeMove([0, 1], [0, 0]).setPromotion(PieceType.ROOK);
+  assert.equals(Object.is(evaluateMutable(mb, Side.WHITE), refExactHalfMillisEvaluate(promoAfterBoard, Side.WHITE)), true);
+  assert.equals(Math.abs(evaluateMutable(mb, Side.WHITE) - evaluate(promoAfterBoard, Side.WHITE)) <= 0.002, true);
   mb.unmakeMove();
   assertCodesMatchRows('promo-unmake');
 
@@ -2117,4 +2121,318 @@ addTest('B41: genPackedActionsMutable matches genPackedActionsStd8x5 in exact or
   assertFastMatchesSlow('ep-lose-make');
   mb.unmakeMove(); mbFast.unmakeMove();
   assertFastMatchesSlow('ep-lose-unmake');
+});
+
+// Exact half-millis reference matching B68 mathematical formula (no float accumulation drift).
+const refExactHalfMillisEvaluate = (board, side) => {
+  const rows = board.getRows();
+  const wMax = [-1, -1, -1, -1, -1];
+  const bMin = [8, 8, 8, 8, 8];
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 5; x++) {
+      const p = rows[y][x];
+      if (p && p.type === PieceType.PAWN) {
+        if (p.side === Side.WHITE) {
+          if (y > wMax[x]) wMax[x] = y;
+        } else if (y < bMin[x]) {
+          bMin[x] = y;
+        }
+      }
+    }
+  }
+  const knightDirs = [[0, 1], [0, -1], [1, -1], [1, 0], [1, 1], [-1, -1], [-1, 0], [-1, 1]];
+  const rookDirs = [[0, -1], [0, 1], [1, 0], [-1, 0]];
+  let totalHm = 0;
+
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 5; x++) {
+      const p = rows[y][x];
+      if (!p) continue;
+      const isW = p.side === Side.WHITE;
+      const power = p.power;
+      const odds = computeWinOdds(power, 0);
+      const horiz = x === 2 ? 0.25 : ((x === 1 || x === 3) ? 0.1 : 0);
+      let phm;
+
+      if (p.type === PieceType.KING) {
+        const m = ((1 + odds) * 1000) | 0;
+        phm = 368 * m;
+      } else if (p.type === PieceType.ROOK) {
+        let actionsCount = 0;
+        let usefulAttackCount = 0;
+        for (const [dx, dy] of rookDirs) {
+          let nx = x + dx;
+          let ny = y + dy;
+          while (ny >= 0 && ny < 8 && nx >= 0 && nx < 5) {
+            const t = rows[ny][nx];
+            if (!t) {
+              actionsCount++;
+            } else {
+              if (t.side !== p.side) {
+                actionsCount++;
+                if (t.type === PieceType.KING) {
+                  usefulAttackCount += 4;
+                } else if (t.type === PieceType.ROOK && t.power < power) {
+                  usefulAttackCount += (power - t.power) * 2;
+                } else if (t.type === PieceType.KNIGHT && t.power < power) {
+                  usefulAttackCount += power - t.power;
+                }
+              } else if (t.type !== PieceType.KING) {
+                actionsCount++;
+              }
+              break;
+            }
+            nx += dx;
+            ny += dy;
+          }
+        }
+        const xy = horiz + (isW
+          ? (y === 0 ? 0.25 : (y === 1 ? 0.5 : 0))
+          : (y === 7 ? 0.25 : (y === 6 ? 0.5 : 0)));
+        const posMult = ((actionsCount + usefulAttackCount) / 20.0) / 2.0 + xy;
+        const m = ((1 + odds + posMult) * 1000) | 0;
+        phm = 10 * m;
+      } else if (p.type === PieceType.KNIGHT) {
+        let moveCount = 0;
+        let usefulAttackCount = 0;
+        for (const [dx, dy] of knightDirs) {
+          const mx = x + dx;
+          const my = y + dy;
+          if (my < 0 || my >= 8 || mx < 0 || mx >= 5) continue;
+          if (!rows[my][mx]) {
+            moveCount++;
+            continue;
+          }
+          const jx = mx + dx;
+          const jy = my + dy;
+          if (jy < 0 || jy >= 8 || jx < 0 || jx >= 5) continue;
+          const t = rows[jy][jx];
+          if (!t) {
+            moveCount++;
+          } else if (t.side !== p.side) {
+            moveCount++;
+            if (t.type === PieceType.ROOK) {
+              usefulAttackCount += 2 + Math.max(0, power - t.power) * 3;
+            } else if (t.type === PieceType.KING) {
+              usefulAttackCount += 4;
+            } else if (t.type === PieceType.KNIGHT && t.power < power) {
+              usefulAttackCount += (power - t.power) * 2;
+            } else if (t.type === PieceType.PAWN && t.power < power) {
+              usefulAttackCount += power - t.power;
+            }
+          } else if (t.type !== PieceType.KING) {
+            moveCount++;
+          }
+        }
+        const xy = horiz + (isW
+          ? (y === 0 ? 0.1 : ((y === 1 || y === 3) ? 0.33 : (y === 2 ? 0.5 : 0)))
+          : (y === 7 ? 0.1 : ((y === 6 || y === 4) ? 0.33 : (y === 5 ? 0.5 : 0))));
+        const posMult = xy + ((moveCount + usefulAttackCount) / 20.0) / 2.0;
+        const m = ((1 + odds + posMult) * 1000) | 0;
+        phm = 5 * m;
+      } else {
+        const xy = horiz + (isW
+          ? (y === 5 ? 0.1 : (y === 4 ? 0.2 : (y === 3 ? 0.25 : (y === 2 ? 0.33 : (y === 1 ? 0.5 : 0)))))
+          : (y === 2 ? 0.1 : (y === 3 ? 0.2 : (y === 4 ? 0.25 : (y === 5 ? 0.33 : (y === 6 ? 0.5 : 0))))));
+        let passed = false;
+        if (isW) {
+          if (y > 0) {
+            passed = bMin[x] >= y && (x === 0 || bMin[x - 1] >= y) && (x === 4 || bMin[x + 1] >= y);
+          }
+        } else if (y < 7) {
+          passed = wMax[x] <= y && (x === 0 || wMax[x - 1] <= y) && (x === 4 || wMax[x + 1] <= y);
+        }
+        let tb = 0;
+        const promoY = isW ? 0 : 7;
+        if (y !== promoY) {
+          const dirY = isW ? -1 : 1;
+          const frontY = y + dirY;
+          const fp = rows[frontY][x];
+          const oneStepY = isW ? 1 : 6;
+          const twoStepY = isW ? 2 : 5;
+          if (y === oneStepY || y === twoStepY || fp) {
+            const basePromo = p.side === board.sideToMove ? 4.0 : 1.5;
+            let canPromoQuiet = false;
+            let bestPromoAttackOdds = 0;
+            if (y === oneStepY) {
+              if (!fp) {
+                canPromoQuiet = true;
+              } else {
+                for (const dx of [-1, 1]) {
+                  const nx = x + dx;
+                  if (nx < 0 || nx >= 5) continue;
+                  const t = rows[frontY][nx];
+                  if (t) {
+                    if (t.side === p.side) {
+                      if (t.type !== PieceType.KING) {
+                        canPromoQuiet = true;
+                        break;
+                      }
+                    } else {
+                      const o = t.type === PieceType.PAWN
+                        ? 1.0
+                        : computeWinOdds(t.type === PieceType.KING ? 0 : power, t.power);
+                      if (o > bestPromoAttackOdds) bestPromoAttackOdds = o;
+                    }
+                  }
+                }
+              }
+            } else if (y === twoStepY && !fp && !rows[promoY][x]) {
+              canPromoQuiet = true;
+            }
+            if (canPromoQuiet) {
+              if (power < 0) {
+                tb = basePromo + 0.5;
+              } else if (power >= 2) {
+                tb = basePromo - Math.min(power - 1, 3) * 0.5;
+                if (tb < 0.5) tb = 0.5;
+              } else {
+                tb = basePromo;
+              }
+            } else if (bestPromoAttackOdds > 0) {
+              tb = basePromo * bestPromoAttackOdds;
+              if (power < 0) tb += 0.5 * bestPromoAttackOdds;
+            }
+            if (fp) {
+              const hasDiagEnemy =
+                (x > 0 && rows[frontY][x - 1] && rows[frontY][x - 1].side !== p.side) ||
+                (x < 4 && rows[frontY][x + 1] && rows[frontY][x + 1].side !== p.side);
+              if (!hasDiagEnemy) tb += -0.3;
+            }
+          }
+        }
+        const posMult = xy + (passed ? 0.5 : 0) + tb;
+        const m = ((1 + odds + posMult) * 1000) | 0;
+        phm = 2 * m;
+      }
+      totalHm += isW ? phm : -phm;
+    }
+  }
+  const hm = side === Side.BLACK ? -totalHm : totalHm;
+  return ((hm < 0 ? hm + 1 : hm) >> 1) / 1000;
+};
+
+addTest('B68: fused Int32 half-millis evaluateMutable parity across 2,600+ fuzz boards, extreme powers, high mobility, and zero overflow', () => {
+  const mb = new MutableSearchBoard();
+  const makePiece = (t, s, x, y, p, cc = false) =>
+    t === 0 ? new Pawn({ position: [x, y], side: s, power: p })
+      : t === 1 ? new Knight({ position: [x, y], side: s, power: p })
+        : t === 2 ? new Rook({ position: [x, y], side: s, power: p, canCastle: cc })
+          : new King({ position: [x, y], side: s, power: p, canCastle: cc });
+
+  const assertParity = (b, label) => {
+    assert.equals(mb.loadFromBoard(b), true, `${label}: loadFromBoard`);
+    const wRef = refExactHalfMillisEvaluate(b, Side.WHITE);
+    const bRef = refExactHalfMillisEvaluate(b, Side.BLACK);
+    const wGot = evaluateMutable(mb, Side.WHITE);
+    const bGot = evaluateMutable(mb, Side.BLACK);
+    assert.equals(Object.is(wGot, wRef), true, `${label} W: got=${wGot} ref=${wRef}`);
+    assert.equals(Object.is(bGot, bRef), true, `${label} B: got=${bGot} ref=${bRef}`);
+    assert.equals(Object.is(evaluate(mb, Side.WHITE), wRef), true, `${label} eval(mb,W)`);
+    assert.equals(Object.is(evaluate(mb, Side.BLACK), bRef), true, `${label} eval(mb,B)`);
+    // Exact antisymmetry (no -0)
+    const negB = bGot === 0 ? 0 : -bGot;
+    assert.equals(Object.is(wGot, negB), true, `${label} antisym: W=${wGot} B=${bGot}`);
+    // Within <= 0.002 of evaluateStd8x5
+    const wStd = evaluate(b, Side.WHITE);
+    const bStd = evaluate(b, Side.BLACK);
+    assert.equals(Math.abs(wGot - wStd) <= 0.002, true, `${label} W std drift: ${wGot} vs ${wStd}`);
+    assert.equals(Math.abs(bGot - bStd) <= 0.002, true, `${label} B std drift: ${bGot} vs ${bStd}`);
+  };
+
+  // 1. Extreme powers (|power| > 16) and LUT boundary values
+  for (const p of [-50, -17, -16, -15, -1, 0, 1, 15, 16, 17, 50]) {
+    const squares = Array.from({ length: 8 }, () => [null, null, null, null, null]);
+    squares[0][2] = makePiece(3, Side.BLACK, 2, 0, -p, true);
+    squares[7][2] = makePiece(3, Side.WHITE, 2, 7, p, true);
+    squares[1][2] = makePiece(2, Side.WHITE, 2, 1, p);
+    squares[3][2] = makePiece(1, Side.BLACK, 2, 3, -p);
+    squares[1][4] = makePiece(0, Side.WHITE, 4, 1, p);
+    squares[6][0] = makePiece(0, Side.BLACK, 0, 6, -p);
+    squares[0][0] = makePiece(2, Side.BLACK, 0, 0, -p, true);
+    squares[7][4] = makePiece(2, Side.WHITE, 4, 7, p, true);
+    assertParity(new Board({ squares, sideToMove: p >= 0 ? Side.WHITE : Side.BLACK }), `extreme-p=${p}`);
+  }
+
+  // 2. High mobility / attack weight (n >= 32) fallback paths for Rook & Knight (no Uint16Array overflow)
+  {
+    const sqR = Array.from({ length: 8 }, () => [null, null, null, null, null]);
+    sqR[3][2] = makePiece(2, Side.WHITE, 2, 3, 16); // Rook attacking 4 weak enemy Rooks -> n >> 32
+    sqR[1][2] = makePiece(2, Side.BLACK, 2, 1, -16);
+    sqR[5][2] = makePiece(2, Side.BLACK, 2, 5, -16);
+    sqR[3][0] = makePiece(2, Side.BLACK, 0, 3, -16);
+    sqR[3][4] = makePiece(2, Side.BLACK, 4, 3, -16);
+    sqR[7][0] = makePiece(3, Side.WHITE, 0, 7, 16);
+    sqR[0][4] = makePiece(3, Side.BLACK, 4, 0, -16);
+    assertParity(new Board({ squares: sqR, sideToMove: Side.WHITE }), 'rook-high-mob-overflow');
+
+    const sqN = Array.from({ length: 8 }, () => [null, null, null, null, null]);
+    sqN[3][2] = makePiece(1, Side.WHITE, 2, 3, 16); // Knight jumping over pawns to attack 4 weak Rooks -> n >> 32
+    sqN[2][1] = makePiece(0, Side.WHITE, 1, 2, 0);
+    sqN[2][3] = makePiece(0, Side.WHITE, 3, 2, 0);
+    sqN[4][1] = makePiece(0, Side.BLACK, 1, 4, 0);
+    sqN[4][3] = makePiece(0, Side.BLACK, 3, 4, 0);
+    sqN[1][0] = makePiece(2, Side.BLACK, 0, 1, -16);
+    sqN[1][4] = makePiece(2, Side.BLACK, 4, 1, -16);
+    sqN[5][0] = makePiece(2, Side.BLACK, 0, 5, -16);
+    sqN[5][4] = makePiece(2, Side.BLACK, 4, 5, -16);
+    sqN[7][2] = makePiece(3, Side.WHITE, 2, 7, 16);
+    sqN[0][2] = makePiece(3, Side.BLACK, 2, 0, -16);
+    assertParity(new Board({ squares: sqN, sideToMove: Side.WHITE }), 'knight-high-mob-overflow');
+
+    // Exact n=31 (LUT upper bound) and n=32 (fallback lower bound) for Rook
+    for (const enemyPow of [2, 1, 0]) {
+      const sqB = Array.from({ length: 8 }, () => [null, null, null, null, null]);
+      sqB[3][2] = makePiece(2, Side.WHITE, 2, 3, 16);
+      sqB[2][2] = makePiece(2, Side.BLACK, 2, 2, enemyPow); // diff = 14 -> 28, 15 -> 30, 16 -> 32
+      sqB[7][0] = makePiece(3, Side.WHITE, 0, 7, 0);
+      sqB[0][4] = makePiece(3, Side.BLACK, 4, 0, 0);
+      assertParity(new Board({ squares: sqB, sideToMove: Side.WHITE }), `rook-n-boundary-ep=${enemyPow}`);
+    }
+    // Exact n=31 / n=32 boundary for Knight
+    for (const enemyPow of [7, 6, 5]) {
+      const sqB = Array.from({ length: 8 }, () => [null, null, null, null, null]);
+      sqB[3][2] = makePiece(1, Side.WHITE, 2, 3, 16);
+      sqB[2][1] = makePiece(0, Side.WHITE, 1, 2, 0);
+      sqB[1][0] = makePiece(2, Side.BLACK, 0, 1, enemyPow);
+      sqB[7][2] = makePiece(3, Side.WHITE, 2, 7, 0);
+      sqB[0][2] = makePiece(3, Side.BLACK, 2, 0, 0);
+      assertParity(new Board({ squares: sqB, sideToMove: Side.WHITE }), `knight-n-boundary-ep=${enemyPow}`);
+    }
+  }
+
+  // 3. 2,600 diverse fuzz boards (pawnless, crowded, extreme powers, promo threats, castled)
+  let seed = 0xB68F00D;
+  const rng = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  for (let i = 0; i < 2600; i++) {
+    const squares = Array.from({ length: 8 }, () => [null, null, null, null, null]);
+    const wkx = (rng() * 5) | 0;
+    const wky = (rng() * 8) | 0;
+    let bkx;
+    let bky;
+    do {
+      bkx = (rng() * 5) | 0;
+      bky = (rng() * 8) | 0;
+    } while (bkx === wkx && bky === wky);
+    const widePow = (i % 5 === 0);
+    const randPow = () => widePow ? (((rng() * 61) | 0) - 30) : (((rng() * 19) | 0) - 6);
+    squares[wky][wkx] = makePiece(3, Side.WHITE, wkx, wky, randPow(), wky === 7 && wkx === 2);
+    squares[bky][bkx] = makePiece(3, Side.BLACK, bkx, bky, randPow(), bky === 0 && bkx === 2);
+
+    const pawnless = (i % 10 === 0);
+    const extra = i < 200 ? ((rng() * 4) | 0) : ((rng() * 20) | 0);
+    for (let k = 0; k < extra; k++) {
+      const x = (rng() * 5) | 0;
+      const y = (rng() * 8) | 0;
+      if (squares[y][x] !== null) continue;
+      const t = pawnless ? (1 + ((rng() * 2) | 0)) : ((rng() * 3) | 0);
+      const s = rng() < 0.5 ? Side.WHITE : Side.BLACK;
+      squares[y][x] = makePiece(t, s, x, y, randPow(), t === 2 && rng() < 0.3);
+    }
+    const stm = rng() < 0.5 ? Side.WHITE : Side.BLACK;
+    assertParity(new Board({ squares, sideToMove: stm }), `fuzz-${i}`);
+  }
 });
