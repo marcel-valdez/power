@@ -1059,11 +1059,20 @@ export const fromBoard = (board) => {
   );
 };
 
+const encodeEvalCode = (type, side) => {
+  const t = type === PieceType.PAWN
+    ? 1
+    : (type === PieceType.KNIGHT ? 2 : (type === PieceType.ROOK ? 3 : 4));
+  return side === Side.BLACK ? (t | 8) : t;
+};
+
 export class MutableSearchBoard {
   constructor() {
     this._isFastBoard = true;
     this._isMutable = true;
     this._rows = Array.from({ length: BOARD_HEIGHT }, () => [null, null, null, null, null]);
+    this._codes = new Uint8Array(BOARD_HEIGHT * BOARD_WIDTH);
+    this._powers = new Int8Array(BOARD_HEIGHT * BOARD_WIDTH);
     this._piecePool = Array.from(
       { length: BOARD_HEIGHT * BOARD_WIDTH },
       () => new SearchPiece(PieceType.PAWN, Side.WHITE, 0, 0, 0, false)
@@ -1090,14 +1099,17 @@ export class MutableSearchBoard {
       y2: 0,
       srcPiece: null,
       srcOldType: PieceType.PAWN,
+      srcOldCode: 0,
       srcOldPower: 0,
       srcOldCanCastle: false,
       dstPiece: null,
+      dstOldCode: 0,
       dstOldPower: 0,
       dstOldCanCastle: false,
       auxPiece: null,
       auxX1: 0,
       auxY1: 0,
+      auxOldCode: 0,
       auxOldPower: 0,
       auxOldCanCastle: false,
     }));
@@ -1257,12 +1269,14 @@ export class MutableSearchBoard {
         const sq = rowBase + x;
         if (raw === null || raw === undefined) {
           dstRow[x] = null;
+          this._codes[sq] = 0;
+          this._powers[sq] = 0;
           _hBuf[0] ^= EMPTY_HI[sq];
           _hBuf[1] ^= EMPTY_LO[sq];
         } else {
           if (!Object.prototype.hasOwnProperty.call(PIECE_TYPE_HASH, raw.type) ||
               !Object.prototype.hasOwnProperty.call(VALID_SIDE, raw.side) ||
-              typeof raw.power !== 'number' || !Number.isFinite(raw.power)) {
+              !Number.isInteger(raw.power) || raw.power < -100 || raw.power > 100) {
             return false;
           }
           const slot = this._piecePool[poolIdx++];
@@ -1273,6 +1287,8 @@ export class MutableSearchBoard {
           slot.y = y;
           slot.canCastle = Boolean(raw.canCastle);
           dstRow[x] = slot;
+          this._codes[sq] = encodeEvalCode(slot.type, slot.side);
+          this._powers[sq] = slot.power;
           xorRawPieceAt(sq, slot.type, slot.side, slot.power, slot.canCastle);
           rootPieceCount++;
           if (slot.type === PieceType.PAWN) {
@@ -1487,6 +1503,12 @@ export class MutableSearchBoard {
     src.canCastle = false;
     rows[y1][x1] = null;
     rows[y2][x2] = src;
+    const codes = this._codes;
+    const powers = this._powers;
+    codes[sq2] = codes[sq1];
+    powers[sq2] = powers[sq1];
+    codes[sq1] = 0;
+    powers[sq1] = 0;
     xorRawPieceAt(sq2, srcType, srcSide, srcPower, false);
 
     let nextEp = null;
@@ -1519,12 +1541,22 @@ export class MutableSearchBoard {
     const rows = this._rows;
     const x1 = frame.x1;
     const y1 = frame.y1;
+    const x2 = frame.x2;
+    const y2 = frame.y2;
+    const sq1 = y1 * BOARD_WIDTH + x1;
+    const sq2 = y2 * BOARD_WIDTH + x2;
     const src = frame.srcPiece;
     src.x = x1;
     src.y = y1;
     src.canCastle = frame.srcOldCanCastle;
     rows[y1][x1] = src;
-    rows[frame.y2][frame.x2] = null;
+    rows[y2][x2] = null;
+    const codes = this._codes;
+    const powers = this._powers;
+    codes[sq1] = codes[sq2];
+    powers[sq1] = powers[sq2];
+    codes[sq2] = 0;
+    powers[sq2] = 0;
   }
 
   makeAttackMove(x1, y1, x2, y2, attackerWins) {
@@ -1576,11 +1608,17 @@ export class MutableSearchBoard {
     }
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
+    const codes = this._codes;
+    const powers = this._powers;
+    frame.srcOldCode = codes[sq1];
+    frame.dstOldCode = codes[sq2];
     xorRawPieceAt(sq1, srcType, srcSide, srcPower, srcCanCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
     xorRawPieceAt(sq2, dstType, dstSide, dstPower, dstCanCastle);
     rows[y1][x1] = null;
+    codes[sq1] = 0;
+    powers[sq1] = 0;
 
     let nextStatus = oldStatus;
     if (attackerWins) {
@@ -1590,6 +1628,8 @@ export class MutableSearchBoard {
       src.y = y2;
       src.canCastle = false;
       rows[y2][x2] = src;
+      codes[sq2] = frame.srcOldCode;
+      powers[sq2] = newPower;
       xorRawPieceAt(sq2, srcType, srcSide, newPower, false);
       if (dstType === PieceType.KING) {
         nextStatus = srcSide === Side.WHITE ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
@@ -1598,6 +1638,7 @@ export class MutableSearchBoard {
       const newPower = dstPower - 1;
       dst.power = newPower;
       dst.canCastle = false;
+      powers[sq2] = newPower;
       xorRawPieceAt(sq2, dstType, dstSide, newPower, false);
       if (srcType === PieceType.KING) {
         nextStatus = dstSide === Side.BLACK ? GameStatus.BLACK_WON : GameStatus.WHITE_WON;
@@ -1639,6 +1680,14 @@ export class MutableSearchBoard {
     dst.y = y2;
     dst.canCastle = frame.dstOldCanCastle;
     rows[y2][x2] = dst;
+    const sq1 = y1 * BOARD_WIDTH + x1;
+    const sq2 = y2 * BOARD_WIDTH + x2;
+    const codes = this._codes;
+    const powers = this._powers;
+    codes[sq1] = frame.srcOldCode;
+    powers[sq1] = frame.srcOldPower;
+    codes[sq2] = frame.dstOldCode;
+    powers[sq2] = frame.dstOldPower;
   }
 
   _makeCastle(frame, src, x1, y1, x2, y2, oldEp, oldStatus) {
@@ -1671,6 +1720,16 @@ export class MutableSearchBoard {
     rows[y1][x1] = null;
     rows[y2][x2] = src;
     rows[y2][rookX] = rook;
+    const codes = this._codes;
+    const powers = this._powers;
+    frame.srcOldCode = codes[sq1];
+    frame.dstOldCode = codes[sq2];
+    codes[sq2] = frame.srcOldCode;
+    powers[sq2] = src.power;
+    codes[sqR] = frame.dstOldCode;
+    powers[sqR] = rook.power;
+    codes[sq1] = 0;
+    powers[sq1] = 0;
 
     xorRawPieceAt(sq2, src.type, src.side, src.power, false);
     xorRawPieceAt(sqR, rook.type, rook.side, rook.power, false);
@@ -1705,6 +1764,14 @@ export class MutableSearchBoard {
     src.canCastle = false;
     rows[y1][x1] = null;
     rows[y2][x2] = src;
+    const codes = this._codes;
+    const powers = this._powers;
+    frame.srcOldCode = codes[sq1];
+    frame.dstOldCode = codes[sq2];
+    codes[sq2] = frame.srcOldCode;
+    powers[sq2] = newPower;
+    codes[sq1] = 0;
+    powers[sq1] = 0;
     xorRawPieceAt(sq2, src.type, src.side, newPower, false);
     this._finishTurn(frame, src.side, null, oldStatus, true, false);
   }
@@ -1727,27 +1794,38 @@ export class MutableSearchBoard {
     frame.auxOldCanCastle = ep.canCastle;
     const attackerWins = resolveAttackerWins(src, ep, predefinedOutcome);
 
+    const codes = this._codes;
+    const powers = this._powers;
+    frame.srcOldCode = codes[sq1];
+    frame.auxOldCode = codes[sqEp];
     xorRawPieceAt(sq1, src.type, src.side, src.power, src.canCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
     rows[y1][x1] = null;
+    codes[sq1] = 0;
+    powers[sq1] = 0;
 
     if (attackerWins) {
       xorRawPieceAt(sqEp, ep.type, ep.side, ep.power, ep.canCastle);
       _hBuf[0] ^= EMPTY_HI[sqEp] ^ EMPTY_HI[sq2];
       _hBuf[1] ^= EMPTY_LO[sqEp] ^ EMPTY_LO[sq2];
       rows[ey][ex] = null;
+      codes[sqEp] = 0;
+      powers[sqEp] = 0;
 
       src.power -= 1;
       src.x = x2;
       src.y = y2;
       src.canCastle = false;
       rows[y2][x2] = src;
+      codes[sq2] = frame.srcOldCode;
+      powers[sq2] = src.power;
       xorRawPieceAt(sq2, src.type, src.side, src.power, false);
     } else {
       xorRawPieceAt(sqEp, ep.type, ep.side, ep.power, ep.canCastle);
       ep.power -= 1;
       ep.canCastle = false;
+      powers[sqEp] = ep.power;
       xorRawPieceAt(sqEp, ep.type, ep.side, ep.power, false);
     }
     this._finishTurn(frame, src.side, null, oldStatus, true, false);
@@ -1796,6 +1874,15 @@ export class MutableSearchBoard {
     src.canCastle = false;
     rows[y1][x1] = null;
     rows[y2][x2] = src;
+    const codes = this._codes;
+    const powers = this._powers;
+    frame.srcOldCode = codes[sq1];
+    frame.dstOldCode = dst !== null ? codes[sq2] : 0;
+    frame.dstOldPower = dst !== null ? powers[sq2] : 0;
+    codes[sq2] = encodeEvalCode(src.type, src.side);
+    powers[sq2] = src.power;
+    codes[sq1] = 0;
+    powers[sq1] = 0;
     xorRawPieceAt(sq2, src.type, src.side, src.power, false);
     if (nextEp !== null) {
       xorEnPassant(nextEp);
@@ -1816,11 +1903,17 @@ export class MutableSearchBoard {
     const sq1 = y1 * BOARD_WIDTH + x1;
     const sq2 = y2 * BOARD_WIDTH + x2;
 
+    const codes = this._codes;
+    const powers = this._powers;
+    frame.srcOldCode = codes[sq1];
+    frame.dstOldCode = codes[sq2];
     xorRawPieceAt(sq1, src.type, src.side, src.power, src.canCastle);
     _hBuf[0] ^= EMPTY_HI[sq1];
     _hBuf[1] ^= EMPTY_LO[sq1];
     xorRawPieceAt(sq2, dst.type, dst.side, dst.power, dst.canCastle);
     rows[y1][x1] = null;
+    codes[sq1] = 0;
+    powers[sq1] = 0;
 
     let nextStatus = oldStatus;
     let promoPending = false;
@@ -1838,10 +1931,13 @@ export class MutableSearchBoard {
       src.y = y2;
       src.canCastle = false;
       rows[y2][x2] = src;
+      codes[sq2] = encodeEvalCode(src.type, src.side);
+      powers[sq2] = src.power;
       xorRawPieceAt(sq2, src.type, src.side, src.power, false);
     } else {
       dst.power -= 1;
       dst.canCastle = false;
+      powers[sq2] = dst.power;
       xorRawPieceAt(sq2, dst.type, dst.side, dst.power, false);
     }
     this._finishTurn(frame, src.side, null, nextStatus, true, promoPending);
@@ -1934,10 +2030,14 @@ export class MutableSearchBoard {
     this._isSearchRep = frame.isSearchRep;
 
     const rows = this._rows;
+    const codes = this._codes;
+    const powers = this._powers;
     const x1 = frame.x1;
     const y1 = frame.y1;
     const x2 = frame.x2;
     const y2 = frame.y2;
+    const sq1 = y1 * BOARD_WIDTH + x1;
+    const sq2 = y2 * BOARD_WIDTH + x2;
     const src = frame.srcPiece;
     src.type = frame.srcOldType;
     src.power = frame.srcOldPower;
@@ -1945,29 +2045,43 @@ export class MutableSearchBoard {
     src.y = y1;
     src.canCastle = frame.srcOldCanCastle;
     rows[y1][x1] = src;
+    codes[sq1] = frame.srcOldCode;
+    powers[sq1] = frame.srcOldPower;
 
     if (code === MOVE_TYPE_CODE.PROMOTION) {
       rows[y2][x2] = frame.dstPiece;
+      codes[sq2] = frame.dstOldCode;
+      powers[sq2] = frame.dstOldPower;
       return;
     }
     if (code === MOVE_TYPE_CODE.CASTLE) {
       const rook = frame.dstPiece;
+      const sqR = frame.auxY1 * BOARD_WIDTH + frame.auxX1;
       rows[frame.auxY1][frame.auxX1] = null;
+      codes[sqR] = 0;
+      powers[sqR] = 0;
       rook.power = frame.dstOldPower;
       rook.x = x2;
       rook.y = y2;
       rook.canCastle = frame.dstOldCanCastle;
       rows[y2][x2] = rook;
+      codes[sq2] = frame.dstOldCode;
+      powers[sq2] = frame.dstOldPower;
       return;
     }
     if (code === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
       const ep = frame.auxPiece;
+      const sqEp = frame.auxY1 * BOARD_WIDTH + frame.auxX1;
       rows[y2][x2] = null;
+      codes[sq2] = 0;
+      powers[sq2] = 0;
       ep.power = frame.auxOldPower;
       ep.x = frame.auxX1;
       ep.y = frame.auxY1;
       ep.canCastle = frame.auxOldCanCastle;
       rows[frame.auxY1][frame.auxX1] = ep;
+      codes[sqEp] = frame.auxOldCode;
+      powers[sqEp] = frame.auxOldPower;
       return;
     }
     // SACRIFICE, PROMOTION_ATTACK
@@ -1977,6 +2091,8 @@ export class MutableSearchBoard {
     dst.y = y2;
     dst.canCastle = frame.dstOldCanCastle;
     rows[y2][x2] = dst;
+    codes[sq2] = frame.dstOldCode;
+    powers[sq2] = frame.dstOldPower;
   }
 
   unmakeMove() {

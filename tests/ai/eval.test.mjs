@@ -1,15 +1,16 @@
 // jshint esversion: 6
 
-import {Board, computeWinOdds} from '../../core/board.mjs';
+import {Board} from '../../core/board.mjs';
 import {Rook} from '../../core/rook.mjs';
 import {King} from '../../core/king.mjs';
 import {Knight} from '../../core/knight.mjs';
 import {Pawn} from '../../core/pawn.mjs';
 import {GameStatus, PieceType, Side, MoveType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
-import {evaluate, genActions, genPackedActions, isPassedPawn} from '../../ai/eval.mjs';
-import {fromBoard} from '../../ai/searchBoard.mjs';
-import {unpackAction} from '../../ai/transpositionTable.mjs';
+import {evaluate, evaluateMutable, genActions, genPackedActions, isPassedPawn, winOddsFast} from '../../ai/eval.mjs';
+import {fromBoard, MutableSearchBoard} from '../../ai/searchBoard.mjs';
+import {MOVE_TYPE_CODE, unpackAction} from '../../ai/transpositionTable.mjs';
+import {computeWinOdds, EngineOutcome} from '../../core/board.mjs';
 import utils from '../../core/utils.mjs';
 import {
   blkPawn, blkKnight, blkRook, blkKing, whtPawn, whtKnight, whtKing, whtRook
@@ -1752,4 +1753,210 @@ addTest('genActions and genPackedActions emit PROMOTION for pawn sacrificing non
     const ontoKing = acts.find((a) => a.src[0] === 1 && a.src[1] === 6 && a.dst[0] === 2 && a.dst[1] === 7);
     assert.equals(ontoKing, undefined);
   }
+});
+
+addTest('B35: evaluateMutable and MutableSearchBoard _codes/_powers maintain exact Object.is parity', () => {
+  const mb = new MutableSearchBoard();
+  const assertCodesMatchRows = (label) => {
+    const rows = mb.getRows();
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 5; x++) {
+        const sq = y * 5 + x;
+        const p = rows[y][x];
+        if (p === null) {
+          assert.equals(mb._codes[sq], 0, `${label}: empty code mismatch at (${x},${y})`);
+          assert.equals(mb._powers[sq], 0, `${label}: empty power mismatch at (${x},${y})`);
+        } else {
+          const expectedType = p.type === PieceType.PAWN ? 1 : (p.type === PieceType.KNIGHT ? 2 : (p.type === PieceType.ROOK ? 3 : 4));
+          const expectedCode = p.side === Side.BLACK ? (expectedType | 8) : expectedType;
+          assert.equals(mb._codes[sq], expectedCode, `${label}: code mismatch at (${x},${y})`);
+          assert.equals(mb._powers[sq], p.power, `${label}: power mismatch at (${x},${y})`);
+        }
+      }
+    }
+  };
+
+  // Verify winOddsFast parity across [-20, 20] (covers ±16 LUT boundary & fallback)
+  for (let d = -20; d <= 20; d++) {
+    assert.equals(Object.is(winOddsFast(d, 0), computeWinOdds(d, 0)), true);
+  }
+  for (let a = -6; a <= 6; a++) {
+    for (let d = -6; d <= 6; d++) {
+      assert.equals(Object.is(winOddsFast(a, d), computeWinOdds(a, d)), true);
+    }
+  }
+
+  // Random boards (200 boards x 2 sides = 400 evals)
+  let seed = 0xB3501234;
+  const rng = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const makePiece = (t, s, x, y, p) => {
+    const opts = { position: [x, y], side: s, power: p, canCastle: false };
+    return t === 0 ? new Pawn(opts) : (t === 1 ? new Knight(opts) : (t === 2 ? new Rook(opts) : new King(opts)));
+  };
+  for (let i = 0; i < 200; i++) {
+    const squares = Array.from({ length: 8 }, () => [null, null, null, null, null]);
+    const kwx = Math.floor(rng() * 5), kwy = Math.floor(rng() * 8);
+    squares[kwy][kwx] = makePiece(3, Side.WHITE, kwx, kwy, Math.floor(rng() * 7) - 3);
+    let kbx, kby;
+    do {
+      kbx = Math.floor(rng() * 5);
+      kby = Math.floor(rng() * 8);
+    } while (kbx === kwx && kby === kwy);
+    squares[kby][kbx] = makePiece(3, Side.BLACK, kbx, kby, Math.floor(rng() * 7) - 3);
+    const extra = Math.floor(rng() * 16);
+    for (let k = 0; k < extra; k++) {
+      const x = Math.floor(rng() * 5), y = Math.floor(rng() * 8);
+      if (squares[y][x] !== null) continue;
+      squares[y][x] = makePiece(Math.floor(rng() * 3), rng() < 0.5 ? Side.WHITE : Side.BLACK, x, y, Math.floor(rng() * 9) - 3);
+    }
+    const stm = rng() < 0.5 ? Side.WHITE : Side.BLACK;
+    const b = new Board({ squares, sideToMove: stm });
+    assert.equals(mb.loadFromBoard(b), true);
+    assertCodesMatchRows(`rand-${i}`);
+    for (const side of [Side.WHITE, Side.BLACK]) {
+      const expected = evaluate(b, side);
+      const actualMut = evaluateMutable(mb, side);
+      const actualViaEval = evaluate(mb, side);
+      assert.equals(Object.is(actualMut, expected), true, `rand-${i}-${side}: mut=${actualMut} expected=${expected}`);
+      assert.equals(Object.is(actualViaEval, expected), true, `rand-${i}-${side}: viaEval=${actualViaEval} expected=${expected}`);
+    }
+  }
+
+  // Exercise make/unmake sync across quiet, attack (win/lose), castle, sacrifice, en passant, promotion, promo-attack
+  const start = new Board();
+  assert.equals(mb.loadFromBoard(start), true);
+  mb.makeQuietMove(0, 6, 0, 4);
+  assertCodesMatchRows('quiet-make');
+  mb.unmakeQuietMove();
+  assertCodesMatchRows('quiet-unmake');
+
+  const castleBoard = new Board({
+    squares: [
+      [blkKing(2, 0), null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [whtRook(0, 7), null, whtKing(2, 7), null, whtRook(4, 7)]
+    ],
+    sideToMove: Side.WHITE
+  });
+  assert.equals(mb.loadFromBoard(castleBoard), true);
+  mb.makeMoveCoords(2, 7, 0, 7, MOVE_TYPE_CODE.CASTLE);
+  assertCodesMatchRows('castle-make');
+  mb.unmakeMove();
+  assertCodesMatchRows('castle-unmake');
+
+  const tacBoard = new Board({
+    squares: [
+      [blkKing(2, 0), null, null, null, null],
+      [null, blkPawn(1, 1, 1), null, null, null],
+      [whtPawn(0, 2, -1), null, whtPawn(2, 2, 1), null, null],
+      [null, whtRook(1, 3, 0), null, blkRook(3, 3, 1), null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, whtKing(2, 7), null, null]
+    ],
+    sideToMove: Side.WHITE
+  });
+  assert.equals(mb.loadFromBoard(tacBoard), true);
+  mb.makeAttackMove(1, 3, 3, 3, true);
+  assertCodesMatchRows('atk-win-make');
+  mb.unmakeAttackMove();
+  assertCodesMatchRows('atk-win-unmake');
+
+  mb.makeAttackMove(1, 3, 3, 3, false);
+  assertCodesMatchRows('atk-lose-make');
+  mb.unmakeAttackMove();
+  assertCodesMatchRows('atk-lose-unmake');
+
+  // Sacrifice onto ally KING triggers _makeSacrifice early-exit (moveTypeCode = -1)
+  assert.equals(mb.loadFromBoard(castleBoard), true);
+  mb.makeMoveCoords(0, 7, 2, 7, MOVE_TYPE_CODE.SACRIFICE);
+  assert.equals(mb._undoStack[mb._ply - 1].moveTypeCode, -1);
+  assertCodesMatchRows('sac-king-skip');
+  mb.unmakeMove();
+  assertCodesMatchRows('sac-king-unmake-skip');
+
+  assert.equals(mb.loadFromBoard(tacBoard), true);
+  mb.makeMoveCoords(2, 2, 1, 3, MOVE_TYPE_CODE.SACRIFICE);
+  assertCodesMatchRows('sac-make');
+  mb.unmakeMove();
+  assertCodesMatchRows('sac-unmake');
+
+  // Out-of-range/fractional synthetic powers fall back cleanly (loadFromBoard returns false)
+  const badPowBoard = new Board({
+    squares: [
+      [blkKing(2, 0), null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, whtKing(2, 7, 150), null, null]
+    ],
+    sideToMove: Side.WHITE
+  });
+  assert.equals(mb.loadFromBoard(badPowBoard), false);
+
+  const promoBoard = new Board({
+    squares: [
+      [null, blkKnight(1, 0, 1), blkKing(4, 0), null, null],
+      [whtPawn(0, 1, 2), null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, whtKing(2, 7), null, null]
+    ],
+    sideToMove: Side.WHITE
+  });
+  assert.equals(mb.loadFromBoard(promoBoard), true);
+  mb.makeMoveCoords(0, 1, 0, 0, MOVE_TYPE_CODE.PROMOTION, EngineOutcome.NONE, PieceType.ROOK);
+  assertCodesMatchRows('promo-make');
+  assert.equals(Object.is(evaluateMutable(mb, Side.WHITE), evaluate(promoBoard.makeMove([0, 1], [0, 0]).setPromotion(PieceType.ROOK), Side.WHITE)), true);
+  mb.unmakeMove();
+  assertCodesMatchRows('promo-unmake');
+
+  mb.makeMoveCoords(0, 1, 1, 0, MOVE_TYPE_CODE.PROMOTION_ATTACK, EngineOutcome.ALWAYS_WIN, PieceType.KNIGHT);
+  assertCodesMatchRows('promo-atk-win-make');
+  mb.unmakeMove();
+  assertCodesMatchRows('promo-atk-win-unmake');
+
+  mb.makeMoveCoords(0, 1, 1, 0, MOVE_TYPE_CODE.PROMOTION_ATTACK, EngineOutcome.ALWAYS_LOSE, PieceType.KNIGHT);
+  assertCodesMatchRows('promo-atk-lose-make');
+  mb.unmakeMove();
+  assertCodesMatchRows('promo-atk-lose-unmake');
+
+  const epStart = new Board({
+    squares: [
+      [null, null, blkKing(2, 0), null, null],
+      [null, blkPawn(1, 1, 0), null, null, null],
+      [null, null, null, null, null],
+      [whtPawn(0, 3, 0), null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+      [null, null, whtKing(2, 7), null, null]
+    ],
+    sideToMove: Side.BLACK
+  });
+  const epReady = epStart.makeMove([1, 1], [1, 3]);
+  assert.equals(mb.loadFromBoard(epReady), true);
+  mb.makeMoveCoords(0, 3, 1, 2, MOVE_TYPE_CODE.EN_PASSANT_ATTACK, EngineOutcome.ALWAYS_WIN);
+  assertCodesMatchRows('ep-win-make');
+  mb.unmakeMove();
+  assertCodesMatchRows('ep-win-unmake');
+  mb.makeMoveCoords(0, 3, 1, 2, MOVE_TYPE_CODE.EN_PASSANT_ATTACK, EngineOutcome.ALWAYS_LOSE);
+  assertCodesMatchRows('ep-lose-make');
+  mb.unmakeMove();
+  assertCodesMatchRows('ep-lose-unmake');
 });
