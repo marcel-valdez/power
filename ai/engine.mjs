@@ -379,20 +379,29 @@ export function Engine({
     return side === Side.WHITE ? Side.BLACK : Side.WHITE;
   };
 
+  const isPromoPacked = (packedMove) => {
+    if (packedMove === NO_PACKED_MOVE) {
+      return false;
+    }
+    const tc = (packedMove >>> 12) & 0xF;
+    return tc === MOVE_TYPE_CODE.PROMOTION || tc === MOVE_TYPE_CODE.PROMOTION_ATTACK;
+  };
+
   /**
    * Evaluates 2 promotion boards (Rook / Knight) and returns best scalar score,
-   * setting searchCtx.lastBound.
+   * setting searchCtx.lastBound (and searchCtx.lastPromotion at root).
    */
   const evalTwoChoices = (
     b0, b1, alpha, beta, curSide, depth, depthLimit, searchCtx
   ) => {
     const alphaWindow = alpha;
     const betaWindow = beta;
-    const isMax = playingSide === curSide;
+    const isMax = playingSide !== curSide;
     let bestScore = searchNode(b0, alpha, beta, curSide, depth, depthLimit, searchCtx, NO_PACKED_MOVE);
     if (searchCtx.timedOut) {
       return NaN;
     }
+    let bestPromo = PieceType.ROOK;
     if (isMax) {
       alpha = Math.max(alpha, bestScore);
     } else {
@@ -405,7 +414,11 @@ export function Engine({
       }
       if ((isMax && s1 > bestScore) || (!isMax && s1 < bestScore)) {
         bestScore = s1;
+        bestPromo = PieceType.KNIGHT;
       }
+    }
+    if (depth - 1 === searchCtx.rootDepth) {
+      searchCtx.lastPromotion = bestPromo;
     }
     if (bestScore <= alphaWindow) {
       searchCtx.lastBound = TT_BOUND.UPPER;
@@ -547,13 +560,14 @@ export function Engine({
     }
     const alphaWindow = alpha;
     const betaWindow = beta;
-    const isMax = playingSide === oppSide;
+    const isMax = playingSide !== oppSide;
     board.makeMoveCoords(x1, y1, x2, y2, typeCode, outcome, PieceType.ROOK);
     let bestScore = searchNode(board, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE);
     board.unmakeMove();
     if (searchCtx.timedOut) {
       return NaN;
     }
+    let bestPromo = PieceType.ROOK;
     if (isMax) {
       alpha = Math.max(alpha, bestScore);
     } else {
@@ -568,7 +582,11 @@ export function Engine({
       }
       if ((isMax && s1 > bestScore) || (!isMax && s1 < bestScore)) {
         bestScore = s1;
+        bestPromo = PieceType.KNIGHT;
       }
+    }
+    if (nextDepth - 1 === searchCtx.rootDepth) {
+      searchCtx.lastPromotion = bestPromo;
     }
     if (bestScore <= alphaWindow) {
       searchCtx.lastBound = TT_BOUND.UPPER;
@@ -875,9 +893,21 @@ export function Engine({
       nodes: 0,
       enforceDeadline: true,
       lastBound: TT_BOUND.EXACT,
+      lastPromotion: null,
       rootDepth: depth,
       rootBestPacked: NO_PACKED_MOVE,
+      rootBestPromotion: null,
       rootRemainingDepth: 0
+    };
+
+    const buildRootAction = (packedMove, promotion) => {
+      const action = unpackAction(packedMove);
+      if (action &&
+          promotion !== null &&
+          (action.type === MoveType.PROMOTION || action.type === MoveType.PROMOTION_ATTACK)) {
+        action.promotion = promotion;
+      }
+      return action;
     };
 
     if (depth !== 0) {
@@ -890,7 +920,7 @@ export function Engine({
       const bound = searchCtx.lastBound;
       return {
         score,
-        action: unpackAction(searchCtx.rootBestPacked),
+        action: buildRootAction(searchCtx.rootBestPacked, searchCtx.rootBestPromotion),
         depth,
         remainingDepth: searchCtx.rootRemainingDepth,
         bound,
@@ -917,6 +947,7 @@ export function Engine({
     if (!rootDrawRisk &&
         _tt.probePacked(h1, h2, curSide, toDepthKey(depthLimit), _probeOutPacked) &&
         _probeOutPacked.bound === TT_BOUND.EXACT &&
+        !isPromoPacked(_probeOutPacked.packedMove) &&
         isCachedPackedMoveLegal(searchBoard, _probeOutPacked.packedMove, curSide, depth)) {
       this.cacheHits++;
       endTime = nowMs();
@@ -940,6 +971,7 @@ export function Engine({
       searchCtx.timedOut = false;
       searchCtx.enforceDeadline = iterDepth > 0;
       searchCtx.rootBestPacked = NO_PACKED_MOVE;
+      searchCtx.rootBestPromotion = null;
       searchCtx.rootRemainingDepth = 0;
 
       const score = searchNode(
@@ -948,7 +980,7 @@ export function Engine({
         const bound = searchCtx.lastBound;
         firstIterResult = {
           score,
-          action: unpackAction(searchCtx.rootBestPacked),
+          action: buildRootAction(searchCtx.rootBestPacked, searchCtx.rootBestPromotion),
           depth: 0,
           remainingDepth: searchCtx.rootRemainingDepth,
           bound,
@@ -964,7 +996,7 @@ export function Engine({
         const bound = searchCtx.lastBound;
         completedResult = {
           score,
-          action: unpackAction(searchCtx.rootBestPacked),
+          action: buildRootAction(searchCtx.rootBestPacked, searchCtx.rootBestPromotion),
           depth: 0,
           remainingDepth: searchCtx.rootRemainingDepth,
           bound,
@@ -1023,13 +1055,17 @@ export function Engine({
     _probeOutPacked.bound = 0;
     const ttHit = _tt.probePacked(h1, h2, curSide, depthKey, _probeOutPacked);
     const ttPacked = _probeOutPacked.packedMove;
-    if (!isDrawRisk && ttHit && isCachedPackedMoveLegal(board, ttPacked, curSide, depth)) {
+    const isRoot = depth === searchCtx.rootDepth;
+    if (!isDrawRisk &&
+        ttHit &&
+        !(isRoot && isPromoPacked(ttPacked)) &&
+        isCachedPackedMoveLegal(board, ttPacked, curSide, depth)) {
       const ttBound = _probeOutPacked.bound;
       const ttRemainingDepth = fromDepthKey(_probeOutPacked.depth);
       if (ttBound === TT_BOUND.EXACT) {
         this.cacheHits++;
         searchCtx.lastBound = TT_BOUND.EXACT;
-        if (depth === searchCtx.rootDepth) {
+        if (isRoot) {
           searchCtx.rootBestPacked = ttPacked;
           searchCtx.rootRemainingDepth = ttRemainingDepth;
         }
@@ -1043,7 +1079,7 @@ export function Engine({
       if (alpha >= beta) {
         this.cacheHits++;
         searchCtx.lastBound = ttBound;
-        if (depth === searchCtx.rootDepth) {
+        if (isRoot) {
           searchCtx.rootBestPacked = ttPacked;
           searchCtx.rootRemainingDepth = ttRemainingDepth;
         }
@@ -1060,7 +1096,7 @@ export function Engine({
     const moveCount = genPackedActions(board, curSide, moves);
     if (moveCount === 0) {
       searchCtx.lastBound = TT_BOUND.EXACT;
-      if (depth === searchCtx.rootDepth) {
+      if (isRoot) {
         searchCtx.rootBestPacked = NO_PACKED_MOVE;
         searchCtx.rootRemainingDepth = remainingDepth;
       }
@@ -1074,8 +1110,12 @@ export function Engine({
     const nextDepth = depth + 1;
     let bestScore = isMax ? -Infinity : Infinity;
     let bestPacked = NO_PACKED_MOVE;
+    let bestPromo = null;
     for (let i = 0; i < moveCount; i++) {
       const packedMove = moves[i];
+      if (isRoot) {
+        searchCtx.lastPromotion = null;
+      }
       const score = evalMovePacked(
         board, packedMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
       if (searchCtx.timedOut) {
@@ -1085,6 +1125,9 @@ export function Engine({
       if (isMax && bestScore < score) {
         bestScore = score;
         bestPacked = packedMove;
+        if (isRoot) {
+          bestPromo = searchCtx.lastPromotion;
+        }
         alpha = Math.max(alpha, bestScore);
         if (beta <= alpha) {
           break;
@@ -1092,6 +1135,9 @@ export function Engine({
       } else if (isMin && bestScore > score) {
         bestScore = score;
         bestPacked = packedMove;
+        if (isRoot) {
+          bestPromo = searchCtx.lastPromotion;
+        }
         beta = Math.min(beta, bestScore);
         if (beta <= alpha) {
           break;
@@ -1116,8 +1162,9 @@ export function Engine({
       _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
     }
     searchCtx.lastBound = bound;
-    if (depth === searchCtx.rootDepth) {
+    if (isRoot) {
       searchCtx.rootBestPacked = bestPacked;
+      searchCtx.rootBestPromotion = bestPromo;
       searchCtx.rootRemainingDepth = remainingDepth;
     }
     return bestScore;
