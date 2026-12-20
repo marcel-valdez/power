@@ -6,11 +6,21 @@ import {King} from '../../core/king.mjs';
 import {Rook} from '../../core/rook.mjs';
 import {GameStatus, Side, MoveType, PieceType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
-import {Engine, drawContemptScore, computeBoardBounds} from '../../ai/engine.mjs';
-import {TT_BOUND} from '../../ai/transpositionTable.mjs';
-import {genActions, evaluate} from '../../ai/eval.mjs';
+import {
+  Engine,
+  drawContemptScore,
+  computeBoardBounds,
+  isPackedMoveLegalMutable
+} from '../../ai/engine.mjs';
+import {
+  TT_BOUND,
+  MOVE_TYPE_CODE,
+  NO_PACKED_MOVE
+} from '../../ai/transpositionTable.mjs';
+import {genActions, genPackedActionsMutable, evaluate} from '../../ai/eval.mjs';
 import {computeBoardHash} from '../../ai/boardHash.mjs';
 import {fromBoard, MutableSearchBoard} from '../../ai/searchBoard.mjs';
+import {PERF_POSITIONS} from './arena/perfPositions.mjs';
 import {
   blkPawn, blkKnight, blkRook, whtPawn, whtKnight, whtRook, whtKing, blkKing
 } from '../../tests/power_test_utils.mjs';
@@ -1533,5 +1543,200 @@ addTest('B55 Star2 probing & dynamic bounds: exact parity vs bruteForceReference
     assert.equals(low.score <= ref.score + 3, true, `${name} narrow low fail-soft`);
     assert.equals(high.bound, TT_BOUND.LOWER, `${name} narrow high must be LOWER`);
     assert.equals(high.score >= ref.score - 3, true, `${name} narrow high fail-soft`);
+  }
+});
+
+addTest('B60 isPackedMoveLegalMutable: matches genPackedActionsMutable across perf positions & edge cases', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const toMut = (board) => {
+    const mb = new MutableSearchBoard();
+    mb._fastMode = true;
+    assert.equals(mb.loadFromBoard(board), true, 'loadFromBoard must succeed');
+    return mb;
+  };
+
+  // Exhaustive legal/type-mismatch check over all 12 perf positions for both sides.
+  const outMoves = new Int32Array(128);
+  for (const pos of PERF_POSITIONS) {
+    const board = Board.fromJson(pos.boardJson);
+    const mb = toMut(board);
+    for (const side of [Side.WHITE, Side.BLACK]) {
+      const n = genPackedActionsMutable(mb, side, outMoves);
+      const legalSet = new Set();
+      for (let i = 0; i < n; i++) {
+        const m = outMoves[i];
+        legalSet.add(m);
+        assert.equals(
+          isPackedMoveLegalMutable(mb, m, side),
+          true,
+          `${pos.id} ${side} legal move ${m} must be accepted`
+        );
+        // Changing move type code to any other value must be rejected.
+        const tc = (m >>> 12) & 0xF;
+        const altTc = (tc + 1) % 7;
+        const wrongType = (altTc << 12) | (m & 0xFFF);
+        assert.equals(
+          isPackedMoveLegalMutable(mb, wrongType, side),
+          false,
+          `${pos.id} ${side} wrong typeCode must be rejected`
+        );
+      }
+      // Wrong side & malformed words must be rejected.
+      assert.equals(isPackedMoveLegalMutable(mb, NO_PACKED_MOVE, side), false);
+      assert.equals(isPackedMoveLegalMutable(mb, 0x10000 | outMoves[0], side), false);
+      assert.equals(isPackedMoveLegalMutable(mb, (7 << 12) | (0 << 6) | 1, side), false);
+      assert.equals(isPackedMoveLegalMutable(mb, (0 << 12) | (40 << 6) | 1, side), false);
+      assert.equals(isPackedMoveLegalMutable(mb, (0 << 12) | (0 << 6) | 40, side), false);
+      assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 0, 0, 0, 0), side), false);
+      const opp = side === Side.WHITE ? Side.BLACK : Side.WHITE;
+      if (n > 0) {
+        assert.equals(isPackedMoveLegalMutable(mb, outMoves[0], opp), false);
+      }
+      assert.equals(legalSet.size, n, `${pos.id} ${side} unique generated moves`);
+    }
+  }
+
+  // Dedicated edge cases: castling, en passant, pawn 2-step, promo/sac/attack, knight jump, rook block, king.
+  {
+    const castleBoard = mkBoard([
+      new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: true }),
+      new Rook({ side: Side.WHITE, position: [0, 7], power: 0, canCastle: true }),
+      new Rook({ side: Side.WHITE, position: [4, 7], power: 0, canCastle: true }),
+      whtPawn(3, 7, 0), // blocks kingside castle
+      blkKing(2, 0, 0)
+    ]);
+    const mb = toMut(castleBoard);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 0, 7), Side.WHITE), true);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 4, 7), Side.WHITE), false);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 2, 7, 0, 7), Side.WHITE), false);
+    // King cannot move onto friendly piece.
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.ATTACK, 2, 7, 3, 7), Side.WHITE), false);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.SACRIFICE, 2, 7, 3, 7), Side.WHITE), false);
+  }
+  {
+    const epTarget = blkPawn(2, 3, 0);
+    const epBoard = mkBoard([
+      whtKing(2, 7, 0), blkKing(2, 0, 0),
+      whtPawn(1, 3, 0), epTarget
+    ], { enPassant: epTarget });
+    const mb = toMut(epBoard);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.EN_PASSANT_ATTACK, 1, 3, 2, 2), Side.WHITE), true);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.ATTACK, 1, 3, 2, 2), Side.WHITE), false);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.EN_PASSANT_ATTACK, 1, 3, 0, 2), Side.WHITE), false);
+    const noEpMb = toMut(mkBoard([whtKing(2, 7, 0), blkKing(2, 0, 0), whtPawn(1, 3, 0), blkPawn(2, 3, 0)]));
+    assert.equals(isPackedMoveLegalMutable(noEpMb, pack(MOVE_TYPE_CODE.EN_PASSANT_ATTACK, 1, 3, 2, 2), Side.WHITE), false);
+  }
+  {
+    const promoBoard = mkBoard([
+      whtKing(4, 7, 0), blkKing(4, 0, 0),
+      whtPawn(1, 1, 0),
+      whtRook(0, 0, 0),   // friendly piece on promo rank -> PROMOTION (sacrifice-promo)
+      blkKnight(2, 0, 0), // enemy piece on promo rank -> PROMOTION_ATTACK
+      whtPawn(3, 4, 0),
+      blkPawn(3, 3, 0)    // blocks 2-step push at (3,3)
+    ]);
+    const mb = toMut(promoBoard);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.PROMOTION, 1, 1, 1, 0), Side.WHITE), true);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 1, 1, 1, 0), Side.WHITE), false);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.PROMOTION, 1, 1, 0, 0), Side.WHITE), true);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.SACRIFICE, 1, 1, 0, 0), Side.WHITE), false);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.PROMOTION_ATTACK, 1, 1, 2, 0), Side.WHITE), true);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.ATTACK, 1, 1, 2, 0), Side.WHITE), false);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 3, 4, 3, 2), Side.WHITE), false);
+  }
+  {
+    const pieceBoard = mkBoard([
+      whtKing(4, 7, 0), blkKing(4, 0, 0),
+      whtKnight(2, 4, 0), whtPawn(2, 3, 0), // occupied mid north for knight jump
+      whtRook(0, 5, 0), blkPawn(0, 3, 0)    // blocks rook past (0,3)
+    ]);
+    const mb = toMut(pieceBoard);
+    // Knight jump over occupied mid (2,3) allowed; over empty mid (3,4) rejected.
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 2, 4, 2, 2), Side.WHITE), true);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 2, 4, 4, 4), Side.WHITE), false);
+    // Knight 1-step onto occupied friendly piece rejected.
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.SACRIFICE, 2, 4, 2, 3), Side.WHITE), false);
+    // Rook cannot pass through (0,3).
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.ATTACK, 0, 5, 0, 3), Side.WHITE), true);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 0, 5, 0, 2), Side.WHITE), false);
+    assert.equals(isPackedMoveLegalMutable(mb, pack(MOVE_TYPE_CODE.MOVE, 0, 5, 0, 1), Side.WHITE), false);
+  }
+});
+
+addTest('B60 staged ttMove-first: illegal TT hint falls back cleanly & exact parity with B37 sizing', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+
+  // Board with a clear tactic where staged ttMove-first hits both cutoffs and non-cutoffs.
+  const board = mkBoard([
+    whtKing(2, 7, 0), whtRook(1, 5, 0), whtPawn(3, 4, 0),
+    blkKing(2, 0, 0), blkRook(2, 2, 0), blkPawn(1, 3, 0)
+  ]);
+
+  const ref = bruteForceReference(board, Side.WHITE, 2);
+  const engine = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+
+  // Seed a bogus illegal shallow hint on a child board so depth check fails and ONLY
+  // the ttMove-first hint path can see it; isPackedMoveLegalMutable must reject it cleanly.
+  const child = board.makeMove([3, 4], [3, 3]);
+  const childHash = computeBoardHash(child);
+  engine.blackCache.set(childHash, {
+    score: 99,
+    action: { src: [2, 2], dst: [0, 0], type: MoveType.CASTLE }, // completely illegal!
+    remainingDepth: 0,
+    bound: TT_BOUND.LOWER
+  });
+
+  utils.disableLogging();
+  const res = engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(isLegalAction(board, Side.WHITE, res.action), true, 'must return legal move');
+  assert.equals(Math.abs(res.score - ref.score) < 1e-9, true, `got ${res.score}, ref ${ref.score}`);
+
+  // Re-running on same board warms evalCache & TT cleanly with exact parity.
+  utils.disableLogging();
+  const res2 = engine.computeMove(board);
+  utils.enableLogging();
+  assert.equals(Math.abs(res2.score - ref.score) < 1e-9, true, `second run got ${res2.score}, ref ${ref.score}`);
+  assert.equals(engine.cacheHits > 0, true, 'expected TT hit on repeated search');
+});
+
+addTest('B60 staged ttMove-first: exact d2 parity vs bruteForceReference across representative PERF_POSITIONS', () => {
+  const sampleIds = [
+    'pos-03-midgame-en-passant',
+    'pos-05-midgame-rook-open-file-castle',
+    'pos-07-tactical-black-king-threat',
+    'pos-09-promotion-race',
+    'pos-12-endgame-5-pieces'
+  ];
+  for (const id of sampleIds) {
+    const pos = PERF_POSITIONS.find((p) => p.id === id);
+    const board = Board.fromJson(pos.boardJson);
+    const engine = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    utils.disableLogging();
+    const res = engine.computeMove(board);
+    utils.enableLogging();
+    assert.equals(isLegalAction(board, Side.WHITE, res.action), true, `${id} legal`);
+    const ref = bruteForceReference(board, Side.WHITE, 2);
+    assert.equals(
+      Math.abs(res.score - ref.score) < 1e-9,
+      true,
+      `${id}: got ${res.score}, ref ${ref.score}`
+    );
   }
 });
