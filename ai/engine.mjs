@@ -188,12 +188,14 @@ const computeSideNonKingMax = (
  * - Non-King upper bounds cover max XY (0.75), mobility, power-diff usefulAttackCount
  *   (Rook: 2*diff, Knight: 2+3*diff, King: 4), passed pawn (0.5), promo threat (4.5),
  *   and promotion to max(R, N, P) when reachable.
- * - Draw contempt is in [-4, +3]; terminal win/loss is +/-184 (excluded when plies === 0
- *   or when plies === 1 && !isKnownCapture proves no immediate King attack/suicide).
+ * - Draw contempt is kingDiff + clamp(-0.15 - 0.35 * matDiff, -4, +3), bounded by
+ *   [pKMin - eKMax - 4, pKMax - eKMin + 3]; terminal win/loss is +/-184 (excluded
+ *   when plies === 0 or when plies === 1 && !isKnownCapture proves no immediate King attack/suicide).
  */
 export const computeBoardBounds = (
   board, playingSide, nextCurSide, maxPlies, out = new Float64Array(2),
-  isKnownCapture = false, promoSrcSq = -1
+  isKnownCapture = false, promoSrcSq = -1,
+  captureSrcSq = -1, captureDstSq = -1, excludeTerminals = false
 ) => {
   if (board._isMutable !== true || board.gameStatus !== GameStatus.IN_PROGRESS) {
     out[0] = VALUE_MIN;
@@ -314,19 +316,57 @@ export const computeBoardBounds = (
   let hi = pKMax + pNKMaxSum - eKMin + 0.001;
 
   if (plies >= 1) {
-    if (lo > -4.0) lo = -4.0;
-    if (hi < 3.0) hi = 3.0;
-    if (plies === 1 && !isKnownCapture) {
-      if (nBit === pBit) {
-        if (hi < KING_SCORE && canSideAttackSquare(codes, pBit, eKingSq)) hi = KING_SCORE;
-        if (lo > -KING_SCORE && isKingAdjacentToEnemy(codes, pBit, pKingSq)) lo = -KING_SCORE;
+    const drawLo = pKMin - eKMax - 4.0;
+    const drawHi = pKMax - eKMin + 3.0;
+    if (lo > drawLo) lo = drawLo;
+    if (hi < drawHi) hi = drawHi;
+    if (!excludeTerminals) {
+      if (plies === 1 && !isKnownCapture) {
+        if (nBit === pBit) {
+          if (hi < KING_SCORE && canSideAttackSquare(codes, pBit, eKingSq)) hi = KING_SCORE;
+          if (lo > -KING_SCORE && isKingAdjacentToEnemy(codes, pBit, pKingSq)) lo = -KING_SCORE;
+        } else {
+          if (lo > -KING_SCORE && canSideAttackSquare(codes, nBit, pKingSq)) lo = -KING_SCORE;
+          if (hi < KING_SCORE && isKingAdjacentToEnemy(codes, nBit, eKingSq)) hi = KING_SCORE;
+        }
+      } else if (plies === 2 && isKnownCapture && captureSrcSq >= 0 && captureDstSq >= 0 &&
+          (codes[captureDstSq] & 7) !== 4) {
+        const oBit = nBit ^ 8;
+        const curKingSq = nBit === pBit ? pKingSq : eKingSq;
+        const oppKingSq = nBit === pBit ? eKingSq : pKingSq;
+        const savedSrc = codes[captureSrcSq];
+        const savedDst = codes[captureDstSq];
+        const at = savedSrc & 7;
+        const isEP = savedDst === 0;
+        // Ply 1 clears captureSrcSq in both outcomes; WIN also occupies captureDstSq
+        // (and clears epCapSq for en passant). Check exact reachable +/-184 terminals.
+        codes[captureSrcSq] = 0;
+        const dx = SQ_X_BOUND[oppKingSq] - SQ_X_BOUND[captureDstSq];
+        const dy = SQ_Y_BOUND[oppKingSq] - SQ_Y_BOUND[captureDstSq];
+        const dstAdj = dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1;
+        const canNWin = dstAdj || isKingAdjacentToEnemy(codes, oBit, oppKingSq);
+        let canNLose = at === 4 || canSideAttackSquare(codes, oBit, curKingSq);
+        if (!canNLose && isEP) {
+          const epCapSq = SQ_Y_BOUND[captureSrcSq] * 5 + SQ_X_BOUND[captureDstSq];
+          const savedEp = codes[epCapSq];
+          codes[captureDstSq] = savedSrc;
+          codes[epCapSq] = 0;
+          canNLose = canSideAttackSquare(codes, oBit, curKingSq);
+          codes[epCapSq] = savedEp;
+          codes[captureDstSq] = savedDst;
+        }
+        codes[captureSrcSq] = savedSrc;
+        if (nBit === pBit) {
+          if (hi < KING_SCORE && canNWin) hi = KING_SCORE;
+          if (lo > -KING_SCORE && canNLose) lo = -KING_SCORE;
+        } else {
+          if (lo > -KING_SCORE && canNWin) lo = -KING_SCORE;
+          if (hi < KING_SCORE && canNLose) hi = KING_SCORE;
+        }
       } else {
-        if (lo > -KING_SCORE && canSideAttackSquare(codes, nBit, pKingSq)) lo = -KING_SCORE;
-        if (hi < KING_SCORE && isKingAdjacentToEnemy(codes, nBit, eKingSq)) hi = KING_SCORE;
+        if (lo > -KING_SCORE) lo = -KING_SCORE;
+        if (hi < KING_SCORE) hi = KING_SCORE;
       }
-    } else {
-      if (lo > -KING_SCORE) lo = -KING_SCORE;
-      if (hi < KING_SCORE) hi = KING_SCORE;
     }
   }
 
@@ -420,6 +460,7 @@ const findKingSq = (codes, sideBit) => {
 
 export const drawContemptScore = (board, playingSide) => {
   let matDiff = 0;
+  let kingDiff = 0;
   if (board._isMutable === true) {
     const codes = board._codes;
     const powers = board._powers;
@@ -428,6 +469,11 @@ export const drawContemptScore = (board, playingSide) => {
       const code = codes[sq];
       if (code === 0) continue;
       const t = code & 7;
+      if (t === 4) {
+        const kVal = kingScoreBoundAt(powers[sq]);
+        kingDiff += (code & 8) === sideBit ? kVal : -kVal;
+        continue;
+      }
       let base = 0;
       if (t === 1) base = 1.0;
       else if (t === 2) base = 2.5;
@@ -446,6 +492,11 @@ export const drawContemptScore = (board, playingSide) => {
         if (piece === null || piece === undefined) {
           continue;
         }
+        if (piece.type === PieceType.KING) {
+          const kVal = kingScoreBoundAt(piece.power || 0);
+          kingDiff += piece.side === playingSide ? kVal : -kVal;
+          continue;
+        }
         let base = 0;
         if (piece.type === PieceType.PAWN) {
           base = 1.0;
@@ -462,10 +513,10 @@ export const drawContemptScore = (board, playingSide) => {
       }
     }
   }
-  const raw = -0.15 - 0.35 * matDiff;
-  if (raw < -4.0) return -4.0;
-  if (raw > 3.0) return 3.0;
-  return raw;
+  let nonKing = -0.15 - 0.35 * matDiff;
+  if (nonKing < -4.0) nonKing = -4.0;
+  else if (nonKing > 3.0) nonKing = 3.0;
+  return nonKing + kingDiff;
 };
 
 const TARGET_PIECE_VALUES = Object.freeze({
@@ -492,6 +543,10 @@ const EVAL_STM_LO_1 = SIDE_TO_MOVE_LO[1];
 
 const QUIET_PRIO_W = new Int16Array(40);
 const QUIET_PRIO_B = new Int16Array(40);
+const QUIET_HIST_SIZE = 2 * 40 * 40; // 3200: [sideHistBase + srcIdx * 40 + dstIdx]
+const QUIET_HIST_MAX = 400; // max quiet prio = 530 + 400 = 930 < 1000 (CASTLE)
+const isMoveOrCastle = (tc) =>
+  tc === MOVE_TYPE_CODE.MOVE || tc === MOVE_TYPE_CODE.CASTLE;
 for (let sq = 0; sq < 40; sq++) {
   const x = SQ_X[sq];
   const y = SQ_Y[sq];
@@ -504,7 +559,9 @@ for (let sq = 0; sq < 40; sq++) {
  * Computes a deterministic move-ordering priority (higher is searched first)
  * so alpha-beta/Star1 cutoffs trigger early and PV/TT best moves are tried first.
  */
-const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) => {
+export const getPackedMovePriority = (
+  board, packedMove, curSide, preferredPackedMove, quietHistory = null
+) => {
   if (packedMove === preferredPackedMove && preferredPackedMove !== NO_PACKED_MOVE) {
     return 10000;
   }
@@ -553,8 +610,9 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
         return 6000 + Math.round(winOdds * 50);
       }
       const ev = winOdds * TARGET_CODE_VALUES[dt] - (1 - winOdds) * TARGET_CODE_VALUES[at];
-      if (winOdds < 0.5 && ev < 0) {
-        return 200 + Math.round(ev * 20);
+      if (ev < 0 || (at === 4 && winOdds < 0.75)) {
+        const p = 200 + Math.round(ev * 20);
+        return p < 0 ? 0 : p;
       }
       return 2000 + Math.round(ev * 100);
     }
@@ -565,7 +623,14 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
       const dstY = SQ_Y[dstIdx];
       const rankBonus = curSide === Side.WHITE ? (7 - dstY) : dstY;
       const centerBonus = dstX === 2 ? 2 : (dstX === 1 || dstX === 3 ? 1 : 0);
-      return 500 + rankBonus * 4 + centerBonus;
+      let p = 500 + rankBonus * 4 + centerBonus;
+      if (quietHistory !== null && srcIdx < 40 && dstIdx < 40) {
+        const h = quietHistory[(curSide === Side.BLACK ? 1600 : 0) + srcIdx * 40 + dstIdx];
+        if (h > 0) {
+          p += h > QUIET_HIST_MAX ? QUIET_HIST_MAX : h;
+        }
+      }
+      return p;
     }
     case MOVE_TYPE_CODE.SACRIFICE:
       return 100;
@@ -606,14 +671,27 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
       return 6000 + Math.round(winOdds * 50);
     }
     const targetValue = defender ? (TARGET_PIECE_VALUES[defender.type] || 0) : 0;
-    return 2000 + targetValue * 100 + Math.round(winOdds * 50);
+    const attackerValue = attacker ? (TARGET_PIECE_VALUES[attacker.type] || 0) : 0;
+    const ev = winOdds * targetValue - (1 - winOdds) * attackerValue;
+    if (ev < 0 || (attacker && attacker.type === PieceType.KING && winOdds < 0.75)) {
+      const p = 200 + Math.round(ev * 20);
+      return p < 0 ? 0 : p;
+    }
+    return 2000 + Math.round(ev * 100);
   }
   case MOVE_TYPE_CODE.CASTLE:
     return 1000;
   case MOVE_TYPE_CODE.MOVE: {
     const rankBonus = curSide === Side.WHITE ? (7 - dstY) : dstY;
     const centerBonus = dstX === 2 ? 2 : (dstX === 1 || dstX === 3 ? 1 : 0);
-    return 500 + rankBonus * 4 + centerBonus;
+    let p = 500 + rankBonus * 4 + centerBonus;
+    if (quietHistory !== null && srcIdx < 40 && dstIdx < 40) {
+      const h = quietHistory[(curSide === Side.BLACK ? 1600 : 0) + srcIdx * 40 + dstIdx];
+      if (h > 0) {
+        p += h > QUIET_HIST_MAX ? QUIET_HIST_MAX : h;
+      }
+    }
+    return p;
   }
   case MOVE_TYPE_CODE.SACRIFICE:
     return 100;
@@ -622,7 +700,9 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
   }
 };
 
-const orderPackedMoves = (board, moves, count, curSide, preferredPackedMove) => {
+export const orderPackedMoves = (
+  board, moves, count, curSide, preferredPackedMove, quietHistory = null
+) => {
   if (count <= 1) {
     return;
   }
@@ -631,12 +711,22 @@ const orderPackedMoves = (board, moves, count, curSide, preferredPackedMove) => 
     const codes = board._codes;
     const powers = board._powers;
     const quietPrio = curSide === Side.WHITE ? QUIET_PRIO_W : QUIET_PRIO_B;
+    const sideHistBase = curSide === Side.BLACK ? 1600 : 0;
+    const hasHist = quietHistory !== null;
     for (let i = 0; i < count; i++) {
       const m = moves[i];
       let p;
       const typeCode = m >>> 12;
       if (typeCode === MOVE_TYPE_CODE.MOVE) {
-        p = quietPrio[m & 0x3F];
+        const dstIdx = m & 0x3F;
+        p = quietPrio[dstIdx];
+        if (hasHist) {
+          const srcIdx = (m >>> 6) & 0x3F;
+          const h = quietHistory[sideHistBase + srcIdx * 40 + dstIdx];
+          if (h > 0) {
+            p += h > QUIET_HIST_MAX ? QUIET_HIST_MAX : h;
+          }
+        }
       } else if (typeCode === MOVE_TYPE_CODE.ATTACK ||
                  typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
         const srcIdx = (m >>> 6) & 0x3F;
@@ -658,12 +748,14 @@ const orderPackedMoves = (board, moves, count, curSide, preferredPackedMove) => 
           p = 6000 + Math.round(winOdds * 50);
         } else {
           const ev = winOdds * TARGET_CODE_VALUES[dt] - (1 - winOdds) * TARGET_CODE_VALUES[at];
-          p = (winOdds < 0.5 && ev < 0)
-            ? 200 + Math.round(ev * 20)
-            : 2000 + Math.round(ev * 100);
-          // Clamp defensively (e.g. King-attacks-Pawn as winOdds -> 0) so sign bit 31 stays 0.
-          if (p < 0) {
-            p = 0;
+          if (ev < 0 || (at === 4 && winOdds < 0.75)) {
+            p = 200 + Math.round(ev * 20);
+            // Clamp defensively (e.g. King-attacks-Pawn as winOdds -> 0) so sign bit 31 stays 0.
+            if (p < 0) {
+              p = 0;
+            }
+          } else {
+            p = 2000 + Math.round(ev * 100);
           }
         }
       } else if (typeCode === MOVE_TYPE_CODE.SACRIFICE) {
@@ -705,7 +797,7 @@ const orderPackedMoves = (board, moves, count, curSide, preferredPackedMove) => 
   } else {
     for (let i = 0; i < count; i++) {
       const m = moves[i];
-      let p = getPackedMovePriority(board, m, curSide, preferredPackedMove);
+      let p = getPackedMovePriority(board, m, curSide, preferredPackedMove, quietHistory);
       if (p < 0) {
         p = 0;
       }
@@ -824,6 +916,84 @@ export const recordKillerMove = (killer1, killer2, depth, packedMove) => {
       killer1[depth] = packedMove;
     }
   }
+};
+
+/**
+ * Stably reorders packed root moves by descending previous-iteration scores,
+ * keeping `preferred` (pvPacked) strictly at index 0 when present there.
+ * Populates `outSortKeys[i]` with each move's matched previous score (or NaN).
+ */
+export const orderRootMovesByPrevScores = (
+  moves, count, preferred, prevMoves, prevScores, prevCount, outSortKeys
+) => {
+  if (count <= 0) {
+    return;
+  }
+  for (let i = 0; i < count; i++) {
+    const mv = moves[i] & 0xFFFF;
+    let found = NaN;
+    for (let j = 0; j < prevCount; j++) {
+      if (prevMoves[j] === mv) {
+        found = prevScores[j];
+        break;
+      }
+    }
+    outSortKeys[i] = found;
+  }
+  if (count <= 1 || prevCount <= 0) {
+    return;
+  }
+  const startIdx = (preferred !== NO_PACKED_MOVE && (moves[0] & 0xFFFF) === preferred) ? 1 : 0;
+  for (let i = startIdx + 1; i < count; i++) {
+    const packed = moves[i];
+    const key = outSortKeys[i];
+    const cmpKey = key === key ? key : -Infinity;
+    let j = i - 1;
+    while (j >= startIdx) {
+      const prevKey = outSortKeys[j];
+      const prevCmp = prevKey === prevKey ? prevKey : -Infinity;
+      if (prevCmp >= cmpKey) {
+        break;
+      }
+      moves[j + 1] = moves[j];
+      outSortKeys[j + 1] = prevKey;
+      j--;
+    }
+    moves[j + 1] = packed;
+    outSortKeys[j + 1] = key;
+  }
+};
+
+/**
+ * B40: Decides whether to adopt the best completed root move from a timed-out
+ * iteration instead of reverting to the previous iteration's PV.
+ */
+export const shouldRescueRootPartial = (
+  timedOut, rescueActive, move0Done, move0Score, prevBestScore,
+  partialBest, prevBestPacked, partialScore
+) => {
+  if (!timedOut || !rescueActive || !move0Done || partialBest === NO_PACKED_MOVE) {
+    return false;
+  }
+  return move0Score <= prevBestScore - 1.5 ||
+    (partialBest !== prevBestPacked && partialScore > move0Score);
+};
+
+/**
+ * B56: Moves that must never be skipped by late-budget root-tail pruning:
+ * promotions, promotion-attacks, and attacks targeting a King.
+ */
+export const isRootTailPruneProtected = (packedMove, codes) => {
+  const tc = (packedMove >>> 12) & 0xF;
+  if (tc === MOVE_TYPE_CODE.PROMOTION || tc === MOVE_TYPE_CODE.PROMOTION_ATTACK) {
+    return true;
+  }
+  if (tc === MOVE_TYPE_CODE.ATTACK || tc === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
+    if (codes !== null && codes !== undefined && (codes[packedMove & 0x3F] & 7) === 4) {
+      return true;
+    }
+  }
+  return false;
 };
 
 export const isPackedMoveLegalMutable = (board, packedMove, curSide) => {
@@ -1016,9 +1186,15 @@ export function Engine({
   const _plyMoves = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
   const _counterMoves = new Int32Array(1600);
   const _followUpMoves = new Int32Array(1600);
+  const _quietHistory = new Int16Array(QUIET_HIST_SIZE);
   const _moveStack = new Int32Array(MAX_PLY).fill(-1);
   const _killer1 = new Int32Array(MAX_PLY).fill(NO_PACKED_MOVE);
   const _killer2 = new Int32Array(MAX_PLY).fill(NO_PACKED_MOVE);
+  const _rootPrevMoves = new Int32Array(128);
+  const _rootPrevScores = new Float64Array(128);
+  const _rootCurMoves = new Int32Array(128);
+  const _rootCurScores = new Float64Array(128);
+  const _rootSortKeys = new Float64Array(128);
   const _mutableBoard = new MutableSearchBoard();
   _mutableBoard._fastMode = true;
 
@@ -1029,8 +1205,15 @@ export function Engine({
   this._killer2 = _killer2;
   this._evalKeys = _evalKeys;
   this._evalVals = _evalVals;
+  this._counterMoves = _counterMoves;
   this._followUpMoves = _followUpMoves;
+  this._quietHistory = _quietHistory;
   this._moveStack = _moveStack;
+  this._rootPrevMoves = _rootPrevMoves;
+  this._rootPrevScores = _rootPrevScores;
+  this.rootPrevCount = 0;
+  this.rootRescueCount = 0;
+  this.rootTailPrunedCount = 0;
   this.cacheHits = 0;
   this.evalCacheHits = 0;
   this.killerCutoffs = 0;
@@ -1042,6 +1225,18 @@ export function Engine({
   };
   // END: analytics
 
+
+  const recordQuietHistory = (curSide, packedMove, remainingDepth) => {
+    const srcIdx = (packedMove >>> 6) & 0x3F;
+    const dstIdx = packedMove & 0x3F;
+    if (srcIdx >= 40 || dstIdx >= 40) {
+      return;
+    }
+    const idx = (curSide === Side.BLACK ? 1600 : 0) + srcIdx * 40 + dstIdx;
+    const bonus = remainingDepth > 0 ? remainingDepth * remainingDepth : 1;
+    const nextVal = _quietHistory[idx] + bonus;
+    _quietHistory[idx] = nextVal > QUIET_HIST_MAX ? QUIET_HIST_MAX : nextVal;
+  };
 
   const nextSide = (side) => {
     return side === Side.WHITE ? Side.BLACK : Side.WHITE;
@@ -1212,7 +1407,7 @@ export function Engine({
 
   const evalMutableBranch = (
     board, x1, y1, x2, y2, typeCode, outcome, isPromo,
-    alpha, beta, oppSide, nextDepth, depthLimit, searchCtx
+    alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, prevMoveKey = -1
   ) => {
     if (!isPromo) {
       if (typeCode === MOVE_TYPE_CODE.ATTACK) {
@@ -1222,7 +1417,7 @@ export function Engine({
         return s;
       }
       board.makeMoveCoords(x1, y1, x2, y2, typeCode, outcome, null);
-      const s = searchNode(board, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE);
+      const s = searchNode(board, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE, prevMoveKey);
       board.unmakeMove();
       return s;
     }
@@ -1469,7 +1664,15 @@ export function Engine({
       const promoSrcSq = typeCode === MOVE_TYPE_CODE.PROMOTION_ATTACK ? y1 * 5 + x1 : -1;
       computeBoardBounds(
         board, playingSide, nextSide(oppSide), depthLimit + 2 - nextDepth,
-        _boundBuf, true, promoSrcSq);
+        _boundBuf, true, promoSrcSq, y1 * 5 + x1, y2 * 5 + x2);
+      effNodeMin = _boundBuf[0];
+      effNodeMax = _boundBuf[1];
+    } else if (!isInterior && !Number.isNaN(fixedV1) && nodeMin === VALUE_MIN && nodeMax === VALUE_MAX) {
+      // Frontier chance node with terminal fixedV1 (+/-184): outcome2 is non-terminal (or draw).
+      const promoSrcSq = isPromo2 ? y1 * 5 + x1 : -1;
+      computeBoardBounds(
+        board, playingSide, nextSide(oppSide), 1,
+        _boundBuf, true, promoSrcSq, -1, -1, true);
       effNodeMin = _boundBuf[0];
       effNodeMax = _boundBuf[1];
     }
@@ -1627,14 +1830,16 @@ export function Engine({
     const y2 = (dstIdx / 5) | 0;
 
     const moveDepth = nextDepth - 1;
+    const isTrackedQuiet = isMoveOrCastle(typeCode);
+    const curMoveKey = (isTrackedQuiet && srcIdx < 40 && dstIdx < 40) ? (srcIdx * 40 + dstIdx) : -1;
     if (moveDepth >= 0 && moveDepth < MAX_PLY) {
-      _moveStack[moveDepth] = typeCode === MOVE_TYPE_CODE.MOVE ? (srcIdx * 40 + dstIdx) : -1;
+      _moveStack[moveDepth] = curMoveKey;
     }
 
     if (board._isMutable === true) {
       if (typeCode === MOVE_TYPE_CODE.MOVE) {
         board.makeQuietMove(x1, y1, x2, y2);
-        const s = searchNode(board, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE, srcIdx * 40 + dstIdx);
+        const s = searchNode(board, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE, curMoveKey);
         board.unmakeQuietMove();
         return s;
       }
@@ -1642,7 +1847,7 @@ export function Engine({
           typeCode === MOVE_TYPE_CODE.SACRIFICE) {
         return evalMutableBranch(
           board, x1, y1, x2, y2, typeCode, EngineOutcome.NONE, false,
-          alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, curMoveKey);
       }
       if (typeCode === MOVE_TYPE_CODE.PROMOTION) {
         return evalMutableBranch(
@@ -1698,7 +1903,7 @@ export function Engine({
       const nextBoard = isSB
         ? board.applyActionCoords(x1, y1, x2, y2, MOVE_TYPE_BY_CODE[typeCode])
         : board.makeMove([x1, y1], [x2, y2]);
-      return searchNode(nextBoard, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE);
+      return searchNode(nextBoard, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE, curMoveKey);
     }
 
     if (typeCode === MOVE_TYPE_CODE.PROMOTION) {
@@ -1825,7 +2030,9 @@ export function Engine({
       beta: rootBeta = Infinity,
       curSide = playingSide
     } = state;
+    const isTimeCapped = timeLimitMillis <= 5000;
     const searchCtx = {
+      startMs,
       deadlineMs: startMs + timeLimitMillis,
       timedOut: false,
       nodes: 0,
@@ -1835,7 +2042,20 @@ export function Engine({
       rootDepth: depth,
       rootBestPacked: NO_PACKED_MOVE,
       rootBestPromotion: null,
-      rootRemainingDepth: 0
+      rootRemainingDepth: 0,
+      rootRecordScores: false,
+      rootPrevCount: 0,
+      rootCurCount: 0,
+      rootRescueActive: false,
+      rootMove0Done: false,
+      rootMove0Score: NaN,
+      rootPartialBest: NO_PACKED_MOVE,
+      rootPartialScore: -Infinity,
+      rootPartialPromotion: null,
+      rootPrevBestPacked: NO_PACKED_MOVE,
+      rootPrevBestScore: NaN,
+      rootTailPruneEligible: false,
+      tailPruneElapsedThreshold: timeLimitMillis * 0.65
     };
 
     const buildRootAction = (packedMove, promotion) => {
@@ -1870,8 +2090,14 @@ export function Engine({
     this.evalCacheHits = 0;
     this.killerCutoffs = 0;
     this.followUpCutoffs = 0;
+    this.rootPrevCount = 0;
+    this.rootRescueCount = 0;
+    this.rootTailPrunedCount = 0;
     _counterMoves.fill(0);
     _followUpMoves.fill(0);
+    for (let i = 0; i < QUIET_HIST_SIZE; i++) {
+      _quietHistory[i] >>= 1;
+    }
     _moveStack.fill(-1);
     _killer1.fill(NO_PACKED_MOVE);
     _killer2.fill(NO_PACKED_MOVE);
@@ -1919,6 +2145,25 @@ export function Engine({
       searchCtx.rootBestPacked = NO_PACKED_MOVE;
       searchCtx.rootBestPromotion = null;
       searchCtx.rootRemainingDepth = 0;
+      searchCtx.rootRecordScores = iterDepth >= 1;
+      searchCtx.rootPrevCount = iterDepth >= 2 ? this.rootPrevCount : 0;
+      searchCtx.rootCurCount = 0;
+      searchCtx.rootRescueActive = isTimeCapped &&
+        iterDepth >= 2 &&
+        searchCtx.enforceDeadline &&
+        pvPacked !== NO_PACKED_MOVE &&
+        completedResult !== null;
+      searchCtx.rootMove0Done = false;
+      searchCtx.rootMove0Score = NaN;
+      searchCtx.rootPartialBest = NO_PACKED_MOVE;
+      searchCtx.rootPartialScore = -Infinity;
+      searchCtx.rootPartialPromotion = null;
+      searchCtx.rootPrevBestPacked = pvPacked;
+      searchCtx.rootPrevBestScore = completedResult !== null ? completedResult.score : NaN;
+      searchCtx.rootTailPruneEligible = isTimeCapped &&
+        iterDepth >= 4 &&
+        searchCtx.enforceDeadline &&
+        this.rootPrevCount > 0;
 
       const score = searchNode(
         searchBoard, rootAlpha, rootBeta, curSide, depth, iterDepth, searchCtx, pvPacked);
@@ -1935,7 +2180,40 @@ export function Engine({
       }
 
       if (searchCtx.timedOut) {
+        if (shouldRescueRootPartial(
+              true,
+              searchCtx.rootRescueActive,
+              searchCtx.rootMove0Done,
+              searchCtx.rootMove0Score,
+              searchCtx.rootPrevBestScore,
+              searchCtx.rootPartialBest,
+              searchCtx.rootPrevBestPacked,
+              searchCtx.rootPartialScore)) {
+          const promo = isPromoPacked(searchCtx.rootPartialBest)
+            ? (searchCtx.rootPartialPromotion !== null
+              ? searchCtx.rootPartialPromotion
+              : PieceType.ROOK)
+            : null;
+          completedResult = {
+            score: searchCtx.rootPartialScore,
+            action: buildRootAction(searchCtx.rootPartialBest, promo),
+            depth: 0,
+            remainingDepth: iterDepth,
+            bound: TT_BOUND.LOWER,
+            flag: TT_BOUND_FLAG[TT_BOUND.LOWER]
+          };
+          this.rootRescueCount++;
+        }
         break;
+      }
+
+      if (searchCtx.rootCurCount > 0) {
+        const n = searchCtx.rootCurCount;
+        for (let k = 0; k < n; k++) {
+          _rootPrevMoves[k] = _rootCurMoves[k];
+          _rootPrevScores[k] = _rootCurScores[k];
+        }
+        this.rootPrevCount = n;
       }
 
       if (searchCtx.rootBestPacked !== NO_PACKED_MOVE) {
@@ -2082,13 +2360,17 @@ export function Engine({
       }
       if (beta <= alpha) {
         recordKillerMove(_killer1, _killer2, depth, preferred);
-        if (prevMoveKey >= 0 && prevMoveKey < 1600 &&
-            ((preferred >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-          _counterMoves[prevMoveKey] = preferred;
-        }
-        if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 &&
-            ((preferred >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-          _followUpMoves[prevOwnMoveKey] = preferred;
+        const prefTc = (preferred >>> 12) & 0xF;
+        if (isMoveOrCastle(prefTc)) {
+          if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+            _counterMoves[prevMoveKey] = preferred;
+          }
+          if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+            _followUpMoves[prevOwnMoveKey] = preferred;
+          }
+          if (prefTc === MOVE_TYPE_CODE.MOVE) {
+            recordQuietHistory(curSide, preferred, remainingDepth);
+          }
         }
         const bound = bestScore <= alphaWindow
           ? TT_BOUND.UPPER
@@ -2172,26 +2454,29 @@ export function Engine({
           bestPacked = mv;
           alpha = Math.max(alpha, bestScore);
           if (beta <= alpha) {
+            const mvTc = (mv >>> 12) & 0xF;
+            const mvTrack = isMoveOrCastle(mvTc);
             if (curSlot >= 2) {
               this.killerCutoffs++;
               recordKillerMove(_killer1, _killer2, depth, mv);
-              if (prevMoveKey >= 0 && prevMoveKey < 1600 &&
-                  ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-                _counterMoves[prevMoveKey] = mv;
-              }
-              if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 &&
-                  ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-                _followUpMoves[prevOwnMoveKey] = mv;
+              if (mvTrack) {
+                if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+                  _counterMoves[prevMoveKey] = mv;
+                }
+                if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+                  _followUpMoves[prevOwnMoveKey] = mv;
+                }
               }
             } else if (curSlot === 0) {
               this.followUpCutoffs++;
-              if (prevMoveKey >= 0 && prevMoveKey < 1600 &&
-                  ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
+              if (prevMoveKey >= 0 && prevMoveKey < 1600 && mvTrack) {
                 _counterMoves[prevMoveKey] = mv;
               }
-            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 &&
-                ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
+            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 && mvTrack) {
               _followUpMoves[prevOwnMoveKey] = mv;
+            }
+            if (mvTc === MOVE_TYPE_CODE.MOVE) {
+              recordQuietHistory(curSide, mv, remainingDepth);
             }
             const bound = bestScore <= alphaWindow
               ? TT_BOUND.UPPER
@@ -2207,26 +2492,29 @@ export function Engine({
           bestPacked = mv;
           beta = Math.min(beta, bestScore);
           if (beta <= alpha) {
+            const mvTc = (mv >>> 12) & 0xF;
+            const mvTrack = isMoveOrCastle(mvTc);
             if (curSlot >= 2) {
               this.killerCutoffs++;
               recordKillerMove(_killer1, _killer2, depth, mv);
-              if (prevMoveKey >= 0 && prevMoveKey < 1600 &&
-                  ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-                _counterMoves[prevMoveKey] = mv;
-              }
-              if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 &&
-                  ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-                _followUpMoves[prevOwnMoveKey] = mv;
+              if (mvTrack) {
+                if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+                  _counterMoves[prevMoveKey] = mv;
+                }
+                if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+                  _followUpMoves[prevOwnMoveKey] = mv;
+                }
               }
             } else if (curSlot === 0) {
               this.followUpCutoffs++;
-              if (prevMoveKey >= 0 && prevMoveKey < 1600 &&
-                  ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
+              if (prevMoveKey >= 0 && prevMoveKey < 1600 && mvTrack) {
                 _counterMoves[prevMoveKey] = mv;
               }
-            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 &&
-                ((mv >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
+            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 && mvTrack) {
               _followUpMoves[prevOwnMoveKey] = mv;
+            }
+            if (mvTc === MOVE_TYPE_CODE.MOVE) {
+              recordQuietHistory(curSide, mv, remainingDepth);
             }
             const bound = bestScore <= alphaWindow
               ? TT_BOUND.UPPER
@@ -2268,7 +2556,8 @@ export function Engine({
     }
     orderPackedMoves(
       board, moves, orderCount, curSide,
-      skipPreferred !== NO_PACKED_MOVE ? NO_PACKED_MOVE : preferred);
+      skipPreferred !== NO_PACKED_MOVE ? NO_PACKED_MOVE : preferred,
+      _quietHistory);
     if (skipCm === NO_PACKED_MOVE && cmMove !== 0 && cmMove !== preferred &&
         cmMove !== skipFu && orderCount > 1) {
       const startIdx = skipPreferred !== NO_PACKED_MOVE ? 0 : 1;
@@ -2290,8 +2579,39 @@ export function Engine({
       }
     }
 
+    const useRootPrevOrder = isRoot && searchCtx.rootPrevCount > 0;
+    if (useRootPrevOrder) {
+      orderRootMovesByPrevScores(
+        moves, orderCount,
+        skipPreferred !== NO_PACKED_MOVE ? NO_PACKED_MOVE : preferred,
+        _rootPrevMoves, _rootPrevScores, searchCtx.rootPrevCount,
+        _rootSortKeys);
+    }
+
+    let rootTailPrunedHere = false;
     for (let i = 0; i < orderCount; i++) {
       const packedMove = moves[i] & 0xFFFF;
+      if (isRoot &&
+          searchCtx.rootTailPruneEligible &&
+          i >= 4 &&
+          alpha !== -Infinity &&
+          useRootPrevOrder) {
+        const prevScore = _rootSortKeys[i];
+        if (!Number.isNaN(prevScore) &&
+            (alpha - prevScore) > 6.0 &&
+            (nowMs() - searchCtx.startMs) >= searchCtx.tailPruneElapsedThreshold &&
+            !isRootTailPruneProtected(
+              packedMove, board._isMutable === true ? board._codes : null)) {
+          this.rootTailPrunedCount++;
+          rootTailPrunedHere = true;
+          if (searchCtx.rootRecordScores && searchCtx.rootCurCount < 128) {
+            const idx = searchCtx.rootCurCount++;
+            _rootCurMoves[idx] = packedMove;
+            _rootCurScores[idx] = prevScore;
+          }
+          continue;
+        }
+      }
       if (isRoot) {
         searchCtx.lastPromotion = null;
       }
@@ -2337,6 +2657,25 @@ export function Engine({
         return NaN;
       }
 
+      if (isRoot) {
+        if (searchCtx.rootRecordScores && searchCtx.rootCurCount < 128) {
+          const idx = searchCtx.rootCurCount++;
+          _rootCurMoves[idx] = packedMove;
+          _rootCurScores[idx] = score;
+        }
+        if (searchCtx.rootRescueActive) {
+          if (packedMove === searchCtx.rootPrevBestPacked) {
+            searchCtx.rootMove0Done = true;
+            searchCtx.rootMove0Score = score;
+          }
+          if (isMax && score > searchCtx.rootPartialScore) {
+            searchCtx.rootPartialScore = score;
+            searchCtx.rootPartialBest = packedMove;
+            searchCtx.rootPartialPromotion = searchCtx.lastPromotion;
+          }
+        }
+      }
+
       if (isMax && bestScore < score) {
         bestScore = score;
         bestPacked = packedMove;
@@ -2346,11 +2685,17 @@ export function Engine({
         alpha = Math.max(alpha, bestScore);
         if (beta <= alpha) {
           recordKillerMove(_killer1, _killer2, depth, packedMove);
-          if (prevMoveKey >= 0 && prevMoveKey < 1600 && ((packedMove >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-            _counterMoves[prevMoveKey] = packedMove;
-          }
-          if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 && ((packedMove >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-            _followUpMoves[prevOwnMoveKey] = packedMove;
+          const pmTc = (packedMove >>> 12) & 0xF;
+          if (isMoveOrCastle(pmTc)) {
+            if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+              _counterMoves[prevMoveKey] = packedMove;
+            }
+            if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+              _followUpMoves[prevOwnMoveKey] = packedMove;
+            }
+            if (pmTc === MOVE_TYPE_CODE.MOVE) {
+              recordQuietHistory(curSide, packedMove, remainingDepth);
+            }
           }
           break;
         }
@@ -2363,11 +2708,17 @@ export function Engine({
         beta = Math.min(beta, bestScore);
         if (beta <= alpha) {
           recordKillerMove(_killer1, _killer2, depth, packedMove);
-          if (prevMoveKey >= 0 && prevMoveKey < 1600 && ((packedMove >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-            _counterMoves[prevMoveKey] = packedMove;
-          }
-          if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 && ((packedMove >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
-            _followUpMoves[prevOwnMoveKey] = packedMove;
+          const pmTc = (packedMove >>> 12) & 0xF;
+          if (isMoveOrCastle(pmTc)) {
+            if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+              _counterMoves[prevMoveKey] = packedMove;
+            }
+            if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+              _followUpMoves[prevOwnMoveKey] = packedMove;
+            }
+            if (pmTc === MOVE_TYPE_CODE.MOVE) {
+              recordQuietHistory(curSide, packedMove, remainingDepth);
+            }
           }
           break;
         }
@@ -2379,7 +2730,9 @@ export function Engine({
     }
 
     let bound;
-    if (bestScore <= alphaWindow) {
+    if (rootTailPrunedHere) {
+      bound = TT_BOUND.LOWER;
+    } else if (bestScore <= alphaWindow) {
       bound = TT_BOUND.UPPER;
     } else if (bestScore >= betaWindow) {
       bound = TT_BOUND.LOWER;
@@ -2387,7 +2740,7 @@ export function Engine({
       bound = TT_BOUND.EXACT;
     }
 
-    if (!isDrawRisk) {
+    if (!isDrawRisk && !rootTailPrunedHere) {
       _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
     }
     searchCtx.lastBound = bound;
@@ -2403,6 +2756,7 @@ export function Engine({
     _tt.clear();
     _evalVals.fill(NaN);
     _followUpMoves.fill(0);
+    _quietHistory.fill(0);
     _moveStack.fill(-1);
     _killer1.fill(NO_PACKED_MOVE);
     _killer2.fill(NO_PACKED_MOVE);
@@ -2410,6 +2764,9 @@ export function Engine({
     this.evalCacheHits = 0;
     this.killerCutoffs = 0;
     this.followUpCutoffs = 0;
+    this.rootPrevCount = 0;
+    this.rootRescueCount = 0;
+    this.rootTailPrunedCount = 0;
   };
   this._resetCache = resetCache;
   this.resetCache = resetCache;
