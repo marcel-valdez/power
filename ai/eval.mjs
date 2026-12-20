@@ -49,9 +49,13 @@ const PAWN_BASE_LUT_W = new Float64Array(40 * 33);
 const PAWN_BASE_LUT_B = new Float64Array(40 * 33);
 
 const ROOK_STEP = new Int8Array([-5, 5, 1, -1]);
+const ROOK_STEP_B = new Int8Array([5, -5, 1, -1]);
 const ROOK_LEN = new Uint8Array(40 * 4);
+const ROOK_LEN_B = new Uint8Array(40 * 4);
 const KNIGHT_MID_SQ = new Int8Array(40 * 8);
 const KNIGHT_JUMP_SQ = new Int8Array(40 * 8);
+const KNIGHT_MID_SQ_W = new Int8Array(40 * 8);
+const KNIGHT_JUMP_SQ_W = new Int8Array(40 * 8);
 
 const ROOK_XY_WHITE = new Float64Array(40);
 const ROOK_XY_BLACK = new Float64Array(40);
@@ -109,6 +113,10 @@ const initialize = () => {
       ROOK_LEN[rb + 1] = 7 - y;
       ROOK_LEN[rb + 2] = 4 - x;
       ROOK_LEN[rb + 3] = x;
+      ROOK_LEN_B[rb] = 7 - y;
+      ROOK_LEN_B[rb + 1] = y;
+      ROOK_LEN_B[rb + 2] = 4 - x;
+      ROOK_LEN_B[rb + 3] = x;
 
       const kb = idx << 3;
       for (let d = 0; d < 8; d++) {
@@ -124,6 +132,17 @@ const initialize = () => {
           const jx = mx + dx;
           const jy = my + dy;
           KNIGHT_JUMP_SQ[kb + d] = (jy < 0 || jy >= 8 || jx < 0 || jx >= 5) ? -1 : (jy * 5 + jx);
+        }
+        const dyW = KNIGHT_DY_WHITE[d];
+        const myW = y + dyW;
+        if (myW < 0 || myW >= 8 || mx < 0 || mx >= 5) {
+          KNIGHT_MID_SQ_W[kb + d] = -1;
+          KNIGHT_JUMP_SQ_W[kb + d] = -1;
+        } else {
+          KNIGHT_MID_SQ_W[kb + d] = myW * 5 + mx;
+          const jxW = mx + dx;
+          const jyW = myW + dyW;
+          KNIGHT_JUMP_SQ_W[kb + d] = (jyW < 0 || jyW >= 8 || jxW < 0 || jxW >= 5) ? -1 : (jyW * 5 + jxW);
         }
       }
     }
@@ -1011,7 +1030,172 @@ const genPackedActionsStd8x5 = (board, rows, side, outMoves) => {
   return count;
 };
 
+/**
+ * Zero-object packed Int32 move generator over MutableSearchBoard._codes/_castles.
+ * Exact unsorted order parity with genPackedActionsStd8x5.
+ */
+export const genPackedActionsMutable = (board, side, outMoves) => {
+  const codes = board._codes;
+  const castles = board._castles;
+  const isWhite = side === Side.WHITE;
+  const sideBit = isWhite ? 0 : 8;
+  const dirSq = isWhite ? -5 : 5;
+  const promoY = isWhite ? 0 : 7;
+  const rookSteps = isWhite ? ROOK_STEP : ROOK_STEP_B;
+  const rookLens = isWhite ? ROOK_LEN : ROOK_LEN_B;
+  const kMid = isWhite ? KNIGHT_MID_SQ_W : KNIGHT_MID_SQ;
+  const kJump = isWhite ? KNIGHT_JUMP_SQ_W : KNIGHT_JUMP_SQ;
+  const ep = board.enPassant;
+  const hasEp = ep !== null && ep !== undefined && ep.side !== side;
+  const epX = hasEp ? ep.x : -1;
+  const epY = hasEp ? ep.y : -1;
+  let count = 0;
+
+  for (let sq = 0; sq < 40; sq++) {
+    const code = codes[sq];
+    if (code === 0 || (code & 8) !== sideBit) {
+      continue;
+    }
+    const pType = code & 7;
+    const srcShift = sq << 6;
+
+    if (pType === 3) {
+      const rb = sq << 2;
+      for (let d = 0; d < 4; d++) {
+        const len = rookLens[rb + d];
+        if (len === 0) continue;
+        const step = rookSteps[d];
+        let tSq = sq;
+        for (let s = 0; s < len; s++) {
+          tSq += step;
+          const tc = codes[tSq];
+          if (tc === 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | tSq;
+          } else {
+            if ((tc & 8) !== sideBit) {
+              outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | tSq;
+            } else if ((tc & 7) !== 4) {
+              outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | tSq;
+            }
+            break;
+          }
+        }
+      }
+    } else if (pType === 2) {
+      const kb = sq << 3;
+      let jumpMask = 0;
+      for (let d = 0; d < 8; d++) {
+        const mSq = kMid[kb + d];
+        if (mSq < 0) continue;
+        if (codes[mSq] === 0) {
+          outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | mSq;
+        } else {
+          jumpMask |= (1 << d);
+        }
+      }
+      if (jumpMask !== 0) {
+        for (let d = 0; d < 8; d++) {
+          if ((jumpMask & (1 << d)) === 0) continue;
+          const jSq = kJump[kb + d];
+          if (jSq < 0) continue;
+          const tc = codes[jSq];
+          if (tc === 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | jSq;
+          } else if ((tc & 8) !== sideBit) {
+            outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | jSq;
+          } else if ((tc & 7) !== 4) {
+            outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | jSq;
+          }
+        }
+      }
+    } else if (pType === 1) {
+      const y = SQ_Y[sq];
+      const ny1 = isWhite ? y - 1 : y + 1;
+      if (ny1 < 0 || ny1 >= 8) continue;
+      const fSq = sq + dirSq;
+      if (codes[fSq] === 0) {
+        const tc1 = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.MOVE;
+        outMoves[count++] = (tc1 << 12) | srcShift | fSq;
+        const fSq2 = fSq + dirSq;
+        if (fSq2 >= 0 && fSq2 < 40 && codes[fSq2] === 0) {
+          const ny2 = isWhite ? ny1 - 1 : ny1 + 1;
+          const tc2 = ny2 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.MOVE;
+          outMoves[count++] = (tc2 << 12) | srcShift | fSq2;
+        }
+      }
+      const x = SQ_X[sq];
+      if (x > 0) {
+        const dSq = fSq - 1;
+        const tc = codes[dSq];
+        if (tc !== 0) {
+          if ((tc & 8) === sideBit) {
+            if ((tc & 7) !== 4) {
+              const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.SACRIFICE;
+              outMoves[count++] = (mt << 12) | srcShift | dSq;
+            }
+          } else {
+            const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
+            outMoves[count++] = (mt << 12) | srcShift | dSq;
+          }
+        } else if (hasEp && epX === x - 1 && epY === y) {
+          outMoves[count++] = (MOVE_TYPE_CODE.EN_PASSANT_ATTACK << 12) | srcShift | dSq;
+        }
+      }
+      if (x < 4) {
+        const dSq = fSq + 1;
+        const tc = codes[dSq];
+        if (tc !== 0) {
+          if ((tc & 8) === sideBit) {
+            if ((tc & 7) !== 4) {
+              const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.SACRIFICE;
+              outMoves[count++] = (mt << 12) | srcShift | dSq;
+            }
+          } else {
+            const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
+            outMoves[count++] = (mt << 12) | srcShift | dSq;
+          }
+        } else if (hasEp && epX === x + 1 && epY === y) {
+          outMoves[count++] = (MOVE_TYPE_CODE.EN_PASSANT_ATTACK << 12) | srcShift | dSq;
+        }
+      }
+    } else {
+      const kb = sq << 3;
+      for (let d = 0; d < 8; d++) {
+        const tSq = kMid[kb + d];
+        if (tSq < 0) continue;
+        const tc = codes[tSq];
+        if (tc === 0) {
+          outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | tSq;
+        } else if ((tc & 8) !== sideBit) {
+          outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | tSq;
+        }
+      }
+      if (castles[sq] !== 0) {
+        const x = SQ_X[sq];
+        if (x >= 2 && codes[sq - 1] === 0) {
+          const rSq = sq - 2;
+          const rc = codes[rSq];
+          if ((rc & 7) === 3 && (rc & 8) === sideBit && castles[rSq] !== 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.CASTLE << 12) | srcShift | rSq;
+          }
+        }
+        if (x <= 2 && codes[sq + 1] === 0) {
+          const rSq = sq + 2;
+          const rc = codes[rSq];
+          if ((rc & 7) === 3 && (rc & 8) === sideBit && castles[rSq] !== 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.CASTLE << 12) | srcShift | rSq;
+          }
+        }
+      }
+    }
+  }
+  return count;
+};
+
 export const genPackedActions = (board, side, outMoves) => {
+  if (board._isMutable === true) {
+    return genPackedActionsMutable(board, side, outMoves);
+  }
   const rows = board.getRows();
   if (board._isFastBoard === true || isStd8x5Board(rows)) {
     return genPackedActionsStd8x5(board, rows, side, outMoves);
