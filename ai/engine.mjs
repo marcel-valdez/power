@@ -48,6 +48,375 @@ import {SearchBoard, MutableSearchBoard} from '../ai/searchBoard.mjs';
 const VALUE_MIN = -600;
 const VALUE_MAX = 600;
 const DRAW_RISK_HALF_MOVE_THRESHOLD = 34;
+const KING_SCORE = 184;
+const ROOK_SCORE = 5.0;
+const KNIGHT_SCORE = 2.5;
+const PAWN_SCORE = 1.0;
+
+// Exact conserved potential for sacrifice chains: phi(p) = p + 1 (p >= 0), 0.5 (p < 0).
+const sacPower = (ownerPow, sacPow) => {
+  if (ownerPow < 0) {
+    if (ownerPow > sacPow) return ownerPow;
+    if (ownerPow === sacPow) return ownerPow + 1;
+    return sacPow;
+  }
+  if (sacPow < 0) return ownerPow;
+  return ownerPow + sacPow + 1;
+};
+
+const kingScoreBoundAt = (pow) =>
+  KING_SCORE * (Math.trunc((1 + winOddsFast(pow, 0)) * 1000) / 1000);
+
+const SQ_X_BOUND = new Int8Array(40);
+const SQ_Y_BOUND = new Int8Array(40);
+for (let sq = 0; sq < 40; sq++) {
+  SQ_X_BOUND[sq] = sq % 5;
+  SQ_Y_BOUND[sq] = (sq / 5) | 0;
+}
+
+const ALL_DX = new Int8Array([0, 0, 1, -1, 1, 1, -1, -1]);
+const ALL_DY = new Int8Array([-1, 1, 0, 0, -1, 1, -1, 1]);
+
+/**
+ * Checks whether `side` has at least one legal attack onto `targetSq` in a single ply.
+ * Used for exact 1-ply terminal exclusion in computeBoardBounds.
+ */
+const canSideAttackSquare = (codes, sideBit, targetSq) => {
+  const tx = SQ_X_BOUND[targetSq];
+  const ty = SQ_Y_BOUND[targetSq];
+  const wantRook = sideBit | 3;
+  const wantKnight = sideBit | 2;
+  const wantPawn = sideBit | 1;
+  const wantKing = sideBit | 4;
+
+  // Rook rays (4 orthogonal)
+  for (let d = 0; d < 4; d++) {
+    const dx = ALL_DX[d];
+    const dy = ALL_DY[d];
+    let x = tx + dx;
+    let y = ty + dy;
+    while (x >= 0 && x < 5 && y >= 0 && y < 8) {
+      const c = codes[y * 5 + x];
+      if (c !== 0) {
+        if (c === wantRook) return true;
+        break;
+      }
+      x += dx;
+      y += dy;
+    }
+  }
+  // Knight jumps (2 steps over occupied mid) & King (1 step)
+  for (let d = 0; d < 8; d++) {
+    const dx = ALL_DX[d];
+    const dy = ALL_DY[d];
+    const mx = tx + dx;
+    const my = ty + dy;
+    if (mx < 0 || mx >= 5 || my < 0 || my >= 8) continue;
+    const mc = codes[my * 5 + mx];
+    if (mc === wantKing) return true;
+    if (mc !== 0) {
+      const jx = mx + dx;
+      const jy = my + dy;
+      if (jx >= 0 && jx < 5 && jy >= 0 && jy < 8 && codes[jy * 5 + jx] === wantKnight) {
+        return true;
+      }
+    }
+  }
+  // Pawn diagonal attack (white pawn attacks upward from ty+1; black downward from ty-1)
+  const py = sideBit === 0 ? ty + 1 : ty - 1;
+  if (py >= 0 && py < 8) {
+    if (tx > 0 && codes[py * 5 + tx - 1] === wantPawn) return true;
+    if (tx < 4 && codes[py * 5 + tx + 1] === wantPawn) return true;
+  }
+  return false;
+};
+
+const isKingAdjacentToEnemy = (codes, sideBit, kingSq) => {
+  const kx = SQ_X_BOUND[kingSq];
+  const ky = SQ_Y_BOUND[kingSq];
+  for (let d = 0; d < 8; d++) {
+    const nx = kx + ALL_DX[d];
+    const ny = ky + ALL_DY[d];
+    if (nx < 0 || nx >= 5 || ny < 0 || ny >= 8) continue;
+    const c = codes[ny * 5 + nx];
+    if (c !== 0 && (c & 8) !== sideBit) return true;
+  }
+  return false;
+};
+
+const computeSideNonKingMax = (
+  r, n, pPromo, pNear, pFar, nkCount, maxNK1, maxNK2, phi, hasPromo, sPlies,
+  eNK, eMinNK, minPowDrop
+) => {
+  if (nkCount === 0) return 0;
+  let maxPow = maxNK1;
+  if (hasPromo && maxPow < 0) maxPow = 0;
+  if (sPlies >= 1 && nkCount > 1) {
+    if (sPlies === 1) {
+      const s = sacPower(maxNK1, maxNK2);
+      if (s > maxPow) maxPow = s;
+    } else {
+      const cap = Math.floor(phi) - 1;
+      if (cap > maxPow) maxPow = cap;
+    }
+  }
+  const diff = eNK > 0 ? Math.max(0, maxPow - (eMinNK - minPowDrop)) : 0;
+  const odds = winOddsFast(maxPow, 0);
+  const eHitsR = eNK + 1 < 4 ? eNK + 1 : 4;
+  const eHitsN = eNK + 1 < 8 ? eNK + 1 : 8;
+  const rMax = ROOK_SCORE * (1.75 + odds + (11 + Math.max(4, 2 * diff) * eHitsR) / 40.0);
+  const nMax = KNIGHT_SCORE * (1.75 + odds + (8 + Math.max(4, 2 + 3 * diff) * eHitsN) / 40.0);
+  const pNearMax = PAWN_SCORE * (6.75 + odds);
+  const pFarMax = PAWN_SCORE * (2.25 + odds);
+  const promoMax = Math.max(pNearMax, rMax, nMax);
+  return r * rMax + n * nMax + pPromo * promoMax + pNear * pNearMax + pFar * pFarMax;
+};
+
+/**
+ * Computes a provably sound [minScore, maxScore] bound for any node reachable
+ * from MutableSearchBoard `board` in <= `maxPlies` plies with `nextCurSide` to move.
+ *
+ * Proof summary (from ai/eval.mjs & core/board.mjs):
+ * - Kings can NEVER sacrifice or be sacrificed onto (core/board.mjs, core/king.mjs),
+ *   so King power is monotonically non-increasing: kPow - minPowDrop <= kPow' <= kPow.
+ * - Non-King potential Phi(p) = (p >= 0 ? p + 1 : 0.5) is non-increasing under
+ *   sacrifice, attack (-1), and capture; promoting a pawn resets power to 0, which:
+ *   - raises Phi(p < 0) from 0.5 -> 1.0 (+0.5) and clamps NKMaxPow >= 0;
+ *   - drops power > 0 to 0, clamping minNK <= 0 for enemy usefulAttackCount.
+ * - With `isKnownCapture = true`, ply 1 is a fixed non-sacrifice capture by
+ *   `nextCurSide` (only `promoSrcSq` may promote on ply 1 and starts subtree at power 0).
+ * - Non-King upper bounds cover max XY (0.75), mobility, power-diff usefulAttackCount
+ *   (Rook: 2*diff, Knight: 2+3*diff, King: 4), passed pawn (0.5), promo threat (4.5),
+ *   and promotion to max(R, N, P) when reachable.
+ * - Draw contempt is in [-4, +3]; terminal win/loss is +/-184 (excluded when plies === 0
+ *   or when plies === 1 && !isKnownCapture proves no immediate King attack/suicide).
+ */
+export const computeBoardBounds = (
+  board, playingSide, nextCurSide, maxPlies, out = new Float64Array(2),
+  isKnownCapture = false, promoSrcSq = -1
+) => {
+  if (board._isMutable !== true || board.gameStatus !== GameStatus.IN_PROGRESS) {
+    out[0] = VALUE_MIN;
+    out[1] = VALUE_MAX;
+    return out;
+  }
+  const codes = board._codes;
+  const powers = board._powers;
+  const pBit = playingSide === Side.BLACK ? 8 : 0;
+  const nBit = nextCurSide === Side.BLACK ? 8 : 0;
+  const plies = maxPlies > 0 ? maxPlies : 0;
+  let minPowDrop;
+  let pPlies;
+  let ePlies;
+  if (isKnownCapture) {
+    const subPlies = plies > 1 ? plies - 1 : 0;
+    const oppPlies = (subPlies + 1) >> 1;
+    const curPlies = subPlies >> 1;
+    minPowDrop = subPlies + 1;
+    pPlies = nBit === pBit ? curPlies : oppPlies;
+    ePlies = nBit === pBit ? oppPlies : curPlies;
+  } else {
+    minPowDrop = plies;
+    const firstPlies = (plies + 1) >> 1;
+    const secondPlies = plies >> 1;
+    pPlies = nBit === pBit ? firstPlies : secondPlies;
+    ePlies = nBit === pBit ? secondPlies : firstPlies;
+  }
+
+  let pHasKing = false; let eHasKing = false;
+  let pKingSq = -1; let eKingSq = -1;
+  let pKPow = 0; let eKPow = 0;
+  let pR = 0; let pN = 0; let pPFar = 0; let pPNear = 0; let pPPromo = 0; let pNK = 0;
+  let eR = 0; let eN = 0; let ePFar = 0; let ePNear = 0; let ePPromo = 0; let eNK = 0;
+  let pMinNK = 1e9; let pMaxNK1 = -1e9; let pMaxNK2 = -1e9; let pPhi = 0;
+  let eMinNK = 1e9; let eMaxNK1 = -1e9; let eMaxNK2 = -1e9; let ePhi = 0;
+
+  for (let sq = 0; sq < 40; sq++) {
+    const c = codes[sq];
+    if (c === 0) continue;
+    const t = c & 7;
+    const rawPow = powers[sq];
+    if ((c & 8) === pBit) {
+      if (t === 4) {
+        pHasKing = true;
+        pKingSq = sq;
+        pKPow = rawPow;
+      } else {
+        pNK++;
+        const isKnownPromo = sq === promoSrcSq;
+        const pow = isKnownPromo ? 0 : rawPow;
+        let canPromo = isKnownPromo;
+        if (t === 3) pR++;
+        else if (t === 2) pN++;
+        else if (isKnownPromo) {
+          pPPromo++;
+        } else {
+          const y = SQ_Y_BOUND[sq];
+          const minDist = (pBit === 0 ? y : 7 - y) - 2 * pPlies;
+          if (minDist <= 0) { pPPromo++; canPromo = true; }
+          else if (minDist <= 2) pPNear++;
+          else pPFar++;
+        }
+        pPhi += (canPromo && pow < 0) ? 1.0 : (pow >= 0 ? pow + 1 : 0.5);
+        if (pow < pMinNK) pMinNK = pow;
+        if (canPromo && pMinNK > 0) pMinNK = 0;
+        if (pow >= pMaxNK1) { pMaxNK2 = pMaxNK1; pMaxNK1 = pow; }
+        else if (pow > pMaxNK2) { pMaxNK2 = pow; }
+      }
+    } else {
+      if (t === 4) {
+        eHasKing = true;
+        eKingSq = sq;
+        eKPow = rawPow;
+      } else {
+        eNK++;
+        const isKnownPromo = sq === promoSrcSq;
+        const pow = isKnownPromo ? 0 : rawPow;
+        let canPromo = isKnownPromo;
+        if (t === 3) eR++;
+        else if (t === 2) eN++;
+        else if (isKnownPromo) {
+          ePPromo++;
+        } else {
+          const y = SQ_Y_BOUND[sq];
+          const minDist = (pBit === 0 ? 7 - y : y) - 2 * ePlies;
+          if (minDist <= 0) { ePPromo++; canPromo = true; }
+          else if (minDist <= 2) ePNear++;
+          else ePFar++;
+        }
+        ePhi += (canPromo && pow < 0) ? 1.0 : (pow >= 0 ? pow + 1 : 0.5);
+        if (pow < eMinNK) eMinNK = pow;
+        if (canPromo && eMinNK > 0) eMinNK = 0;
+        if (pow >= eMaxNK1) { eMaxNK2 = eMaxNK1; eMaxNK1 = pow; }
+        else if (pow > eMaxNK2) { eMaxNK2 = pow; }
+      }
+    }
+  }
+
+  if (!pHasKing || !eHasKing) {
+    out[0] = VALUE_MIN;
+    out[1] = VALUE_MAX;
+    return out;
+  }
+
+  const pKMin = kingScoreBoundAt(pKPow - minPowDrop);
+  const pKMax = kingScoreBoundAt(pKPow);
+  const eKMin = kingScoreBoundAt(eKPow - minPowDrop);
+  const eKMax = kingScoreBoundAt(eKPow);
+  const pNKMaxSum = computeSideNonKingMax(
+    pR, pN, pPPromo, pPNear, pPFar, pNK, pMaxNK1, pMaxNK2, pPhi, pPPromo > 0, pPlies,
+    eNK, eMinNK, minPowDrop);
+  const eNKMaxSum = computeSideNonKingMax(
+    eR, eN, ePPromo, ePNear, ePFar, eNK, eMaxNK1, eMaxNK2, ePhi, ePPromo > 0, ePlies,
+    pNK, pMinNK, minPowDrop);
+
+  let lo = pKMin - eKMax - eNKMaxSum - 0.001;
+  let hi = pKMax + pNKMaxSum - eKMin + 0.001;
+
+  if (plies >= 1) {
+    if (lo > -4.0) lo = -4.0;
+    if (hi < 3.0) hi = 3.0;
+    if (plies === 1 && !isKnownCapture) {
+      if (nBit === pBit) {
+        if (hi < KING_SCORE && canSideAttackSquare(codes, pBit, eKingSq)) hi = KING_SCORE;
+        if (lo > -KING_SCORE && isKingAdjacentToEnemy(codes, pBit, pKingSq)) lo = -KING_SCORE;
+      } else {
+        if (lo > -KING_SCORE && canSideAttackSquare(codes, nBit, pKingSq)) lo = -KING_SCORE;
+        if (hi < KING_SCORE && isKingAdjacentToEnemy(codes, nBit, eKingSq)) hi = KING_SCORE;
+      }
+    } else {
+      if (lo > -KING_SCORE) lo = -KING_SCORE;
+      if (hi < KING_SCORE) hi = KING_SCORE;
+    }
+  }
+
+  out[0] = lo < VALUE_MIN ? VALUE_MIN : lo;
+  out[1] = hi > VALUE_MAX ? VALUE_MAX : hi;
+  return out;
+};
+
+/**
+ * Finds a single O(1) legal capture by `side` onto `targetSq` (preferring non-King attacker).
+ * Returns NO_PACKED_MOVE if none exists.
+ */
+const findCaptureOntoSquare = (board, side, targetSq) => {
+  const codes = board._codes;
+  const sideBit = side === Side.BLACK ? 8 : 0;
+  const tc = codes[targetSq];
+  if (tc === 0 || (tc & 8) === sideBit) return NO_PACKED_MOVE;
+  const tx = SQ_X_BOUND[targetSq];
+  const ty = SQ_Y_BOUND[targetSq];
+  const promoY = sideBit === 0 ? 0 : 7;
+  const wantRook = sideBit | 3;
+  const wantKnight = sideBit | 2;
+  const wantPawn = sideBit | 1;
+  const wantKing = sideBit | 4;
+  let kingSrc = -1;
+
+  for (let d = 0; d < 4; d++) {
+    const dx = ALL_DX[d];
+    const dy = ALL_DY[d];
+    let x = tx + dx;
+    let y = ty + dy;
+    while (x >= 0 && x < 5 && y >= 0 && y < 8) {
+      const s = y * 5 + x;
+      const c = codes[s];
+      if (c !== 0) {
+        if (c === wantRook) {
+          return (MOVE_TYPE_CODE.ATTACK << 12) | (s << 6) | targetSq;
+        }
+        break;
+      }
+      x += dx;
+      y += dy;
+    }
+  }
+  const py = sideBit === 0 ? ty + 1 : ty - 1;
+  if (py >= 0 && py < 8) {
+    const mt = ty === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
+    if (tx > 0) {
+      const s = py * 5 + tx - 1;
+      if (codes[s] === wantPawn) return (mt << 12) | (s << 6) | targetSq;
+    }
+    if (tx < 4) {
+      const s = py * 5 + tx + 1;
+      if (codes[s] === wantPawn) return (mt << 12) | (s << 6) | targetSq;
+    }
+  }
+  for (let d = 0; d < 8; d++) {
+    const dx = ALL_DX[d];
+    const dy = ALL_DY[d];
+    const mx = tx + dx;
+    const my = ty + dy;
+    if (mx < 0 || mx >= 5 || my < 0 || my >= 8) continue;
+    const ms = my * 5 + mx;
+    const mc = codes[ms];
+    if (mc === wantKing) {
+      kingSrc = ms;
+    } else if (mc !== 0) {
+      const jx = mx + dx;
+      const jy = my + dy;
+      if (jx >= 0 && jx < 5 && jy >= 0 && jy < 8) {
+        const js = jy * 5 + jx;
+        if (codes[js] === wantKnight) {
+          return (MOVE_TYPE_CODE.ATTACK << 12) | (js << 6) | targetSq;
+        }
+      }
+    }
+  }
+  if (kingSrc >= 0) {
+    return (MOVE_TYPE_CODE.ATTACK << 12) | (kingSrc << 6) | targetSq;
+  }
+  return NO_PACKED_MOVE;
+};
+
+const findKingSq = (codes, sideBit) => {
+  const want = sideBit | 4;
+  for (let sq = 0; sq < 40; sq++) {
+    if (codes[sq] === want) return sq;
+  }
+  return -1;
+};
 
 export const drawContemptScore = (board, playingSide) => {
   let matDiff = 0;
@@ -395,6 +764,10 @@ export function Engine({
   const _evalStm = new Uint8Array(EVAL_CACHE_SIZE);
   const _hashBuf = new Uint32Array(2);
   const _probeOutPacked = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
+  const _boundBuf = new Float64Array(2);
+  const _boundBuf2 = new Float64Array(2);
+  const _star2ProbeOut = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
+  let _star2DidPrune = false;
   const _plyMoves = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
   const _plyPrios = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
   const _counterMoves = new Int32Array(1600);
@@ -638,8 +1011,169 @@ export function Engine({
   };
 
   /**
-   * Lazy Star1 two-outcome chance node using in-place make/unmake.
-   * Branch 2 is never made or searched if branch 1 produces a Star1 cutoff.
+   * Star2 single-reply King-capture probe on outcome1, continuing searchNode on
+   * the already-made board when no cutoff occurs. Returns NaN when not applicable
+   * (caller runs evalMutableBranch); otherwise writes searchCtx.lastBound and returns v1 or pruned bound.
+   */
+  const tryStar2KingProbe = (
+    board, x1, y1, x2, y2, typeCode, outcome1, p1, p2,
+    alpha, beta, a1, b1, effNodeMin, effNodeMax, oppSide, nextDepth, depthLimit, searchCtx
+  ) => {
+    const isAtk = typeCode === MOVE_TYPE_CODE.ATTACK;
+    _star2DidPrune = false;
+    if (isAtk) {
+      board.makeAttackMove(x1, y1, x2, y2, outcome1 === EngineOutcome.ALWAYS_WIN);
+    } else {
+      board.makeMoveCoords(x1, y1, x2, y2, typeCode, outcome1, null);
+    }
+    const isDrawRisk1 = board._hasRepRisk || board.halfMoveClock >= DRAW_RISK_HALF_MOVE_THRESHOLD;
+    let probeMove = NO_PACKED_MOVE;
+    if (board.gameStatus === GameStatus.IN_PROGRESS &&
+        board._isSearchRep !== true &&
+        !isDrawRisk1) {
+      const oppKingSq = findKingSq(board._codes, oppSide === Side.BLACK ? 0 : 8);
+      if (oppKingSq >= 0) {
+        const kingCap = findCaptureOntoSquare(board, oppSide, oppKingSq);
+        if (kingCap !== NO_PACKED_MOVE) {
+          _star2ProbeOut.packedMove = NO_PACKED_MOVE;
+          const reqDepthKey = toDepthKey(Math.max(0, Math.min(MAX_TT_DEPTH, depthLimit - nextDepth)));
+          const ttSufficient = _tt.probePacked(board._h1, board._h2, oppSide, reqDepthKey, _star2ProbeOut) &&
+            (_star2ProbeOut.bound === TT_BOUND.EXACT ||
+             (_star2ProbeOut.bound === TT_BOUND.LOWER && _star2ProbeOut.score >= b1) ||
+             (_star2ProbeOut.bound === TT_BOUND.UPPER && _star2ProbeOut.score <= a1));
+          if (!ttSufficient) {
+            probeMove = kingCap;
+            const replyOpp = nextSide(oppSide);
+            if (oppSide !== playingSide) {
+              const ps = evalMovePacked(
+                board, probeMove, a1, a1 + PVS_EPS, replyOpp, nextDepth + 1, depthLimit, searchCtx);
+              if (searchCtx.timedOut) {
+                if (isAtk) board.unmakeAttackMove();
+                else board.unmakeMove();
+                return NaN;
+              }
+              if (ps <= a1 && searchCtx.lastBound !== TT_BOUND.LOWER) {
+                const uE = p1 * ps + p2 * effNodeMax;
+                if (uE <= alpha) {
+                  if (isAtk) board.unmakeAttackMove();
+                  else board.unmakeMove();
+                  searchCtx.lastBound = TT_BOUND.UPPER;
+                  _star2DidPrune = true;
+                  return uE;
+                }
+              }
+            } else {
+              const ps = evalMovePacked(
+                board, probeMove, b1 - PVS_EPS, b1, replyOpp, nextDepth + 1, depthLimit, searchCtx);
+              if (searchCtx.timedOut) {
+                if (isAtk) board.unmakeAttackMove();
+                else board.unmakeMove();
+                return NaN;
+              }
+              if (ps >= b1 && searchCtx.lastBound !== TT_BOUND.UPPER) {
+                const lE = p1 * ps + p2 * effNodeMin;
+                if (lE >= beta) {
+                  if (isAtk) board.unmakeAttackMove();
+                  else board.unmakeMove();
+                  searchCtx.lastBound = TT_BOUND.LOWER;
+                  _star2DidPrune = true;
+                  return lE;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    let v1 = searchNode(board, a1, b1, oppSide, nextDepth, depthLimit, searchCtx, probeMove);
+    if (searchCtx.timedOut) {
+      if (isAtk) board.unmakeAttackMove();
+      else board.unmakeMove();
+      return NaN;
+    }
+    const bound1 = searchCtx.lastBound;
+    const upperE = p1 * v1 + p2 * effNodeMax;
+    const lowerE = p1 * v1 + p2 * effNodeMin;
+    if (!((bound1 === TT_BOUND.UPPER && upperE <= alpha) ||
+          (bound1 === TT_BOUND.LOWER && lowerE >= beta)) &&
+        bound1 !== TT_BOUND.EXACT) {
+      v1 = searchNode(board, -Infinity, Infinity, oppSide, nextDepth, depthLimit, searchCtx, probeMove);
+      if (searchCtx.timedOut) {
+        if (isAtk) board.unmakeAttackMove();
+        else board.unmakeMove();
+        return NaN;
+      }
+    }
+    if (isAtk) board.unmakeAttackMove();
+    else board.unmakeMove();
+    _star2DidPrune = false;
+    return v1;
+  };
+
+  /**
+   * Evaluates branch 2 at nextDepth === depthLimit with an exact 1-ply boardBound
+   * check that excludes unreachable +/-184 terminals before searching outcome2.
+   */
+  const evalBranch2Exact1Ply = (
+    board, x1, y1, x2, y2, typeCode, outcome2, p1, p2, v1,
+    alpha, beta, oppSide, nextDepth, depthLimit, searchCtx
+  ) => {
+    const isAtk2 = typeCode === MOVE_TYPE_CODE.ATTACK;
+    if (isAtk2) {
+      board.makeAttackMove(x1, y1, x2, y2, outcome2 === EngineOutcome.ALWAYS_WIN);
+    } else {
+      board.makeMoveCoords(x1, y1, x2, y2, typeCode, outcome2, null);
+    }
+    if (board.gameStatus === GameStatus.IN_PROGRESS && board._isSearchRep !== true) {
+      computeBoardBounds(board, playingSide, oppSide, 1, _boundBuf2);
+      const uE2 = p1 * v1 + p2 * _boundBuf2[1];
+      if (uE2 <= alpha) {
+        if (isAtk2) board.unmakeAttackMove();
+        else board.unmakeMove();
+        searchCtx.lastBound = TT_BOUND.UPPER;
+        return uE2;
+      }
+      const lE2 = p1 * v1 + p2 * _boundBuf2[0];
+      if (lE2 >= beta) {
+        if (isAtk2) board.unmakeAttackMove();
+        else board.unmakeMove();
+        searchCtx.lastBound = TT_BOUND.LOWER;
+        return lE2;
+      }
+    }
+    let a2 = Number.isFinite(alpha) ? (alpha - p1 * v1) / p2 : -Infinity;
+    let b2 = Number.isFinite(beta) ? (beta - p1 * v1) / p2 : Infinity;
+    if (a2 >= b2) {
+      a2 = -Infinity;
+      b2 = Infinity;
+    }
+    let v2 = searchNode(board, a2, b2, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE);
+    if (searchCtx.timedOut) {
+      if (isAtk2) board.unmakeAttackMove();
+      else board.unmakeMove();
+      return NaN;
+    }
+    let bound2 = searchCtx.lastBound;
+    const score2 = p1 * v1 + p2 * v2;
+    if ((bound2 === TT_BOUND.UPPER && score2 > alpha) ||
+        (bound2 === TT_BOUND.LOWER && score2 < beta)) {
+      v2 = searchNode(board, -Infinity, Infinity, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE);
+      if (searchCtx.timedOut) {
+        if (isAtk2) board.unmakeAttackMove();
+        else board.unmakeMove();
+        return NaN;
+      }
+      bound2 = searchCtx.lastBound;
+    }
+    if (isAtk2) board.unmakeAttackMove();
+    else board.unmakeMove();
+    searchCtx.lastBound = bound2;
+    return p1 * v1 + p2 * v2;
+  };
+
+  /**
+   * Lazy Star1/Star2 two-outcome chance node using in-place make/unmake.
+   * Branch 2 is never made or searched if branch 1 produces a Star1/Star2 cutoff.
    */
   const evalMutableChance = (
     board, x1, y1, x2, y2, typeCode,
@@ -668,44 +1202,88 @@ export function Engine({
         alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
     }
 
+    const isInterior = nextDepth <= depthLimit;
+    const hasFixedV2 = !Number.isNaN(fixedV2);
+    let effNodeMin = nodeMin;
+    let effNodeMax = nodeMax;
+    if (hasFixedV2) {
+      effNodeMin = fixedV2;
+      effNodeMax = fixedV2;
+    } else if (isInterior && nodeMin === VALUE_MIN && nodeMax === VALUE_MAX) {
+      const promoSrcSq = typeCode === MOVE_TYPE_CODE.PROMOTION_ATTACK ? y1 * 5 + x1 : -1;
+      computeBoardBounds(
+        board, playingSide, nextSide(oppSide), depthLimit + 2 - nextDepth,
+        _boundBuf, true, promoSrcSq);
+      effNodeMin = _boundBuf[0];
+      effNodeMax = _boundBuf[1];
+    }
+
     let v1;
     let bound1;
+    let effMin = effNodeMin;
+    let effMax = effNodeMax;
+    let upperE = 0;
+    let lowerE = 0;
+    const useLocalBounds = !isInterior &&
+      Number.isNaN(fixedV1) &&
+      !hasFixedV2 &&
+      nodeMin === VALUE_MIN &&
+      nodeMax === VALUE_MAX;
+
     if (!Number.isNaN(fixedV1)) {
       v1 = fixedV1;
       bound1 = TT_BOUND.EXACT;
     } else {
-      let a1 = Number.isFinite(alpha) ? (alpha - p2 * nodeMax) / p1 : -Infinity;
-      let b1 = Number.isFinite(beta) ? (beta - p2 * nodeMin) / p1 : Infinity;
-      if (a1 >= nodeMax) {
+      let a1 = Number.isFinite(alpha) ? (alpha - p2 * effNodeMax) / p1 : -Infinity;
+      let b1 = Number.isFinite(beta) ? (beta - p2 * effNodeMin) / p1 : Infinity;
+      if (a1 >= effNodeMax && !hasFixedV2 && effNodeMax <= alpha) {
         searchCtx.lastBound = TT_BOUND.UPPER;
-        return nodeMax;
+        return effNodeMax;
       }
-      if (b1 <= nodeMin) {
+      if (b1 <= effNodeMin && !hasFixedV2 && effNodeMin >= beta) {
         searchCtx.lastBound = TT_BOUND.LOWER;
-        return nodeMin;
+        return effNodeMin;
       }
       if (a1 >= b1) {
         a1 = -Infinity;
         b1 = Infinity;
       }
 
-      v1 = evalMutableBranch(
-        board, x1, y1, x2, y2, typeCode, outcome1, isPromo1,
-        a1, b1, oppSide, nextDepth, depthLimit, searchCtx);
-      if (searchCtx.timedOut) {
-        return NaN;
+      if (isInterior && !isPromo1 && board._isMutable === true) {
+        const oppIsMin = oppSide !== playingSide;
+        const canProbe = (oppIsMin && Number.isFinite(a1) && (hasFixedV2 || a1 >= effNodeMin)) ||
+          (!oppIsMin && Number.isFinite(b1) && (hasFixedV2 || b1 <= effNodeMax));
+        if (canProbe) {
+          v1 = tryStar2KingProbe(
+            board, x1, y1, x2, y2, typeCode, outcome1, p1, p2,
+            alpha, beta, a1, b1, effNodeMin, effNodeMax, oppSide, nextDepth, depthLimit, searchCtx);
+          if (searchCtx.timedOut) {
+            return NaN;
+          }
+          bound1 = searchCtx.lastBound;
+          if (_star2DidPrune) {
+            return v1;
+          }
+        }
       }
-      bound1 = searchCtx.lastBound;
+
+      if (bound1 === undefined) {
+        v1 = evalMutableBranch(
+          board, x1, y1, x2, y2, typeCode, outcome1, isPromo1,
+          a1, b1, oppSide, nextDepth, depthLimit, searchCtx);
+        if (searchCtx.timedOut) {
+          return NaN;
+        }
+        bound1 = searchCtx.lastBound;
+      }
     }
-    const useLocalBounds = nextDepth > depthLimit &&
-      Number.isNaN(fixedV1) &&
-      Number.isNaN(fixedV2) &&
-      nodeMin === VALUE_MIN &&
-      nodeMax === VALUE_MAX;
-    let effMin = useLocalBounds ? Math.max(VALUE_MIN, v1 - 100) : nodeMin;
-    let effMax = useLocalBounds ? Math.min(VALUE_MAX, v1 + 100) : nodeMax;
-    let upperE = p1 * v1 + p2 * effMax;
-    let lowerE = p1 * v1 + p2 * effMin;
+
+    if (useLocalBounds) {
+      effMin = Math.max(VALUE_MIN, v1 - 100);
+      effMax = Math.min(VALUE_MAX, v1 + 100);
+    }
+    upperE = p1 * v1 + p2 * effMax;
+    lowerE = p1 * v1 + p2 * effMin;
 
     if (bound1 === TT_BOUND.UPPER && upperE <= alpha) {
       searchCtx.lastBound = TT_BOUND.UPPER;
@@ -741,9 +1319,13 @@ export function Engine({
 
     let v2;
     let bound2;
-    if (!Number.isNaN(fixedV2)) {
+    if (hasFixedV2) {
       v2 = fixedV2;
       bound2 = TT_BOUND.EXACT;
+    } else if (nextDepth === depthLimit && !isPromo2 && board._isMutable === true) {
+      return evalBranch2Exact1Ply(
+        board, x1, y1, x2, y2, typeCode, outcome2, p1, p2, v1,
+        alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
     } else {
       let a2 = Number.isFinite(alpha) ? (alpha - p1 * v1) / p2 : -Infinity;
       let b2 = Number.isFinite(beta) ? (beta - p1 * v1) / p2 : Infinity;
