@@ -114,6 +114,10 @@ for (let sq = 0; sq < 40; sq++) {
 }
 
 const MAX_PLY = 64;
+const PVS_EPS = 1e-6;
+const EVAL_CACHE_SIZE = 65536;
+const EVAL_CACHE_MASK = EVAL_CACHE_SIZE - 1;
+const EVAL_STM_MIX = 0x9E3779B9;
 
 /**
  * Computes a deterministic move-ordering priority (higher is searched first)
@@ -156,10 +160,10 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
         : dstIdx;
       const ac = codes[srcIdx];
       const dc = codes[defIdx];
+      const at = ac & 7;
       const dt = dc & 7;
       let winOdds = 0;
       if (ac !== 0 && dc !== 0) {
-        const at = ac & 7;
         const ap = (dt === 4 && at !== 4) ? 0 : powers[srcIdx];
         const dp = (at === 4 && dt !== 4) ? 0 : powers[defIdx];
         winOdds = winOddsFast(ap, dp);
@@ -167,7 +171,11 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
       if (dt === 4) {
         return 6000 + Math.round(winOdds * 50);
       }
-      return 2000 + TARGET_CODE_VALUES[dt] * 100 + Math.round(winOdds * 50);
+      const ev = winOdds * TARGET_CODE_VALUES[dt] - (1 - winOdds) * TARGET_CODE_VALUES[at];
+      if (winOdds < 0.5 && ev < 0) {
+        return 200 + Math.round(ev * 20);
+      }
+      return 2000 + Math.round(ev * 100);
     }
     case MOVE_TYPE_CODE.CASTLE:
       return 1000;
@@ -381,10 +389,15 @@ export function Engine({
     'Side needs to be Side.WHITE or Side.BLACK');
 
   const _tt = new TranspositionTable();
+  const _evalKeyHi = new Uint32Array(EVAL_CACHE_SIZE);
+  const _evalKeyLo = new Uint32Array(EVAL_CACHE_SIZE);
+  const _evalVal = new Float64Array(EVAL_CACHE_SIZE);
+  const _evalStm = new Uint8Array(EVAL_CACHE_SIZE);
   const _hashBuf = new Uint32Array(2);
   const _probeOutPacked = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
   const _plyMoves = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
   const _plyPrios = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
+  const _counterMoves = new Int32Array(1600);
   const _mutableBoard = new MutableSearchBoard();
   _mutableBoard._fastMode = true;
 
@@ -392,6 +405,7 @@ export function Engine({
   this.whiteCache = createSideCacheView(_tt, Side.WHITE);
   this.blackCache = createSideCacheView(_tt, Side.BLACK);
   this.cacheHits = 0;
+  this.evalCacheHits = 0;
   let startTime = 0;
   let endTime = 0;
   this.lastDuration = () => {
@@ -631,43 +645,67 @@ export function Engine({
     board, x1, y1, x2, y2, typeCode,
     outcome1, isPromo1, p1,
     outcome2, isPromo2, p2,
-    alpha, beta, oppSide, nextDepth, depthLimit, searchCtx
+    alpha, beta, oppSide, nextDepth, depthLimit, searchCtx,
+    fixedV1 = NaN, fixedV2 = NaN,
+    nodeMin = VALUE_MIN, nodeMax = VALUE_MAX
   ) => {
     if (p1 === 0) {
+      if (!Number.isNaN(fixedV2)) {
+        searchCtx.lastBound = TT_BOUND.EXACT;
+        return fixedV2;
+      }
       return evalMutableBranch(
         board, x1, y1, x2, y2, typeCode, outcome2, isPromo2,
         alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
     }
     if (p2 === 0) {
+      if (!Number.isNaN(fixedV1)) {
+        searchCtx.lastBound = TT_BOUND.EXACT;
+        return fixedV1;
+      }
       return evalMutableBranch(
         board, x1, y1, x2, y2, typeCode, outcome1, isPromo1,
         alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
     }
 
-    let a1 = Number.isFinite(alpha) ? (alpha - p2 * VALUE_MAX) / p1 : -Infinity;
-    let b1 = Number.isFinite(beta) ? (beta - p2 * VALUE_MIN) / p1 : Infinity;
-    if (a1 >= VALUE_MAX) {
-      searchCtx.lastBound = TT_BOUND.UPPER;
-      return VALUE_MAX;
-    }
-    if (b1 <= VALUE_MIN) {
-      searchCtx.lastBound = TT_BOUND.LOWER;
-      return VALUE_MIN;
-    }
-    if (a1 >= b1) {
-      a1 = -Infinity;
-      b1 = Infinity;
-    }
+    let v1;
+    let bound1;
+    if (!Number.isNaN(fixedV1)) {
+      v1 = fixedV1;
+      bound1 = TT_BOUND.EXACT;
+    } else {
+      let a1 = Number.isFinite(alpha) ? (alpha - p2 * nodeMax) / p1 : -Infinity;
+      let b1 = Number.isFinite(beta) ? (beta - p2 * nodeMin) / p1 : Infinity;
+      if (a1 >= nodeMax) {
+        searchCtx.lastBound = TT_BOUND.UPPER;
+        return nodeMax;
+      }
+      if (b1 <= nodeMin) {
+        searchCtx.lastBound = TT_BOUND.LOWER;
+        return nodeMin;
+      }
+      if (a1 >= b1) {
+        a1 = -Infinity;
+        b1 = Infinity;
+      }
 
-    let v1 = evalMutableBranch(
-      board, x1, y1, x2, y2, typeCode, outcome1, isPromo1,
-      a1, b1, oppSide, nextDepth, depthLimit, searchCtx);
-    if (searchCtx.timedOut) {
-      return NaN;
+      v1 = evalMutableBranch(
+        board, x1, y1, x2, y2, typeCode, outcome1, isPromo1,
+        a1, b1, oppSide, nextDepth, depthLimit, searchCtx);
+      if (searchCtx.timedOut) {
+        return NaN;
+      }
+      bound1 = searchCtx.lastBound;
     }
-    const bound1 = searchCtx.lastBound;
-    let upperE = p1 * v1 + p2 * VALUE_MAX;
-    let lowerE = p1 * v1 + p2 * VALUE_MIN;
+    const useLocalBounds = nextDepth > depthLimit &&
+      Number.isNaN(fixedV1) &&
+      Number.isNaN(fixedV2) &&
+      nodeMin === VALUE_MIN &&
+      nodeMax === VALUE_MAX;
+    let effMin = useLocalBounds ? Math.max(VALUE_MIN, v1 - 100) : nodeMin;
+    let effMax = useLocalBounds ? Math.min(VALUE_MAX, v1 + 100) : nodeMax;
+    let upperE = p1 * v1 + p2 * effMax;
+    let lowerE = p1 * v1 + p2 * effMin;
 
     if (bound1 === TT_BOUND.UPPER && upperE <= alpha) {
       searchCtx.lastBound = TT_BOUND.UPPER;
@@ -684,8 +722,12 @@ export function Engine({
       if (searchCtx.timedOut) {
         return NaN;
       }
-      upperE = p1 * v1 + p2 * VALUE_MAX;
-      lowerE = p1 * v1 + p2 * VALUE_MIN;
+      if (useLocalBounds) {
+        effMin = Math.max(VALUE_MIN, v1 - 100);
+        effMax = Math.min(VALUE_MAX, v1 + 100);
+      }
+      upperE = p1 * v1 + p2 * effMax;
+      lowerE = p1 * v1 + p2 * effMin;
     }
 
     if (upperE <= alpha) {
@@ -697,20 +739,27 @@ export function Engine({
       return lowerE;
     }
 
-    let a2 = Number.isFinite(alpha) ? (alpha - p1 * v1) / p2 : -Infinity;
-    let b2 = Number.isFinite(beta) ? (beta - p1 * v1) / p2 : Infinity;
-    if (a2 >= b2) {
-      a2 = -Infinity;
-      b2 = Infinity;
-    }
+    let v2;
+    let bound2;
+    if (!Number.isNaN(fixedV2)) {
+      v2 = fixedV2;
+      bound2 = TT_BOUND.EXACT;
+    } else {
+      let a2 = Number.isFinite(alpha) ? (alpha - p1 * v1) / p2 : -Infinity;
+      let b2 = Number.isFinite(beta) ? (beta - p1 * v1) / p2 : Infinity;
+      if (a2 >= b2) {
+        a2 = -Infinity;
+        b2 = Infinity;
+      }
 
-    let v2 = evalMutableBranch(
-      board, x1, y1, x2, y2, typeCode, outcome2, isPromo2,
-      a2, b2, oppSide, nextDepth, depthLimit, searchCtx);
-    if (searchCtx.timedOut) {
-      return NaN;
+      v2 = evalMutableBranch(
+        board, x1, y1, x2, y2, typeCode, outcome2, isPromo2,
+        a2, b2, oppSide, nextDepth, depthLimit, searchCtx);
+      if (searchCtx.timedOut) {
+        return NaN;
+      }
+      bound2 = searchCtx.lastBound;
     }
-    let bound2 = searchCtx.lastBound;
     let score = p1 * v1 + p2 * v2;
     if ((bound2 === TT_BOUND.UPPER && score > alpha) ||
         (bound2 === TT_BOUND.LOWER && score < beta)) {
@@ -742,7 +791,7 @@ export function Engine({
     if (board._isMutable === true) {
       if (typeCode === MOVE_TYPE_CODE.MOVE) {
         board.makeQuietMove(x1, y1, x2, y2);
-        const s = searchNode(board, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE);
+        const s = searchNode(board, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NO_PACKED_MOVE, srcIdx * 40 + dstIdx);
         board.unmakeQuietMove();
         return s;
       }
@@ -765,10 +814,13 @@ export function Engine({
         const ap = (dt === 4 && at !== 4) ? 0 : powers[srcIdx];
         const dp = (at === 4 && dt !== 4) ? 0 : powers[dstIdx];
         const odds = winOddsFast(ap, dp);
+        const atkSideIsPlaying = oppSide !== playingSide;
+        const fixedWin = dt === 4 ? (atkSideIsPlaying ? 184 : -184) : NaN;
+        const fixedLose = at === 4 ? (atkSideIsPlaying ? -184 : 184) : NaN;
         const winFirst = dt === 4 || odds >= 0.5;
         return winFirst
-          ? evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, false, odds, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
-          : evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, EngineOutcome.ALWAYS_WIN, false, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          ? evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, false, odds, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, fixedWin, fixedLose)
+          : evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, EngineOutcome.ALWAYS_WIN, false, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, fixedLose, fixedWin);
       }
       if (typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
         const odds = winOddsFast(powers[srcIdx], powers[y1 * 5 + x2]);
@@ -778,12 +830,19 @@ export function Engine({
       }
       if (typeCode === MOVE_TYPE_CODE.PROMOTION_ATTACK) {
         const dt = codes[dstIdx] & 7;
+        if (dt === 1) {
+          return evalMutableBranch(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, true, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+        }
         const ap = dt === 4 ? 0 : powers[srcIdx];
         const odds = winOddsFast(ap, powers[dstIdx]);
+        const fixedWin = dt === 4 ? (oppSide !== playingSide ? 184 : -184) : NaN;
+        if (dt === 4 && nextDepth - 1 === searchCtx.rootDepth) {
+          searchCtx.lastPromotion = PieceType.ROOK;
+        }
         const winFirst = dt === 4 || odds >= 0.5;
         return winFirst
-          ? evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, true, odds, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx)
-          : evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, EngineOutcome.ALWAYS_WIN, true, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          ? evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_WIN, true, odds, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, fixedWin, NaN)
+          : evalMutableChance(board, x1, y1, x2, y2, typeCode, EngineOutcome.ALWAYS_LOSE, false, 1 - odds, EngineOutcome.ALWAYS_WIN, true, odds, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx, NaN, fixedWin);
       }
       throw new Error(`Invalid move type code: ${typeCode}`);
     }
@@ -965,6 +1024,8 @@ export function Engine({
     }
 
     this.cacheHits = 0;
+    this.evalCacheHits = 0;
+    _counterMoves.fill(0);
     _tt.nextGeneration();
     let h1;
     let h2;
@@ -1049,7 +1110,7 @@ export function Engine({
   };
 
   const searchNode = (
-    board, alpha, beta, curSide, depth, depthLimit, searchCtx, pvPackedMove) => {
+    board, alpha, beta, curSide, depth, depthLimit, searchCtx, pvPackedMove, prevMoveKey = -1) => {
     if (searchCtx.enforceDeadline &&
         (++searchCtx.nodes & 511) === 0 &&
         nowMs() >= searchCtx.deadlineMs) {
@@ -1069,7 +1130,20 @@ export function Engine({
         return drawContemptScore(board, playingSide);
       }
       if (board._isMutable === true && board.gameStatus === GameStatus.IN_PROGRESS) {
-        return evaluateMutable(board, playingSide);
+        const stm = board.sideToMove === Side.BLACK ? 2 : 1;
+        const eh1 = board._h1 >>> 0;
+        const eh2 = board._h2 >>> 0;
+        const eIdx = (eh1 ^ eh2 ^ (stm === 2 ? EVAL_STM_MIX : 0)) & EVAL_CACHE_MASK;
+        if (_evalStm[eIdx] === stm && _evalKeyHi[eIdx] === eh1 && _evalKeyLo[eIdx] === eh2) {
+          this.evalCacheHits++;
+          return _evalVal[eIdx];
+        }
+        const score = evaluateMutable(board, playingSide);
+        _evalStm[eIdx] = stm;
+        _evalKeyHi[eIdx] = eh1;
+        _evalKeyLo[eIdx] = eh2;
+        _evalVal[eIdx] = score;
+        return score;
       }
       return evaluate(board, playingSide);
     }
@@ -1141,9 +1215,27 @@ export function Engine({
 
     const preferred = pvPackedMove !== NO_PACKED_MOVE ? pvPackedMove : ttPacked;
     orderPackedMoves(board, moves, prios, moveCount, curSide, preferred);
+    const cmMove = (prevMoveKey >= 0 && prevMoveKey < 1600) ? _counterMoves[prevMoveKey] : 0;
+    if (cmMove !== 0 && cmMove !== preferred && moveCount > 1) {
+      for (let i = 1; i < moveCount; i++) {
+        if (moves[i] === cmMove && prios[i] < 1000) {
+          const mp = prios[i] + 300;
+          let j = i - 1;
+          while (j >= 0 && prios[j] < mp) {
+            moves[j + 1] = moves[j];
+            prios[j + 1] = prios[j];
+            j--;
+          }
+          moves[j + 1] = cmMove;
+          prios[j + 1] = mp;
+          break;
+        }
+      }
+    }
 
     const oppSide = nextSide(curSide);
     const nextDepth = depth + 1;
+    const allowPvs = remainingDepth >= 1;
     let bestScore = isMax ? -Infinity : Infinity;
     let bestPacked = NO_PACKED_MOVE;
     let bestPromo = null;
@@ -1152,8 +1244,45 @@ export function Engine({
       if (isRoot) {
         searchCtx.lastPromotion = null;
       }
-      const score = evalMovePacked(
-        board, packedMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+      let score;
+      const tc = (packedMove >>> 12) & 0xF;
+      const isDet = tc === MOVE_TYPE_CODE.MOVE ||
+        tc === MOVE_TYPE_CODE.CASTLE ||
+        tc === MOVE_TYPE_CODE.SACRIFICE ||
+        tc === MOVE_TYPE_CODE.PROMOTION;
+      if (i > 0 && allowPvs && isDet && (beta - alpha) > PVS_EPS &&
+          (isMax ? Number.isFinite(alpha) : Number.isFinite(beta))) {
+        if (isMax) {
+          score = evalMovePacked(
+            board, packedMove, alpha, alpha + PVS_EPS, oppSide, nextDepth, depthLimit, searchCtx);
+          if (searchCtx.timedOut) {
+            return NaN;
+          }
+          if (score > alpha && score < beta && searchCtx.lastBound !== TT_BOUND.EXACT) {
+            if (isRoot) {
+              searchCtx.lastPromotion = null;
+            }
+            score = evalMovePacked(
+              board, packedMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          }
+        } else {
+          score = evalMovePacked(
+            board, packedMove, beta - PVS_EPS, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          if (searchCtx.timedOut) {
+            return NaN;
+          }
+          if (score < beta && score > alpha && searchCtx.lastBound !== TT_BOUND.EXACT) {
+            if (isRoot) {
+              searchCtx.lastPromotion = null;
+            }
+            score = evalMovePacked(
+              board, packedMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          }
+        }
+      } else {
+        score = evalMovePacked(
+          board, packedMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+      }
       if (searchCtx.timedOut) {
         return NaN;
       }
@@ -1166,6 +1295,9 @@ export function Engine({
         }
         alpha = Math.max(alpha, bestScore);
         if (beta <= alpha) {
+          if (prevMoveKey >= 0 && prevMoveKey < 1600 && ((packedMove >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
+            _counterMoves[prevMoveKey] = packedMove;
+          }
           break;
         }
       } else if (isMin && bestScore > score) {
@@ -1176,6 +1308,9 @@ export function Engine({
         }
         beta = Math.min(beta, bestScore);
         if (beta <= alpha) {
+          if (prevMoveKey >= 0 && prevMoveKey < 1600 && ((packedMove >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
+            _counterMoves[prevMoveKey] = packedMove;
+          }
           break;
         }
       }
@@ -1208,6 +1343,8 @@ export function Engine({
 
   const resetCache = () => {
     _tt.clear();
+    _evalStm.fill(0);
     this.cacheHits = 0;
+    this.evalCacheHits = 0;
   };
 }

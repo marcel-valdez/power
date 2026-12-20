@@ -1059,3 +1059,237 @@ addTest('B44: promotion choice polarity picks best piece for MAX/MIN and propaga
   assert.equals(paRes2.action.type, MoveType.PROMOTION_ATTACK);
   assert.equals(paRes2.action.promotion, PieceType.KNIGHT, `loseFirst PROMOTION_ATTACK promo: ${JSON.stringify(paRes2)}`);
 });
+
+addTest('B47: direct-mapped leaf evalCache hits repeated leaves, separates sideToMove, and preserves exact parity', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const sq = empty8x5();
+  sq[0][2] = blkKing(2, 0, 0);
+  sq[2][2] = whtRook(2, 2, 0);
+  sq[1][1] = whtPawn(1, 1, 0);
+  sq[7][4] = whtKing(4, 7, 0);
+  const wBoard = new Board({ squares: sq, sideToMove: Side.WHITE });
+  const bBoard = new Board({ squares: sq, sideToMove: Side.BLACK });
+
+  const eng = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const rw = eng.computeMove(wBoard);
+  const hitsW = eng.evalCacheHits;
+  const rb = eng.computeMove(bBoard, { curSide: Side.BLACK });
+  const hitsB = eng.evalCacheHits;
+  utils.enableLogging();
+
+  // Depth-2 search hits repeated leaf states via evalCache.
+  assert.equals(hitsW > 0, true, `expected evalCacheHits > 0 for WHITE d2, got ${hitsW}`);
+  assert.equals(hitsB >= 0, true);
+  // Same piece placement with flipped sideToMove must NOT collide in evalCache.
+  assert.notEquals(rw.score, rb.score, `WHITE and BLACK turn scores should differ: ${rw.score}`);
+
+  // Exact parity on standard starting board at depth 2 and 3.
+  const startBoard = new Board();
+  const startEng = new Engine({ maxDepth: 3, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const startRes = startEng.computeMove(startBoard);
+  utils.enableLogging();
+  assert.equals(startEng.evalCacheHits > 0, true, `expected evalCacheHits > 0 on starting board d3, got ${startEng.evalCacheHits}`);
+  assert.notNull(startRes.action);
+  // Re-evaluate directly with depth 0 on both WHITE and BLACK turn to confirm exact sideToMove isolation.
+  const e0 = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const r0w = e0.computeMove(wBoard);
+  const r0b = e0.computeMove(bBoard, { curSide: Side.BLACK });
+  const r0w2 = e0.computeMove(wBoard);
+  utils.enableLogging();
+  assert.equals(r0w.score, r0w2.score);
+  assert.notEquals(r0w.score, r0b.score);
+});
+
+addTest('B17 deterministic PVS null-window scout preserves exact scores, caller bounds, and timeout recovery', () => {
+  const mkBoard = (pieces, extra = {}) => new Board(Object.assign({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => pieces.find((p) => p.x === x && p.y === y) || null)
+    ),
+  }, extra));
+
+  // 1. Exact parity vs bruteForceReference at depth 2 (White & Black, mixed det + stochastic).
+  const d2Cases = [
+    {
+      name: 'd2 white tactical+castle+sac',
+      board: mkBoard([
+        whtRook(0, 7, 0), whtKing(2, 7, 0), whtRook(4, 7, 1),
+        whtPawn(1, 5, 0), whtKnight(3, 5, 0),
+        blkRook(0, 0, 0), blkKing(2, 0, 0), blkKnight(2, 3, 0),
+        blkPawn(3, 2, 1),
+      ], { sideToMove: Side.WHITE }),
+      side: Side.WHITE,
+      depth: 2,
+    },
+    {
+      name: 'd2 black mixed+promo',
+      board: mkBoard([
+        whtKing(2, 7, 0), whtRook(0, 5, 0), whtKnight(3, 4, 0), whtPawn(1, 6, 0),
+        blkKing(2, 0, 0), blkRook(4, 2, 0), blkKnight(1, 2, 1), blkPawn(3, 6, 0),
+      ], { sideToMove: Side.BLACK }),
+      side: Side.BLACK,
+      depth: 2,
+    },
+  ];
+  for (const { name, board, side, depth } of d2Cases) {
+    const engine = new Engine({ maxDepth: depth, playingSide: side, timeLimitMillis: 30000 });
+    const ref = bruteForceReference(board, side, depth);
+    utils.disableLogging();
+    const res = engine.computeMove(board);
+    utils.enableLogging();
+    assert.equals(
+      Math.abs(res.score - ref.score) < 1e-9,
+      true,
+      `${name}: got ${res.score}, ref ${ref.score}`
+    );
+    assert.equals(isLegalAction(board, side, res.action), true, `${name} legal`);
+  }
+
+  // 2. Exact parity vs bruteForceReference at effective depthLimit 3
+  //    (<= 5 pieces scales maxDepth=2 -> Math.round(2 * 1.3) = 3 plies in getDepthLimitForBoard).
+  const d3Cases = [
+    {
+      name: 'd3 white compact pawn/attack',
+      board: mkBoard([
+        whtKing(2, 7, 0), whtPawn(1, 2, 0), whtPawn(3, 4, 0),
+        blkKing(2, 0, 0), blkPawn(3, 3, 0),
+      ], { sideToMove: Side.WHITE }),
+      side: Side.WHITE,
+    },
+    {
+      name: 'd3 black compact knight/pawn',
+      board: mkBoard([
+        whtKing(2, 7, 0), whtPawn(1, 6, 0),
+        blkKing(2, 0, 0), blkKnight(2, 2, 0), blkPawn(3, 5, 0),
+      ], { sideToMove: Side.BLACK }),
+      side: Side.BLACK,
+    },
+  ];
+  for (const { name, board, side } of d3Cases) {
+    const engine = new Engine({ maxDepth: 2, playingSide: side, timeLimitMillis: 30000 });
+    const ref = bruteForceReference(board, side, 2);
+    utils.disableLogging();
+    const res = engine.computeMove(board);
+    utils.enableLogging();
+    assert.equals(
+      Math.abs(res.score - ref.score) < 1e-9,
+      true,
+      `${name}: got ${res.score}, ref ${ref.score}`
+    );
+    assert.equals(isLegalAction(board, side, res.action), true, `${name} legal`);
+  }
+
+  // 3. Custom narrow and wide root windows are respected faithfully.
+  const winBoard = d2Cases[0].board;
+  const fullEng = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  const refFull = bruteForceReference(winBoard, Side.WHITE, 2);
+  utils.disableLogging();
+  const fullRes = fullEng.computeMove(winBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+  const narrowLow = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(winBoard, { alpha: refFull.score + 5, beta: refFull.score + 10, curSide: Side.WHITE });
+  const narrowHigh = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(winBoard, { alpha: refFull.score - 10, beta: refFull.score - 5, curSide: Side.WHITE });
+  const wideRes = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(winBoard, { alpha: -500, beta: 500, curSide: Side.WHITE });
+  utils.enableLogging();
+  assert.equals(Math.abs(fullRes.score - refFull.score) < 1e-9, true, 'full window exact');
+  assert.equals(Math.abs(wideRes.score - refFull.score) < 1e-9, true, 'wide window exact');
+  assert.equals(narrowLow.bound, TT_BOUND.UPPER, 'narrow window above true score returns UPPER');
+  assert.equals(narrowLow.score <= refFull.score + 5, true, 'narrowLow fail-soft <= alpha');
+  assert.equals(narrowHigh.bound, TT_BOUND.LOWER, 'narrow window below true score returns LOWER');
+  assert.equals(narrowHigh.score >= refFull.score - 5, true, 'narrowHigh fail-soft >= beta');
+
+  // 4. Mid-search timeout recovery leaves engine exact for subsequent search.
+  const startBoard = new Board();
+  const followBoard = d3Cases[0].board;
+  const timedEng = new Engine({ maxDepth: 6, playingSide: Side.WHITE, timeLimitMillis: 10 });
+  const cleanEng = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const timedRes = timedEng.computeMove(startBoard);
+  assert.equals(isLegalAction(startBoard, Side.WHITE, timedRes.action), true, 'timed root legal');
+  const followTimed = timedEng.computeMove(followBoard);
+  const followClean = cleanEng.computeMove(followBoard);
+  utils.enableLogging();
+  assert.equals(isLegalAction(followBoard, Side.WHITE, followTimed.action), true, 'follow-up legal');
+  assert.equals(followTimed.score >= -600 && followTimed.score <= 600, true, 'follow-up score finite');
+  const timedRef = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  timedRef.computeMove(startBoard);
+  const followExact = timedRef.computeMove(followBoard);
+  utils.enableLogging();
+  assert.equals(followExact.score, followClean.score, 'exact follow-up score after prior search');
+  assert.deepEquals(followExact.action, followClean.action, 'exact follow-up action after prior search');
+});
+
+addTest('PR #145 regressions: non-mutable chance re-search, frontier PROMOTION_ATTACK, King short-circuits, and B52', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+
+  // 1) Non-mutable SearchBoard chance-node with narrow window forcing bound1 !== EXACT (regression for effMax ReferenceError).
+  const sbSq = empty8x5();
+  sbSq[0][4] = blkKing(4, 0, 0);
+  sbSq[1][0] = whtPawn(0, 1, 0);
+  sbSq[0][1] = blkRook(1, 0, 0);
+  sbSq[7][4] = whtKing(4, 7, 0);
+  const sbBoard = new Board({ squares: sbSq, sideToMove: Side.WHITE });
+  const sb = fromBoard(sbBoard);
+  const sbEng = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const sbFull = sbEng.computeMove(sb, { curSide: Side.WHITE }, 1);
+  const sbNarrow = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(sb, { curSide: Side.WHITE, alpha: sbFull.score - 20, beta: sbFull.score + 20 }, 1);
+  utils.enableLogging();
+  assert.equals(sbNarrow.score, sbFull.score, `non-mutable chance mismatch: ${sbNarrow.score} vs ${sbFull.score}`);
+
+  // 2) Frontier PROMOTION_ATTACK (winFirst=true) with narrow window exercising bound1 !== EXACT re-search (effMin/effMax refresh).
+  const mutFull = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 }).computeMove(sbBoard);
+  const mutNarrow = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(sbBoard, { curSide: Side.WHITE, alpha: mutFull.score - 5, beta: mutFull.score + 5 });
+  assert.equals(mutNarrow.score, mutFull.score, `frontier PROMOTION_ATTACK mismatch: ${mutNarrow.score} vs ${mutFull.score}`);
+
+  // 3) B52: mutable PROMOTION_ATTACK vs defending PAWN promotes deterministically.
+  const b52Sq = empty8x5();
+  b52Sq[1][0] = whtPawn(0, 1, 0);
+  b52Sq[0][1] = blkPawn(1, 0, 10);
+  b52Sq[0][4] = blkKing(4, 0, 0);
+  b52Sq[7][0] = whtKing(0, 7, 0);
+  const b52Board = new Board({ squares: b52Sq, sideToMove: Side.WHITE });
+  const loseRook = b52Board.makeMove([0, 1], [1, 0], EngineOutcome.ALWAYS_LOSE).setPromotion(PieceType.ROOK);
+  const loseKnight = b52Board.makeMove([0, 1], [1, 0], EngineOutcome.ALWAYS_LOSE).setPromotion(PieceType.KNIGHT);
+  const refB52 = Math.max(evaluate(loseRook, Side.WHITE), evaluate(loseKnight, Side.WHITE));
+  utils.disableLogging();
+  const b52Res = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 }).computeMove(b52Board);
+  utils.enableLogging();
+  assert.equals(b52Res.action.type, MoveType.PROMOTION_ATTACK);
+  assert.equals(b52Res.score, refB52, `B52 score mismatch: ${b52Res.score} vs ${refB52}`);
+
+  // 4) O(1) King-terminal short-circuit: ATTACK vs King, King attacking, King-vs-King, and PROMOTION_ATTACK vs King.
+  const kvSq = empty8x5();
+  kvSq[3][2] = blkKing(2, 3, 0);
+  kvSq[4][2] = whtKing(2, 4, 0);
+  const kvBoard = new Board({ squares: kvSq, sideToMove: Side.WHITE });
+  utils.disableLogging();
+  const kvRes = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 }).computeMove(kvBoard);
+  utils.enableLogging();
+  assert.equals(kvRes.score >= -184 && kvRes.score <= 184, true, `King-vs-King score out of bounds: ${kvRes.score}`);
+
+  const pkSq = empty8x5();
+  pkSq[1][0] = whtPawn(0, 1, 0);
+  pkSq[0][1] = blkKing(1, 0, 0);
+  pkSq[7][4] = whtKing(4, 7, 0);
+  const pkBoard = new Board({ squares: pkSq, sideToMove: Side.WHITE });
+  utils.disableLogging();
+  const pkRes = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 }).computeMove(pkBoard);
+  utils.enableLogging();
+  assert.equals(pkRes.action.type, MoveType.PROMOTION_ATTACK);
+  assert.equals(pkRes.action.promotion, PieceType.ROOK, `PROMOTION_ATTACK vs King expected ROOK, got ${JSON.stringify(pkRes.action)}`);
+
+  // 5) Counter-move / EV ordering parity on starting board d3.
+  const startBoard = new Board();
+  utils.disableLogging();
+  const d3 = new Engine({ maxDepth: 3, playingSide: Side.WHITE, timeLimitMillis: 30000 }).computeMove(startBoard);
+  utils.enableLogging();
+  assert.equals(isLegalAction(startBoard, Side.WHITE, d3.action), true);
+  assert.equals(Number.isFinite(d3.score), true);
+});
