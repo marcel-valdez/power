@@ -74,6 +74,7 @@ const _whiteMaxPawnY = new Int8Array(5);
 const _blackMinPawnY = new Int8Array(5);
 const _evalPieces = new Array(40);
 const _pawnSqs = new Uint8Array(40);
+let _lastPawnPromoQuiet = false;
 const SQ_X = new Uint8Array(40);
 const SQ_Y = new Uint8Array(40);
 for (let sq = 0; sq < 40; sq++) {
@@ -445,8 +446,14 @@ const getKnightPositionMultiplier = (board, knight) => {
 const PASSED_PAWN_BONUS = 0.5;
 const PROMO_THREAT_IMM_BONUS = 4.0;
 const PROMO_THREAT_OFF_BONUS = 1.5;
+const PROMO_ALLY_KNIGHT_IMM_BONUS = 1.5;
+const PROMO_ALLY_KNIGHT_OFF_BONUS = 0.5;
 const PROMO_NEG_POWER_BONUS = 0.5;
 const PROMO_HIGH_POWER_STEP = 0.5;
+const PROMO_FORK_IMM_BONUS = 1.0;
+const PROMO_FORK_OFF_BONUS = 2.0;
+const PROMO_FORK_IMM_HM = ((PROMO_FORK_IMM_BONUS * 1000) | 0) * 2;
+const PROMO_FORK_OFF_HM = ((PROMO_FORK_OFF_BONUS * 1000) | 0) * 2;
 const BLOCKED_PAWN_PENALTY = -0.3;
 
 /**
@@ -523,6 +530,7 @@ const getPawnMovementMultiplier = (board, pawn, useFastPassed = false) => {
 };
 
 const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
+  _lastPawnPromoQuiet = false;
   const {x, y, side, power} = pawn;
   const isWhite = side === Side.WHITE;
   const promoY = isWhite ? 0 : 7;
@@ -541,6 +549,7 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
 
   let canPromoQuiet = false;
   let bestPromoAttackOdds = 0;
+  let bestAllyKnightBonus = 0;
 
   if (y === oneStepY) {
     if (frontPiece === null || frontPiece === undefined) {
@@ -554,9 +563,14 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
         const target = frontRow[nx];
         if (target !== null && target !== undefined) {
           if (target.side === side) {
-            if (target.type !== PieceType.KING) {
+            if (target.type === PieceType.PAWN) {
               canPromoQuiet = true;
-              break;
+            } else if (target.type === PieceType.KNIGHT && target.power < 2) {
+              const baseKnightPromo = isOwnTurn ? PROMO_ALLY_KNIGHT_IMM_BONUS : PROMO_ALLY_KNIGHT_OFF_BONUS;
+              const knightBonus = target.power <= 0 ? baseKnightPromo : baseKnightPromo * 0.5;
+              if (knightBonus > bestAllyKnightBonus) {
+                bestAllyKnightBonus = knightBonus;
+              }
             }
           } else {
             let odds;
@@ -583,6 +597,7 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
 
   let bonus = 0;
   if (canPromoQuiet) {
+    _lastPawnPromoQuiet = true;
     if (power < 0) {
       bonus = basePromo + PROMO_NEG_POWER_BONUS;
     } else if (power >= 2) {
@@ -591,10 +606,15 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
     } else {
       bonus = basePromo;
     }
-  } else if (bestPromoAttackOdds > 0) {
-    bonus = basePromo * bestPromoAttackOdds;
-    if (power < 0) {
-      bonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+  } else {
+    if (bestPromoAttackOdds > 0) {
+      bonus = basePromo * bestPromoAttackOdds;
+      if (power < 0) {
+        bonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+      }
+    }
+    if (bestAllyKnightBonus > bonus) {
+      bonus = bestAllyKnightBonus;
     }
   }
 
@@ -1418,6 +1438,8 @@ export const evaluateMutable = (board, side) => {
   }
 
   // Pass 2: score deferred Pawns only (now that _whiteMaxPawnY/_blackMinPawnY are complete).
+  let wPromoThreats = 0;
+  let bPromoThreats = 0;
   for (let i = 0; i < pawnCount; i++) {
     const sq = _pawnSqs[i];
     const code = codes[sq];
@@ -1452,6 +1474,7 @@ export const evaluateMutable = (board, side) => {
         const basePromo = isOwnTurn ? PROMO_THREAT_IMM_BONUS : PROMO_THREAT_OFF_BONUS;
         let canPromoQuiet = false;
         let bestPromoAttackOdds = 0;
+        let bestAllyKnightBonus = 0;
 
         if (y === oneStepY) {
           if (fc === 0) {
@@ -1464,7 +1487,19 @@ export const evaluateMutable = (board, side) => {
               const tc = codes[dSq];
               if (tc !== 0) {
                 if ((tc & 8) === pSideBit) {
-                  if ((tc & 7) !== 4) { canPromoQuiet = true; break; }
+                  const tt = tc & 7;
+                  if (tt === 1) {
+                    canPromoQuiet = true;
+                  } else if (tt === 2) {
+                    const kp = powers[dSq];
+                    if (kp < 2) {
+                      const baseKnightPromo = isOwnTurn ? PROMO_ALLY_KNIGHT_IMM_BONUS : PROMO_ALLY_KNIGHT_OFF_BONUS;
+                      const knightBonus = kp <= 0 ? baseKnightPromo : baseKnightPromo * 0.5;
+                      if (knightBonus > bestAllyKnightBonus) {
+                        bestAllyKnightBonus = knightBonus;
+                      }
+                    }
+                  }
                 } else {
                   const tt = tc & 7;
                   let odds;
@@ -1486,6 +1521,11 @@ export const evaluateMutable = (board, side) => {
         }
 
         if (canPromoQuiet) {
+          if (isWhite) {
+            wPromoThreats++;
+          } else {
+            bPromoThreats++;
+          }
           if (power < 0) {
             tacticalBonus = basePromo + PROMO_NEG_POWER_BONUS;
           } else if (power >= 2) {
@@ -1495,10 +1535,15 @@ export const evaluateMutable = (board, side) => {
           } else {
             tacticalBonus = basePromo;
           }
-        } else if (bestPromoAttackOdds > 0) {
-          tacticalBonus = basePromo * bestPromoAttackOdds;
-          if (power < 0) {
-            tacticalBonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+        } else {
+          if (bestPromoAttackOdds > 0) {
+            tacticalBonus = basePromo * bestPromoAttackOdds;
+            if (power < 0) {
+              tacticalBonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+            }
+          }
+          if (bestAllyKnightBonus > tacticalBonus) {
+            tacticalBonus = bestAllyKnightBonus;
           }
         }
 
@@ -1528,6 +1573,13 @@ export const evaluateMutable = (board, side) => {
     }
 
     totalHm += isWhite ? phm : -phm;
+  }
+
+  if (wPromoThreats >= 2) {
+    totalHm += stmBlack ? PROMO_FORK_OFF_HM : PROMO_FORK_IMM_HM;
+  }
+  if (bPromoThreats >= 2) {
+    totalHm -= stmBlack ? PROMO_FORK_IMM_HM : PROMO_FORK_OFF_HM;
   }
 
   const hm = side === Side.BLACK ? -totalHm : totalHm;
@@ -1567,6 +1619,8 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
   }
 
   let boardValue = 0;
+  let wPromoThreats = 0;
+  let bPromoThreats = 0;
   for (let i = 0; i < pieceCount; i++) {
     const piece = _evalPieces[i];
     const pSide = piece.side;
@@ -1677,6 +1731,13 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
         if (y === (isWhite ? 1 : 6) || y === (isWhite ? 2 : 5) ||
             (fp !== null && fp !== undefined)) {
           tacticalBonus = getPawnTacticalBonus(rows, piece, sideToMove);
+          if (_lastPawnPromoQuiet) {
+            if (isWhite) {
+              wPromoThreats++;
+            } else {
+              bPromoThreats++;
+            }
+          }
         }
       }
       posMult = xyMult + passedBonus + tacticalBonus;
@@ -1693,6 +1754,10 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
     }
   }
 
+  const stmBlack = sideToMove === Side.BLACK;
+  const wFork = wPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_OFF_BONUS : PROMO_FORK_IMM_BONUS) : 0;
+  const bFork = bPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_IMM_BONUS : PROMO_FORK_OFF_BONUS) : 0;
+  boardValue += side === Side.WHITE ? (wFork - bFork) : (bFork - wFork);
   return roundToMillisFast(boardValue);
 };
 
