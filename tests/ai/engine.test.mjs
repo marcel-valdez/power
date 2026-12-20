@@ -13,7 +13,12 @@ import {
   isPackedMoveLegalMutable,
   isQuietPackedMove,
   isDeterministicMoveTypeCode,
-  recordKillerMove
+  recordKillerMove,
+  orderRootMovesByPrevScores,
+  shouldRescueRootPartial,
+  isRootTailPruneProtected,
+  getPackedMovePriority,
+  orderPackedMoves
 } from '../../ai/engine.mjs';
 import {
   TT_BOUND,
@@ -1956,7 +1961,6 @@ addTest('B63 staged killers: exact d2 parity vs bruteForceReference across repre
     }
   }
 });
-
 addTest('B70 evalCache AoS: 512 KiB interleaved layout, exact hit including score === 0, NaN sentinel', () => {
   const EVAL_CACHE_SIZE = 32768;
   const EVAL_CACHE_MASK = EVAL_CACHE_SIZE - 1;
@@ -2287,11 +2291,18 @@ addTest('B73 staged follow-up: records quiet cutoff, skips movegen, rejects ille
 
   // 4. Recording a quiet cutoff into _followUpMoves[prevOwnMoveKey] (and NOT recording a capture cutoff)
   {
+    // Use a +4 Black rook so its capture of White's pawn on the 4th file is positive-EV
+    // (after B79 demotes 50/50 neg-EV Rook-vs-Pawn captures below quiet moves).
+    const capBoard = mkBoard([
+      whtKing(2, 7, 0), whtRook(0, 6, 0), whtPawn(2, 6, 0), whtPawn(4, 6, 0),
+      blkKing(2, 0, 0), blkRook(4, 1, 4), blkPawn(1, 2, 0)
+    ]);
+    const capMb = toMut(capBoard);
     const eCap = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
     eCap._moveStack[0] = prevOwnKey;
     eCap._followUpMoves[prevOwnKey] = 0;
     utils.disableLogging();
-    eCap.computeMove(mb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+    eCap.computeMove(capMb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
     utils.enableLogging();
     assert.equals(eCap._followUpMoves[prevOwnKey], 0, 'capture cutoff must not pollute _followUpMoves');
 
@@ -2375,4 +2386,987 @@ addTest('B73 staged follow-up: exact d2 parity vs bruteForceReference across rep
       );
     }
   }
+});
+
+addTest('B56 orderRootMovesByPrevScores: orders by descending prevScores, keeps pvPacked first, preserves tie-breaks', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const mPv = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5);
+  const mA = pack(MOVE_TYPE_CODE.MOVE, 1, 6, 1, 5);
+  const mB = pack(MOVE_TYPE_CODE.MOVE, 2, 6, 2, 5);
+  const mC = pack(MOVE_TYPE_CODE.MOVE, 3, 6, 3, 5);
+  const mD = pack(MOVE_TYPE_CODE.MOVE, 4, 6, 4, 5);
+  const mUnscored1 = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 4);
+  const mUnscored2 = pack(MOVE_TYPE_CODE.MOVE, 1, 6, 1, 4);
+
+  // Input order mimics orderPackedMoves output: mPv first with prio 10000, rest with distinct prios.
+  const moves = new Int32Array([
+    (10000 << 16) | mPv,
+    (520 << 16) | mA,
+    (515 << 16) | mB,
+    (510 << 16) | mUnscored1,
+    (508 << 16) | mC,
+    (505 << 16) | mUnscored2,
+    (502 << 16) | mD
+  ]);
+  const prevMoves = new Int32Array([mPv, mA, mB, mC, mD]);
+  // Give mC > (mB == mD) > mA, and mD higher than mPv to verify pvPacked stays at index 0.
+  const prevScores = new Float64Array([1.0, -2.5, 0.5, 3.0, 0.5]);
+  const outKeys = new Float64Array(128);
+
+  orderRootMovesByPrevScores(moves, 7, mPv, prevMoves, prevScores, 5, outKeys);
+
+  assert.equals(moves[0] & 0xFFFF, mPv, 'pvPacked must remain strictly first at index 0');
+  assert.equals(moves[1] & 0xFFFF, mC, 'highest non-PV score (3.0) comes second');
+  assert.equals(moves[2] & 0xFFFF, mB, 'tie-break (0.5): mB before mD preserves original order');
+  assert.equals(moves[3] & 0xFFFF, mD, 'tie-break (0.5): mD follows mB');
+  assert.equals(moves[4] & 0xFFFF, mA, 'lowest scored move (-2.5) follows higher scored moves');
+  assert.equals(moves[5] & 0xFFFF, mUnscored1, 'unscored moves sink after scored moves preserving order');
+  assert.equals(moves[6] & 0xFFFF, mUnscored2, 'second unscored move stays last');
+
+  assert.equals(outKeys[0], 1.0);
+  assert.equals(outKeys[1], 3.0);
+  assert.equals(outKeys[2], 0.5);
+  assert.equals(outKeys[3], 0.5);
+  assert.equals(outKeys[4], -2.5);
+  assert.equals(Number.isNaN(outKeys[5]), true);
+  assert.equals(Number.isNaN(outKeys[6]), true);
+
+  // Without matching pvPacked at index 0, index 0 participates in score sorting.
+  const movesNoPv = new Int32Array([
+    (520 << 16) | mA,
+    (515 << 16) | mB,
+    (508 << 16) | mC
+  ]);
+  orderRootMovesByPrevScores(movesNoPv, 3, NO_PACKED_MOVE, prevMoves, prevScores, 5, outKeys);
+  assert.equals(movesNoPv[0] & 0xFFFF, mC);
+  assert.equals(movesNoPv[1] & 0xFFFF, mB);
+  assert.equals(movesNoPv[2] & 0xFFFF, mA);
+});
+
+addTest('B56 rootPrevMoves/rootPrevScores: pre-allocated, populated on iterDepth >= 1, reset on computeMove and resetCache', () => {
+  const board = Board.fromJson(PERF_POSITIONS[0].boardJson);
+  const engine = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+
+  assert.equals(engine._rootPrevMoves instanceof Int32Array, true);
+  assert.equals(engine._rootPrevMoves.length, 128);
+  assert.equals(engine._rootPrevScores instanceof Float64Array, true);
+  assert.equals(engine._rootPrevScores.length, 128);
+  assert.equals(engine.rootPrevCount, 0);
+
+  utils.disableLogging();
+  const res = engine.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+  utils.enableLogging();
+  assert.notNull(res.action);
+  const legalCount = genActions(board, Side.WHITE).length;
+  assert.equals(engine.rootPrevCount, legalCount, 'all root moves recorded on completed iterDepth >= 1');
+  for (let i = 0; i < engine.rootPrevCount; i++) {
+    assert.equals(Number.isFinite(engine._rootPrevScores[i]), true);
+  }
+
+  engine.resetCache();
+  assert.equals(engine.rootPrevCount, 0, 'resetCache clears rootPrevCount');
+
+  // maxDepth === 0 does not record iterDepth >= 1 scores, and resets stale count.
+  const e0 = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  e0.rootPrevCount = 5;
+  utils.disableLogging();
+  e0.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+  utils.enableLogging();
+  assert.equals(e0.rootPrevCount, 0, 'root computeMove resets stale rootPrevCount');
+});
+
+addTest('B40 shouldRescueRootPartial: adopts on move0 drop >= 1.5 or sibling beating move0; rejects if move0 unfinished', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const pv = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5);
+  const alt = pack(MOVE_TYPE_CODE.MOVE, 1, 6, 1, 5);
+
+  // Move 0 unfinished -> NEVER adopt
+  assert.equals(shouldRescueRootPartial(true, true, false, NaN, 2.0, alt, pv, 5.0), false);
+  // Not timed out or rescue inactive -> NEVER adopt
+  assert.equals(shouldRescueRootPartial(false, true, true, 0.0, 2.0, alt, pv, 5.0), false);
+  assert.equals(shouldRescueRootPartial(true, false, true, 0.0, 2.0, alt, pv, 5.0), false);
+  // No partial best -> NEVER adopt
+  assert.equals(shouldRescueRootPartial(true, true, true, 0.0, 2.0, NO_PACKED_MOVE, pv, -Infinity), false);
+  // Move 0 finished, dropped by >= 1.5, no sibling beat it -> adopt (updated score)
+  assert.equals(shouldRescueRootPartial(true, true, true, 0.5, 2.0, pv, pv, 0.5), true);
+  // Move 0 finished, dropped by 1.49, no sibling beat it -> do NOT adopt
+  assert.equals(shouldRescueRootPartial(true, true, true, 0.51, 2.0, pv, pv, 0.51), false);
+  // Move 0 finished, dropped by only 0.1, but sibling strictly beat move 0 -> adopt sibling
+  assert.equals(shouldRescueRootPartial(true, true, true, 1.9, 2.0, alt, pv, 1.95), true);
+  // Move 0 finished, equal sibling -> do NOT adopt
+  assert.equals(shouldRescueRootPartial(true, true, true, 1.9, 2.0, alt, pv, 1.9), false);
+});
+
+addTest('B40 root fail-low rescue: gated to timeLimitMillis <= 5000 and preserves promotion', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const sq = empty8x5();
+  sq[0][2] = blkKing(2, 0, 0);
+  sq[1][4] = whtPawn(4, 1, 0); // promotion move available at (4,1)->(4,0)
+  sq[6][0] = whtPawn(0, 6, 0);
+  sq[6][1] = whtPawn(1, 6, 0);
+  sq[6][2] = whtPawn(2, 6, 0);
+  sq[7][2] = whtKing(2, 7, 0);
+  const board = new Board({ squares: sq, sideToMove: Side.WHITE });
+
+  // Verify fixed-depth / > 5000ms engine never triggers rescue or tail pruning counters.
+  const fixedEng = new Engine({ maxDepth: 4, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const fixedRes = fixedEng.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+  utils.enableLogging();
+  assert.equals(fixedEng.rootRescueCount, 0);
+  assert.equals(fixedEng.rootTailPrunedCount, 0);
+  assert.equals(isLegalAction(board, Side.WHITE, fixedRes.action), true);
+
+  // Verify time-capped engine (<= 5000ms) with a real timeout returns a legal move and valid promotion if promo.
+  const cappedEng = new Engine({ maxDepth: 6, playingSide: Side.WHITE, timeLimitMillis: 25 });
+  utils.disableLogging();
+  const cappedRes = cappedEng.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+  utils.enableLogging();
+  assert.notNull(cappedRes.action);
+  assert.equals(isLegalAction(board, Side.WHITE, cappedRes.action), true);
+  if (cappedRes.action.type === MoveType.PROMOTION ||
+      cappedRes.action.type === MoveType.PROMOTION_ATTACK) {
+    assert.equals(
+      cappedRes.action.promotion === PieceType.ROOK ||
+      cappedRes.action.promotion === PieceType.KNIGHT,
+      true,
+      `rescued/returned promo move must have valid promotion, got ${cappedRes.action.promotion}`
+    );
+  }
+});
+
+addTest('B56 isRootTailPruneProtected: never prunes promotions or attacks targeting KING', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const codes = new Int8Array(40);
+  const kingSq = 0 * 5 + 2;
+  const pawnSq = 2 * 5 + 2;
+  codes[kingSq] = 8 | 4; // black KING
+  codes[pawnSq] = 8 | 1; // black PAWN
+
+  assert.equals(isRootTailPruneProtected(pack(MOVE_TYPE_CODE.PROMOTION, 0, 1, 0, 0), codes), true);
+  assert.equals(isRootTailPruneProtected(pack(MOVE_TYPE_CODE.PROMOTION_ATTACK, 1, 1, 2, 0), codes), true);
+  assert.equals(isRootTailPruneProtected(pack(MOVE_TYPE_CODE.ATTACK, 2, 3, 2, 0), codes), true, 'attack on king');
+  assert.equals(isRootTailPruneProtected(pack(MOVE_TYPE_CODE.ATTACK, 2, 3, 2, 2), codes), false, 'attack on pawn');
+  assert.equals(isRootTailPruneProtected(pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5), codes), false, 'quiet move');
+  assert.equals(isRootTailPruneProtected(pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 0, 7), codes), false, 'castle');
+  assert.equals(isRootTailPruneProtected(pack(MOVE_TYPE_CODE.SACRIFICE, 0, 6, 1, 6), codes), false, 'sacrifice');
+});
+
+addTest('B56 late-budget root-tail pruning: inactive when timeLimitMillis > 5000, active when <= 5000 & iterDepth >= 4 & elapsed >= 0.65 * limit', () => {
+  const board = Board.fromJson(PERF_POSITIONS[6].boardJson); // tactical position with wide root score spread
+  const origNow = performance.now;
+
+  // 1. With timeLimitMillis > 5000, even if clock jumps past 65% of limit, tail pruning MUST stay inactive.
+  let calls = 0;
+  try {
+    performance.now = () => {
+      calls++;
+      // Return startMs=0, then 25000 (83% of 30000ms) during search so it would prune if ungated.
+      return calls === 1 ? 0 : 25000;
+    };
+    const engLong = new Engine({ maxDepth: 4, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    utils.disableLogging();
+    const resLong = engLong.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+    utils.enableLogging();
+    assert.equals(engLong.rootTailPrunedCount, 0, 'tail pruning must be inactive when timeLimitMillis > 5000');
+    assert.equals(isLegalAction(board, Side.WHITE, resLong.action), true);
+  } finally {
+    performance.now = origNow;
+  }
+
+  // 2. With timeLimitMillis === 5000 and clock reading 70% of limit during iterDepth === 4,
+  //    wait until iterDepth >= 4 starts (using a realistic board where d0..d3 complete quickly),
+  //    then verify tail pruning activates or stays safe with a non-null legal move.
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const sq = empty8x5();
+  sq[0][2] = blkKing(2, 0, 0);
+  sq[1][2] = blkRook(2, 1, 0);
+  sq[2][2] = whtRook(2, 2, 0);
+  sq[6][0] = whtPawn(0, 6, 0);
+  sq[6][4] = whtPawn(4, 6, 0);
+  sq[7][2] = whtKing(2, 7, 0);
+  sq[7][0] = whtRook(0, 7, 0);
+  sq[1][0] = blkPawn(0, 1, 0);
+  sq[1][4] = blkPawn(4, 1, 0);
+  sq[0][0] = blkRook(0, 0, 0);
+  sq[4][1] = whtKnight(1, 4, 0);
+  sq[4][3] = blkKnight(3, 4, 0);
+  const spreadBoard = new Board({ squares: sq, sideToMove: Side.WHITE });
+
+  let fakeTime = 0;
+  try {
+    performance.now = () => fakeTime;
+    const engRef = new Engine({ maxDepth: 4, playingSide: Side.WHITE, timeLimitMillis: 5000 });
+    utils.disableLogging();
+    const refRes = engRef.computeMove(spreadBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+    utils.enableLogging();
+    // Under fakeTime === 0 (< 65%), tail pruning must NOT fire even at timeLimitMillis === 5000.
+    assert.equals(engRef.rootTailPrunedCount, 0, 'tail pruning must be inactive when elapsed < 0.65 * timeLimitMillis');
+    assert.equals(isLegalAction(spreadBoard, Side.WHITE, refRes.action), true);
+
+    // Count how many moves in spreadBoard trail the best score by > 6.0 at d3 so test guarantees pruning opportunity.
+    const engD3 = new Engine({ maxDepth: 3, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+    utils.disableLogging();
+    const d3Res = engD3.computeMove(spreadBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+    utils.enableLogging();
+    let farTail = 0;
+    for (let i = 0; i < engD3.rootPrevCount; i++) {
+      if (d3Res.score - engD3._rootPrevScores[i] > 6.0) farTail++;
+    }
+    assert.equals(farTail > 0, true, `expected tactical spreadBoard to have tail moves > 6.0 behind best, got ${farTail}`);
+
+    // Now set elapsed = 3500ms (70% of 5000ms) right from the start; iterDepth 0..4 all run since 3500 < 5000.
+    // Wait: iterDepth 0 ignores deadline; iterDepth >= 1 sees 3500 < 5000 so does NOT time out.
+    // On iterDepth === 4, elapsed (3500) >= 3250 (0.65 * 5000), so farTail moves with i >= 4 get pruned!
+    fakeTime = 0;
+    let firstCall = true;
+    performance.now = () => {
+      if (firstCall) {
+        firstCall = false;
+        return 0;
+      }
+      return 3500;
+    };
+    const engPrune = new Engine({ maxDepth: 4, playingSide: Side.WHITE, timeLimitMillis: 5000 });
+    utils.disableLogging();
+    const pruneRes = engPrune.computeMove(spreadBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+    utils.enableLogging();
+    assert.equals(engPrune.rootTailPrunedCount > 0, true, `expected rootTailPrunedCount > 0 at 70% budget, got ${engPrune.rootTailPrunedCount}`);
+    assert.equals(isLegalAction(spreadBoard, Side.WHITE, pruneRes.action), true);
+    assert.notEquals(pruneRes.flag, 'EXACT', 'tail-pruned root result must not be flagged EXACT');
+    assert.equals(pruneRes.bound, TT_BOUND.LOWER, 'tail-pruned root result must be clamped to LOWER');
+    const cachedAfterPrune = engPrune.whiteCache.get(computeBoardHash(spreadBoard));
+    if (cachedAfterPrune !== null) {
+      assert.equals(
+        cachedAfterPrune.remainingDepth < pruneRes.remainingDepth,
+        true,
+        `tail-pruned iterDepth=${pruneRes.remainingDepth} must not be stored in TT (got remainingDepth=${cachedAfterPrune.remainingDepth}, flag=${cachedAfterPrune.flag})`
+      );
+    }
+  } finally {
+    performance.now = origNow;
+  }
+});
+
+addTest('B76 drawContemptScore includes King power delta without clipping (mutable & immutable)', () => {
+  const mkBoard = (pieces, extra = {}) => new Board(Object.assign({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => pieces.find((p) => p.x === x && p.y === y) || null)
+    ),
+  }, extra));
+  const toMut = (b) => {
+    const m = new MutableSearchBoard();
+    m.loadFromBoard(b);
+    return m;
+  };
+  const approx = (actual, expected, msg) => {
+    assert.equals(Math.abs(actual - expected) < 1e-9, true, `${msg}: got ${actual}, expected ${expected}`);
+  };
+  const checkBoth = (b, side, expected, label) => {
+    approx(drawContemptScore(b, side), expected, `${label} (immutable)`);
+    approx(drawContemptScore(toMut(b), side), expected, `${label} (mutable)`);
+  };
+
+  // Issue #180 exact scenario: White up Rook+Knight with King(-1) vs Black King(0).
+  const wonNegKing = mkBoard([
+    whtKing(2, 7, -1), whtRook(0, 5, 0), whtKnight(4, 5, 0),
+    blkKing(2, 0, 0),
+  ], { sideToMove: Side.WHITE });
+  // kingDiff = 230.0 - 276.0 = -46.0; nonKing = -0.15 - 0.35 * 7.5 = -2.775 -> -48.775
+  checkBoth(wonNegKing, Side.WHITE, -48.775, 'wonNegKing WHITE');
+  assert.equals(
+    evaluate(wonNegKing, Side.WHITE) > drawContemptScore(wonNegKing, Side.WHITE),
+    true,
+    `winning side with -1 King must score keep-playing (${evaluate(wonNegKing, Side.WHITE)}) above draw (${drawContemptScore(wonNegKing, Side.WHITE)})`
+  );
+
+  // Non-King clamp must NOT clip kingDiff.
+  const hugeUpNegKing = mkBoard([
+    whtKing(2, 7, -1), whtRook(0, 5, 0), whtRook(1, 5, 0), whtRook(2, 5, 0),
+    blkKing(2, 0, 0),
+  ]);
+  checkBoth(hugeUpNegKing, Side.WHITE, -50.0, 'huge up with King(-1) vs King(0)');
+  checkBoth(hugeUpNegKing, Side.BLACK, 49.0, 'huge down with King(0) vs King(-1)');
+
+  // Equal non-zero King powers contribute zero delta.
+  checkBoth(mkBoard([whtKing(2, 7, -1), blkKing(2, 0, -1)]), Side.WHITE, -0.15, 'both King(-1)');
+  checkBoth(mkBoard([whtKing(2, 7, 2), blkKing(2, 0, 2)]), Side.WHITE, -0.15, 'both King(+2)');
+
+  // Additional King power disparities: King(0) vs King(+1), King(-2) vs King(0).
+  checkBoth(mkBoard([whtKing(2, 7, 0), blkKing(2, 0, 1)]), Side.WHITE, -46.15, 'King(0) vs King(+1)');
+  checkBoth(mkBoard([whtKing(2, 7, -2), blkKing(2, 0, 0)]), Side.WHITE, -69.15, 'King(-2) vs King(0)');
+
+  // Symmetric perspective check: swapped colors & mirrored rows give identical contempt & eval.
+  const swapColors = (b) => {
+    const sq = Array.from({ length: 8 }, () => Array(5).fill(null));
+    const rows = b.getRows();
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 5; x++) {
+        const p = rows[y][x];
+        if (!p) continue;
+        const isWht = p.side === Side.WHITE;
+        const ny = 7 - y;
+        if (p.type === PieceType.KING) sq[ny][x] = isWht ? blkKing(x, ny, p.power) : whtKing(x, ny, p.power);
+        else if (p.type === PieceType.ROOK) sq[ny][x] = isWht ? blkRook(x, ny, p.power) : whtRook(x, ny, p.power);
+        else if (p.type === PieceType.KNIGHT) sq[ny][x] = isWht ? blkKnight(x, ny, p.power) : whtKnight(x, ny, p.power);
+        else if (p.type === PieceType.PAWN) sq[ny][x] = isWht ? blkPawn(x, ny, p.power) : whtPawn(x, ny, p.power);
+      }
+    }
+    return new Board({
+      squares: sq,
+      sideToMove: b.sideToMove === Side.WHITE ? Side.BLACK : Side.WHITE,
+    });
+  };
+  const swapped = swapColors(wonNegKing);
+  approx(
+    drawContemptScore(wonNegKing, Side.WHITE),
+    drawContemptScore(swapped, Side.BLACK),
+    'color-swapped drawContemptScore symmetry'
+  );
+  approx(
+    evaluate(wonNegKing, Side.WHITE),
+    evaluate(swapped, Side.BLACK),
+    'color-swapped evaluate symmetry'
+  );
+  // Same unswapped board: kingDiff cancels exactly between WHITE and BLACK perspectives,
+  // leaving only the symmetric-material nonKing sum (-0.15 + -0.15 = -0.30).
+  const equalMatUnequalKing = mkBoard([
+    whtKing(2, 7, -1), whtRook(0, 5, 0),
+    blkKing(2, 0, 1), blkRook(4, 2, 0),
+  ]);
+  approx(
+    drawContemptScore(equalMatUnequalKing, Side.WHITE) + drawContemptScore(equalMatUnequalKing, Side.BLACK),
+    -0.30,
+    'kingDiff cancels strictly between WHITE and BLACK'
+  );
+});
+
+addTest('B76 winning side up Rook+Knight with -1 King avoids 3-fold draw', () => {
+  const mkBoard = (pieces, extra = {}) => new Board(Object.assign({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => pieces.find((p) => p.x === x && p.y === y) || null)
+    ),
+  }, extra));
+  const aheadNegKing = mkBoard([
+    whtKing(2, 7, -1), whtRook(0, 5, 0), whtKnight(4, 5, 0),
+    blkKing(2, 0, 0),
+  ], { sideToMove: Side.WHITE });
+  const eng = new Engine({ maxDepth: 2, playingSide: Side.WHITE });
+  utils.disableLogging();
+  const warmRes = eng.computeMove(aheadNegKing);
+  const warmNext = aheadNegKing.makeMove(warmRes.action.src, warmRes.action.dst);
+  const curKey = computePositionKey(
+    aheadNegKing.getRows(), aheadNegKing.enPassant, aheadNegKing.sideToMove);
+  const warmNextKey = computePositionKey(
+    warmNext.getRows(), warmNext.enPassant, warmNext.sideToMove);
+  const aheadTwofold = aheadNegKing.copy({
+    positionHistory: { [curKey]: 1, [warmNextKey]: 2 },
+  });
+  const avoidRes = eng.computeMove(aheadTwofold);
+  utils.enableLogging();
+  assert.equals(isLegalAction(aheadTwofold, Side.WHITE, avoidRes.action), true);
+  assert.equals(
+    avoidRes.action.src[0] === warmRes.action.src[0] &&
+    avoidRes.action.src[1] === warmRes.action.src[1] &&
+    avoidRes.action.dst[0] === warmRes.action.dst[0] &&
+    avoidRes.action.dst[1] === warmRes.action.dst[1],
+    false,
+    'side up Rook+Knight with -1 King must avoid warmed move that now draws by 3-fold repetition'
+  );
+  const drawVal = drawContemptScore(aheadNegKing, Side.WHITE);
+  assert.equals(
+    avoidRes.score > drawVal,
+    true,
+    `expected score ${avoidRes.score} > drawContemptScore ${drawVal}`
+  );
+});
+
+addTest('B76 computeBoardBounds soundly encloses drawContemptScore with unequal King powers', () => {
+  const mkBoard = (pieces, extra = {}) => new Board(Object.assign({
+    squares: Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 5 }, (_, x) => pieces.find((p) => p.x === x && p.y === y) || null)
+    ),
+  }, extra));
+  const toMut = (b) => {
+    const m = new MutableSearchBoard();
+    m.loadFromBoard(b);
+    return m;
+  };
+  const checkDrawBounds = (board, playingSide, nextCurSide, plies, label) => {
+    const [lo, hi] = computeBoardBounds(toMut(board), playingSide, nextCurSide, plies);
+    const curDraw = drawContemptScore(board, playingSide);
+    assert.equals(
+      curDraw >= lo - 1e-9 && curDraw <= hi + 1e-9,
+      true,
+      `${label}: current drawContemptScore=${curDraw} outside [${lo}, ${hi}]`
+    );
+    const checkChildDraws = (b, curSide, pliesLeft) => {
+      if (pliesLeft === 0 || b.gameStatus !== GameStatus.IN_PROGRESS) return;
+      const opp = curSide === Side.WHITE ? Side.BLACK : Side.WHITE;
+      for (const a of genActions(b, curSide)) {
+        if (a.type === MoveType.ATTACK || a.type === MoveType.EN_PASSANT_ATTACK) {
+          for (const outcome of [EngineOutcome.ALWAYS_WIN, EngineOutcome.ALWAYS_LOSE]) {
+            const nb = b.makeMove(a.src, a.dst, outcome);
+            if (nb.gameStatus !== GameStatus.IN_PROGRESS && nb.gameStatus !== GameStatus.DRAW) continue;
+            const dv = drawContemptScore(nb, playingSide);
+            assert.equals(dv >= lo - 1e-9 && dv <= hi + 1e-9, true,
+              `${label} child(${a.type}) draw=${dv} outside [${lo}, ${hi}]`);
+            checkChildDraws(nb, opp, pliesLeft - 1);
+          }
+        } else if (a.type === MoveType.PROMOTION) {
+          const p = b.makeMove(a.src, a.dst);
+          for (const pt of [PieceType.ROOK, PieceType.KNIGHT]) {
+            const nb = p.setPromotion(pt);
+            if (nb.gameStatus !== GameStatus.IN_PROGRESS && nb.gameStatus !== GameStatus.DRAW) continue;
+            const dv = drawContemptScore(nb, playingSide);
+            assert.equals(dv >= lo - 1e-9 && dv <= hi + 1e-9, true,
+              `${label} child(PROMO ${pt}) draw=${dv} outside [${lo}, ${hi}]`);
+            checkChildDraws(nb, opp, pliesLeft - 1);
+          }
+        } else {
+          const nb = b.makeMove(a.src, a.dst);
+          if (nb.gameStatus !== GameStatus.IN_PROGRESS && nb.gameStatus !== GameStatus.DRAW) continue;
+          const dv = drawContemptScore(nb, playingSide);
+          assert.equals(dv >= lo - 1e-9 && dv <= hi + 1e-9, true,
+            `${label} child(${a.type}) draw=${dv} outside [${lo}, ${hi}]`);
+          checkChildDraws(nb, opp, pliesLeft - 1);
+        }
+      }
+    };
+    checkChildDraws(board, nextCurSide, plies);
+    return [lo, hi];
+  };
+
+  // Critical worst-case draw bounds when opponent has zero non-King material (eNKMaxSum = 0)
+  // but King power can drop by 1 in 1 ply -> drawLo = 230 - 276 - 4.0 = -50.0.
+  const hugeW = mkBoard([
+    whtKing(2, 7, 0), whtRook(0, 5, 0), whtRook(1, 5, 0), whtRook(2, 5, 0),
+    blkKing(2, 0, 0),
+  ]);
+  const [hwLo] = checkDrawBounds(hugeW, Side.WHITE, Side.BLACK, 1, 'hugeW W/B d1');
+  assert.equals(hwLo <= -50.0 + 1e-9, true, `expected lo <= -50.0, got ${hwLo}`);
+
+  const hugeB = mkBoard([
+    whtKing(2, 7, 0),
+    blkKing(2, 0, 0), blkRook(0, 2, 0), blkRook(1, 2, 0), blkRook(2, 2, 0),
+  ]);
+  const [, hbHi] = checkDrawBounds(hugeB, Side.WHITE, Side.WHITE, 1, 'hugeB W/W d1');
+  assert.equals(hbHi >= 49.0 - 1e-9, true, `expected hi >= 49.0, got ${hbHi}`);
+
+  // Unequal King power matrices across both perspectives & depths 1 and 2.
+  const unequalCases = [
+    ['K(-1) vs K(0)', mkBoard([whtKing(2, 7, -1), whtRook(0, 5, 0), whtKnight(4, 5, 0), blkKing(2, 0, 0)])],
+    ['K(0) vs K(-1)', mkBoard([whtKing(2, 7, 0), blkKing(2, 0, -1), blkRook(0, 2, 0), blkKnight(4, 2, 0)])],
+    ['K(-2) vs K(+1)', mkBoard([whtKing(2, 7, -2), blkKing(2, 0, 1), blkRook(0, 2, 0)])],
+    ['K(+2) vs K(-2)', mkBoard([whtKing(2, 7, 2), whtPawn(1, 6, 0), blkKing(2, 0, -2)])],
+  ];
+  for (const [name, b] of unequalCases) {
+    for (const pSide of [Side.WHITE, Side.BLACK]) {
+      for (const nSide of [Side.WHITE, Side.BLACK]) {
+        checkDrawBounds(b, pSide, nSide, 1, `${name} ${pSide}/${nSide} d1`);
+      }
+    }
+    checkDrawBounds(b, Side.WHITE, Side.WHITE, 2, `${name} W/W d2`);
+    checkDrawBounds(b, Side.BLACK, Side.BLACK, 2, `${name} B/B d2`);
+  }
+});
+
+addTest('B79 capture ordering: demotes 50/50 neg-EV non-King captures and King vs non-King (<0.75) below CASTLE/cmMove/quiet; never demotes King-target captures', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const toMut = (board) => {
+    const mb = new MutableSearchBoard();
+    mb._fastMode = true;
+    assert.equals(mb.loadFromBoard(board), true);
+    return mb;
+  };
+
+  // Board with:
+  // - 0-whtKing at (2,7) able to:
+  //   - ATTACK 0-blkPawn at (2,6)  [50/50, ev = -4.5]
+  //   - CASTLE with whtRook at (0,7) -> (0,7)
+  //   - quiet MOVE to (3,7)
+  // - 0-whtRook at (0,7) able to ATTACK 0-blkPawn at (0,5) [50/50, ev = -2.0]
+  // - 0-whtKnight at (3,5) able to ATTACK 0-blkPawn at (3,3) [50/50, ev = -1.0] (with mid blocker)
+  // - 0-whtPawn at (4,4) able to ATTACK 0-blkPawn at (3,3) [50/50, ev = 0.0 -> NOT demoted]
+  // - -1-whtPawn at (1,1) able to ATTACK 0-blkKing at (2,0) [dt === 4, winOdds = 0.25 -> NOT demoted]
+  const sq = empty8x5();
+  sq[0][2] = blkKing(2, 0, 0);
+  sq[1][1] = whtPawn(1, 1, -1);
+  sq[3][3] = blkPawn(3, 3, 0);
+  sq[4][3] = blkPawn(3, 4, 0);
+  sq[4][4] = whtPawn(4, 4, 0);
+  sq[5][0] = blkPawn(0, 5, 0);
+  sq[5][3] = whtKnight(3, 5, 0);
+  sq[6][2] = blkPawn(2, 6, 0);
+  sq[7][0] = whtRook(0, 7, 0);
+  sq[7][2] = whtKing(2, 7, 0);
+  const board = new Board({ squares: sq, sideToMove: Side.WHITE });
+  const mb = toMut(board);
+
+  const kingVsPawn = pack(MOVE_TYPE_CODE.ATTACK, 2, 7, 2, 6);
+  const rookVsPawn = pack(MOVE_TYPE_CODE.ATTACK, 0, 7, 0, 5);
+  const knightVsPawn = pack(MOVE_TYPE_CODE.ATTACK, 3, 5, 3, 3);
+  const pawnVsPawn = pack(MOVE_TYPE_CODE.ATTACK, 4, 4, 3, 3);
+  const pawnVsKing = pack(MOVE_TYPE_CODE.ATTACK, 1, 1, 2, 0);
+  const castle = pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 0, 7);
+  const quiet = pack(MOVE_TYPE_CODE.MOVE, 2, 7, 3, 7);
+
+  // Verify priorities on MutableSearchBoard
+  const pKingVsPawn = getPackedMovePriority(mb, kingVsPawn, Side.WHITE, NO_PACKED_MOVE);
+  const pRookVsPawn = getPackedMovePriority(mb, rookVsPawn, Side.WHITE, NO_PACKED_MOVE);
+  const pKnightVsPawn = getPackedMovePriority(mb, knightVsPawn, Side.WHITE, NO_PACKED_MOVE);
+  const pPawnVsPawn = getPackedMovePriority(mb, pawnVsPawn, Side.WHITE, NO_PACKED_MOVE);
+  const pPawnVsKing = getPackedMovePriority(mb, pawnVsKing, Side.WHITE, NO_PACKED_MOVE);
+  const pCastle = getPackedMovePriority(mb, castle, Side.WHITE, NO_PACKED_MOVE);
+  const pQuiet = getPackedMovePriority(mb, quiet, Side.WHITE, NO_PACKED_MOVE);
+
+  assert.equals(pKingVsPawn >= 0 && pKingVsPawn < 200, true, `0-King vs 0-Pawn should be demoted < 200, got ${pKingVsPawn}`);
+  assert.equals(pRookVsPawn >= 0 && pRookVsPawn < 200, true, `0-Rook vs 0-Pawn should be demoted < 200, got ${pRookVsPawn}`);
+  assert.equals(pKnightVsPawn >= 0 && pKnightVsPawn < 200, true, `0-Knight vs 0-Pawn should be demoted < 200, got ${pKnightVsPawn}`);
+  assert.equals(pKingVsPawn < pQuiet, true, `0-King vs 0-Pawn (${pKingVsPawn}) must sort below quiet (${pQuiet})`);
+  assert.equals(pKingVsPawn < pCastle, true, `0-King vs 0-Pawn (${pKingVsPawn}) must sort below CASTLE (${pCastle})`);
+  assert.equals(pPawnVsPawn >= 2000, true, `0-Pawn vs 0-Pawn (ev=0) stays >= 2000, got ${pPawnVsPawn}`);
+  assert.equals(pPawnVsKing >= 6000, true, `-1-Pawn vs 0-King (dt===4) must NOT be demoted, got ${pPawnVsKing}`);
+
+  // Verify orderPackedMoves fast path orders them in the exact expected sequence
+  const moves = new Int32Array([kingVsPawn, rookVsPawn, knightVsPawn, quiet, castle, pawnVsPawn, pawnVsKing]);
+  orderPackedMoves(mb, moves, 7, Side.WHITE, NO_PACKED_MOVE);
+  assert.equals(moves[0] & 0xFFFF, pawnVsKing, 'dt===4 King capture must be first');
+  assert.equals(moves[1] & 0xFFFF, pawnVsPawn, 'even-EV Pawn vs Pawn capture second');
+  assert.equals(moves[2] & 0xFFFF, castle, 'CASTLE third');
+  assert.equals(moves[3] & 0xFFFF, quiet, 'quiet MOVE fourth, ahead of 50/50 neg-EV captures');
+  assert.equals(moves[6] & 0xFFFF, kingVsPawn, '0-King vs 0-Pawn worst capture last');
+
+  // Verify non-mutable Board fallback matches demotion semantics
+  const pKingVsPawnRaw = getPackedMovePriority(board, kingVsPawn, Side.WHITE, NO_PACKED_MOVE);
+  const pPawnVsKingRaw = getPackedMovePriority(board, pawnVsKing, Side.WHITE, NO_PACKED_MOVE);
+  assert.equals(pKingVsPawnRaw >= 0 && pKingVsPawnRaw < 200, true, `raw Board 0-King vs 0-Pawn demoted, got ${pKingVsPawnRaw}`);
+  assert.equals(pPawnVsKingRaw >= 6000, true, `raw Board dt===4 King capture not demoted, got ${pPawnVsKingRaw}`);
+
+  // Verify +1 King vs 0 Pawn (winOdds = 0.75, ev = -1.75) is demoted,
+  // and +1 King vs 0 Rook (winOdds = 0.75, ev = +1.25) is NOT demoted.
+  const sq2 = empty8x5();
+  sq2[0][2] = blkKing(2, 0, 0);
+  sq2[6][2] = blkPawn(2, 6, 0);
+  sq2[7][1] = blkRook(1, 7, 0);
+  sq2[7][2] = whtKing(2, 7, 1);
+  const mb2 = toMut(new Board({ squares: sq2, sideToMove: Side.WHITE }));
+  const pK1VsP = getPackedMovePriority(mb2, pack(MOVE_TYPE_CODE.ATTACK, 2, 7, 2, 6), Side.WHITE, NO_PACKED_MOVE);
+  const pK1VsR = getPackedMovePriority(mb2, pack(MOVE_TYPE_CODE.ATTACK, 2, 7, 1, 7), Side.WHITE, NO_PACKED_MOVE);
+  assert.equals(pK1VsP >= 0 && pK1VsP < 200, true, `+1-King vs Pawn (ev=-1.75) demoted, got ${pK1VsP}`);
+  assert.equals(pK1VsR >= 2000, true, `+1-King vs Rook (winOdds=0.75, ev=+1.25) not demoted, got ${pK1VsR}`);
+});
+
+addTest('B79 quiet history: aged 2x40x40 Int16Array updated on quiet beta cutoffs, boosts ordering safely below CASTLE, ages without overflow, resets cleanly', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const toMut = (board) => {
+    const mb = new MutableSearchBoard();
+    mb._fastMode = true;
+    assert.equals(mb.loadFromBoard(board), true);
+    return mb;
+  };
+
+  const sq = empty8x5();
+  sq[0][2] = blkKing(2, 0, 0);
+  sq[1][4] = blkRook(4, 1, 0);
+  sq[2][1] = blkPawn(1, 2, 0);
+  sq[6][0] = whtRook(0, 6, 0);
+  sq[6][2] = whtPawn(2, 6, 0);
+  sq[6][3] = whtPawn(3, 6, 0);
+  sq[7][2] = whtKing(2, 7, 0);
+  const board = new Board({ squares: sq, sideToMove: Side.WHITE });
+  const mb = toMut(board);
+
+  const engine = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  assert.equals(engine._quietHistory instanceof Int16Array, true, '_quietHistory must be Int16Array');
+  assert.equals(engine._quietHistory.length, 2 * 40 * 40, '_quietHistory must be length 3200');
+
+  // Force a quiet cutoff by staging a valid quiet MOVE at depth=2 (MIN side, playingSide=WHITE).
+  const quietMoveA = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5); // white quiet (src=30, dst=25)
+  const quietMoveB = pack(MOVE_TYPE_CODE.MOVE, 3, 6, 3, 5); // white quiet (src=33, dst=28)
+  const castleLike = pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 0, 7);
+  const idxA = 0 + 30 * 40 + 25;
+  const idxB = 0 + 33 * 40 + 28;
+  assert.equals(engine._quietHistory[idxA], 0);
+
+  // Give quietMoveA a positive history score and verify orderPackedMoves and getPackedMovePriority boost it
+  // while keeping it strictly below CASTLE (1000).
+  engine._quietHistory[idxA] = 50;
+  engine._quietHistory[idxB] = 0;
+  const pA = getPackedMovePriority(mb, quietMoveA, Side.WHITE, NO_PACKED_MOVE, engine._quietHistory);
+  const pB = getPackedMovePriority(mb, quietMoveB, Side.WHITE, NO_PACKED_MOVE, engine._quietHistory);
+  assert.equals(pA > pB, true, `history-boosted quiet move (${pA}) must outrank zero-history move (${pB})`);
+  assert.equals(pA < 1000, true, `history-boosted quiet move (${pA}) must stay below CASTLE (1000)`);
+
+  const moves = new Int32Array([quietMoveB, castleLike, quietMoveA]);
+  orderPackedMoves(mb, moves, 3, Side.WHITE, NO_PACKED_MOVE, engine._quietHistory);
+  assert.equals(moves[0] & 0xFFFF, castleLike, 'CASTLE remains above history-boosted quiet move');
+  assert.equals(moves[1] & 0xFFFF, quietMoveA, 'history-boosted quiet move sorts ahead of non-history quiet move');
+  assert.equals(moves[2] & 0xFFFF, quietMoveB, 'non-history quiet move sorts last');
+
+  // Verify real search populates _quietHistory on quiet cutoffs (Black side index >= 1600)
+  engine.resetCache();
+  assert.equals(engine._quietHistory[idxA], 0, 'resetCache must clear _quietHistory');
+  utils.disableLogging();
+  engine.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+  utils.enableLogging();
+  let nonZeroAfterSearch = 0;
+  let maxVal = 0;
+  let minVal = 0;
+  for (let i = 0; i < 3200; i++) {
+    const v = engine._quietHistory[i];
+    if (v !== 0) nonZeroAfterSearch++;
+    if (v > maxVal) maxVal = v;
+    if (v < minVal) minVal = v;
+  }
+  assert.equals(nonZeroAfterSearch > 0, true, `expected search to record quiet history cutoffs, got ${nonZeroAfterSearch}`);
+  assert.equals(minVal >= 0, true, `quiet history must be non-negative, got min=${minVal}`);
+  assert.equals(maxVal < 450, true, `quiet history must stay safely capped, got max=${maxVal}`);
+
+  // Verify aging (>>= 1) between computeMove calls and non-overflow under extreme values
+  engine.resetCache();
+  engine._quietHistory[idxA] = 400;
+  utils.disableLogging();
+  engine.computeMove(board, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
+  utils.enableLogging();
+  assert.equals(engine._quietHistory[idxA] <= 240, true, `expected _quietHistory[${idxA}] aged from 400 to ~200 (<=240), got ${engine._quietHistory[idxA]}`);
+  assert.equals(engine._quietHistory[idxA] >= 180, true, `expected _quietHistory[${idxA}] aged from 400 to ~200 (>=180), got ${engine._quietHistory[idxA]}`);
+});
+
+addTest('B79 CASTLE tracking: records CASTLE in _moveStack, _counterMoves, and _followUpMoves without errors or OOB', () => {
+  const pack = (typeCode, x1, y1, x2, y2) =>
+    (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
+  const moveKey = (x1, y1, x2, y2) => (y1 * 5 + x1) * 40 + (y2 * 5 + x2);
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const toMut = (board) => {
+    const mb = new MutableSearchBoard();
+    mb._fastMode = true;
+    assert.equals(mb.loadFromBoard(board), true);
+    return mb;
+  };
+
+  // Both White and Black have legal CASTLE moves on non-opposing flanks so castling
+  // never exposes either King to an immediate Rook capture.
+  const sq = empty8x5();
+  sq[0][2] = blkKing(2, 0, 0);
+  sq[0][4] = blkRook(4, 0, 0);
+  sq[1][3] = blkPawn(3, 1, 0);
+  sq[6][1] = whtPawn(1, 6, 0);
+  sq[7][0] = whtRook(0, 7, 0);
+  sq[7][2] = whtKing(2, 7, 0);
+  const board = new Board({ squares: sq, sideToMove: Side.WHITE });
+  const mb = toMut(board);
+
+  const whiteCastle = pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 0, 7);
+  const blackCastle = pack(MOVE_TYPE_CODE.CASTLE, 2, 0, 4, 0);
+  assert.equals(isPackedMoveLegalMutable(mb, whiteCastle, Side.WHITE), true, 'white CASTLE must be legal');
+  assert.equals(isPackedMoveLegalMutable(mb, blackCastle, Side.BLACK), true, 'black CASTLE must be legal');
+
+  const prevOwnKey = moveKey(1, 6, 1, 5);
+  const engine = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  engine._moveStack[0] = prevOwnKey;
+  engine._followUpMoves[prevOwnKey] = 0;
+
+  // At depth=1 root White plays (making whiteCastle first at priority 1000);
+  // at depth=2 Black replies with high alpha forcing immediate MIN cutoff;
+  // blackCastle has priority 1000 (highest quiet move) so it cuts off first and MUST be recorded
+  // into _counterMoves[whiteCastleKey] and _followUpMoves[prevOwnKey]!
+  utils.disableLogging();
+  const res = engine.computeMove(mb, { alpha: 400, beta: 500, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(res.bound, TT_BOUND.UPPER);
+
+  const whiteCastleKey = moveKey(2, 7, 0, 7);
+  const blackCastleKey = moveKey(2, 0, 4, 0);
+  assert.equals(engine._counterMoves[whiteCastleKey], blackCastle, 'CASTLE cutoff must be recorded in _counterMoves[whiteCastleKey]');
+  assert.equals(engine._followUpMoves[prevOwnKey], blackCastle, 'CASTLE cutoff must be recorded in _followUpMoves[prevOwnKey]');
+  assert.equals(blackCastleKey >= 0 && blackCastleKey < 1600, true, 'CASTLE key stays in 0..1599');
+
+  // Verify _moveStack[1] records whiteCastleKey directly on an immediate depth-1 beta cutoff.
+  const eStack = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  eStack.computeMove(mb, { alpha: -500, beta: -400, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(eStack._moveStack[1], whiteCastleKey, 'depth-1 CASTLE must be recorded in _moveStack[1]');
+});
+
+addTest('B78 computeBoardBounds: exact plies=2 isKnownCapture King-terminal exclusion & frontier excludeTerminals', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const toMut = (b) => {
+    const m = new MutableSearchBoard();
+    m.loadFromBoard(b);
+    return m;
+  };
+  const sqOf = (x, y) => y * 5 + x;
+  const checkOutcomeRec = (board, playingSide, oppSide, pliesLeft, lo, hi, label) => {
+    if (board.gameStatus !== GameStatus.IN_PROGRESS || pliesLeft === 0) {
+      const val = board.gameStatus === GameStatus.DRAW
+        ? drawContemptScore(board, playingSide)
+        : evaluate(board, playingSide);
+      assert.equals(val >= lo - 1e-9 && val <= hi + 1e-9, true,
+        `${label}: val=${val} outside [${lo}, ${hi}]`);
+      return;
+    }
+    const actions = genActions(board, oppSide);
+    const nextOpp = oppSide === Side.WHITE ? Side.BLACK : Side.WHITE;
+    for (const a of actions) {
+      if (a.type === MoveType.ATTACK || a.type === MoveType.EN_PASSANT_ATTACK) {
+        checkOutcomeRec(board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_WIN), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} W:${a.type}`);
+        checkOutcomeRec(board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_LOSE), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} L:${a.type}`);
+      } else if (a.type === MoveType.PROMOTION) {
+        const p = board.makeMove(a.src, a.dst);
+        checkOutcomeRec(p.setPromotion(PieceType.ROOK), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} PR`);
+        checkOutcomeRec(p.setPromotion(PieceType.KNIGHT), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} PK`);
+      } else if (a.type === MoveType.PROMOTION_ATTACK) {
+        const pw = board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_WIN);
+        checkOutcomeRec(pw.setPromotion(PieceType.ROOK), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} PAR`);
+        checkOutcomeRec(pw.setPromotion(PieceType.KNIGHT), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} PAK`);
+        checkOutcomeRec(board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_LOSE), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} PAL`);
+      } else {
+        checkOutcomeRec(board.makeMove(a.src, a.dst), playingSide, nextOpp, pliesLeft - 1, lo, hi, `${label} ${a.type}`);
+      }
+    }
+  };
+  const checkCapture2Ply = (board, playingSide, moverSide, src, dst, isPromo, expectTightLo, expectTightHi, label) => {
+    const oppSide = moverSide === Side.WHITE ? Side.BLACK : Side.WHITE;
+    const promoSrcSq = isPromo ? sqOf(...src) : -1;
+    const [lo, hi] = computeBoardBounds(
+      toMut(board), playingSide, moverSide, 2, new Float64Array(2),
+      true, promoSrcSq, sqOf(...src), sqOf(...dst));
+    if (expectTightLo) {
+      assert.equals(lo > -184, true, `${label}: expected lo > -184, got [${lo}, ${hi}]`);
+    } else {
+      assert.equals(lo <= -184, true, `${label}: expected lo <= -184, got [${lo}, ${hi}]`);
+    }
+    if (expectTightHi) {
+      assert.equals(hi < 184, true, `${label}: expected hi < 184, got [${lo}, ${hi}]`);
+    } else {
+      assert.equals(hi >= 184, true, `${label}: expected hi >= 184, got [${lo}, ${hi}]`);
+    }
+    if (isPromo) {
+      const pw = board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN);
+      checkOutcomeRec(pw.setPromotion(PieceType.ROOK), playingSide, oppSide, 1, lo, hi, `${label} WR`);
+      checkOutcomeRec(pw.setPromotion(PieceType.KNIGHT), playingSide, oppSide, 1, lo, hi, `${label} WK`);
+      checkOutcomeRec(board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE), playingSide, oppSide, 1, lo, hi, `${label} L`);
+    } else {
+      checkOutcomeRec(board.makeMove(src, dst, EngineOutcome.ALWAYS_WIN), playingSide, oppSide, 1, lo, hi, `${label} W`);
+      checkOutcomeRec(board.makeMove(src, dst, EngineOutcome.ALWAYS_LOSE), playingSide, oppSide, 1, lo, hi, `${label} L`);
+    }
+  };
+
+  // 1) Calm non-King ATTACK: excludes both -184 and +184 (both polarities!).
+  const calmAtk = mkBoard([
+    whtKing(4, 7, 0), whtRook(0, 5, 0),
+    blkKing(4, 0, 0), blkPawn(0, 2, 0)
+  ]);
+  checkCapture2Ply(calmAtk, Side.WHITE, Side.WHITE, [0, 5], [0, 2], false, true, true, 'calmAtk WHITE');
+  checkCapture2Ply(calmAtk, Side.BLACK, Side.WHITE, [0, 5], [0, 2], false, true, true, 'calmAtk BLACK-perspective');
+
+  // 2) Discovered Rook ray onto attacker's King when srcSq clears!
+  const discRook = mkBoard([
+    whtKing(2, 7, 0), whtRook(2, 5, 0),
+    blkKing(4, 0, 0), blkRook(2, 1, 0), blkPawn(0, 5, 0)
+  ]);
+  checkCapture2Ply(discRook, Side.WHITE, Side.WHITE, [2, 5], [0, 5], false, false, true, 'discRook');
+  checkCapture2Ply(discRook, Side.BLACK, Side.WHITE, [2, 5], [0, 5], false, true, false, 'discRook BLACK-perspective');
+
+  // 3) Defender Knight jumps over an existing blocker onto attacker's King (on LOSE).
+  const defKnight = mkBoard([
+    whtKing(2, 6, 0), whtRook(0, 4, 0),
+    blkKing(4, 0, 0), blkKnight(2, 4, 0), blkPawn(2, 5, 0)
+  ]);
+  checkCapture2Ply(defKnight, Side.WHITE, Side.WHITE, [0, 4], [2, 4], false, false, true, 'defKnight');
+
+  // 4) Defender Pawn attacks attacker's King (on LOSE).
+  const defPawn = mkBoard([
+    whtKing(2, 6, 0), whtRook(0, 5, 0),
+    blkKing(4, 0, 0), blkPawn(1, 5, 0)
+  ]);
+  checkCapture2Ply(defPawn, Side.WHITE, Side.WHITE, [0, 5], [1, 5], false, false, true, 'defPawn');
+
+  // 5) dstSq adjacent to oppKing: on WIN, oppKing can attack dstSq and lose (+184 reachable!).
+  const adjDst = mkBoard([
+    whtKing(4, 7, 0), whtRook(0, 1, 0),
+    blkKing(2, 0, 0), blkRook(1, 1, 0)
+  ]);
+  checkCapture2Ply(adjDst, Side.WHITE, Side.WHITE, [0, 1], [1, 1], false, true, false, 'adjDst');
+  checkCapture2Ply(adjDst, Side.BLACK, Side.WHITE, [0, 1], [1, 1], false, false, true, 'adjDst BLACK-perspective');
+
+  // 6) at === 4 (King attacks non-King): -184 reachable on ply-1 LOSE.
+  const kingAtk = mkBoard([
+    whtKing(2, 5, 0), whtPawn(0, 6, 0),
+    blkKing(4, 0, 0), blkPawn(2, 4, 0)
+  ]);
+  checkCapture2Ply(kingAtk, Side.WHITE, Side.WHITE, [2, 5], [2, 4], false, false, true, 'kingAtk');
+
+  // 7) dt === 4 (non-King attacks King): falls back safely to [-184, +184].
+  const targetKing = mkBoard([
+    whtKing(4, 7, 0), whtRook(2, 5, 0),
+    blkKing(2, 0, 0)
+  ]);
+  checkCapture2Ply(targetKing, Side.WHITE, Side.WHITE, [2, 5], [2, 0], false, false, false, 'targetKing');
+
+  // 8) EN_PASSANT_ATTACK: calm EP excludes +/-184.
+  const epPawn8 = blkPawn(2, 3, 0);
+  const calmEP = mkBoard([
+    whtKing(4, 7, 0), whtPawn(1, 3, 0),
+    blkKing(4, 0, 0), epPawn8
+  ], { enPassant: epPawn8 });
+  checkCapture2Ply(calmEP, Side.WHITE, Side.WHITE, [1, 3], [2, 2], false, true, true, 'calmEP');
+
+  // 9) EN_PASSANT_ATTACK: discovered Rook ray through epCapSq (on WIN, pawn lands on [2,2] off rank 3).
+  const epPawn9 = blkPawn(2, 3, 0);
+  const epDiscCap = mkBoard([
+    whtKing(0, 3, 0), whtPawn(1, 3, 0),
+    blkKing(4, 0, 0), epPawn9, blkRook(4, 3, 0)
+  ], { enPassant: epPawn9 });
+  checkCapture2Ply(epDiscCap, Side.WHITE, Side.WHITE, [1, 3], [2, 2], false, false, true, 'epDiscCap');
+
+  // 10) EN_PASSANT_ATTACK: newly created Knight jump over dstSq [2,2] (on WIN: [1,1]->[2,2]->[3,3]).
+  const epPawn10 = blkPawn(2, 3, 0);
+  const epNewKnight = mkBoard([
+    whtKing(3, 3, 0), whtPawn(1, 3, 0),
+    blkKing(4, 0, 0), epPawn10, blkKnight(1, 1, 0)
+  ], { enPassant: epPawn10 });
+  checkCapture2Ply(epNewKnight, Side.WHITE, Side.WHITE, [1, 3], [2, 2], false, false, true, 'epNewKnight');
+
+  // 11) EN_PASSANT_ATTACK: existing Knight jump over epCapSq [2,3] (on LOSE: [3,2]->[2,3]->[1,4]).
+  const epPawn11 = blkPawn(2, 3, 0);
+  const epLoseKnight = mkBoard([
+    whtKing(1, 4, 0), whtPawn(1, 3, 0),
+    blkKing(4, 0, 0), epPawn11, blkKnight(3, 2, 0)
+  ], { enPassant: epPawn11 });
+  checkCapture2Ply(epLoseKnight, Side.WHITE, Side.WHITE, [1, 3], [2, 2], false, false, true, 'epLoseKnight');
+
+  // 12) EN_PASSANT_ATTACK: dstSq adjacent to oppKing (+184 reachable on WIN).
+  const epPawn12 = blkPawn(2, 3, 0);
+  const epAdjOppKing = mkBoard([
+    whtKing(4, 7, 0), whtPawn(1, 3, 0),
+    blkKing(2, 1, 0), epPawn12
+  ], { enPassant: epPawn12 });
+  checkCapture2Ply(epAdjOppKing, Side.WHITE, Side.WHITE, [1, 3], [2, 2], false, true, false, 'epAdjOppKing');
+
+  // 13) PROMOTION_ATTACK: calm excludes +/-184; discovered Rook ray keeps -184; adj oppKing keeps +184.
+  const promoCalm = mkBoard([
+    whtKing(4, 7, 0), whtPawn(0, 1, 0),
+    blkKing(4, 0, 0), blkRook(1, 0, 0)
+  ]);
+  checkCapture2Ply(promoCalm, Side.WHITE, Side.WHITE, [0, 1], [1, 0], true, true, true, 'promoCalm');
+
+  const promoDisc = mkBoard([
+    whtKing(1, 7, 0), whtPawn(1, 1, 0),
+    blkKing(4, 0, 0), blkRook(1, 0, 0), blkKnight(2, 0, 0)
+  ]);
+  checkCapture2Ply(promoDisc, Side.WHITE, Side.WHITE, [1, 1], [2, 0], true, false, true, 'promoDisc');
+
+  const promoAdj = mkBoard([
+    whtKing(4, 7, 0), whtPawn(1, 1, 0),
+    blkKing(3, 0, 0), blkRook(2, 0, 0)
+  ]);
+  checkCapture2Ply(promoAdj, Side.WHITE, Side.WHITE, [1, 1], [2, 0], true, true, false, 'promoAdj');
+
+  // 14) Frontier excludeTerminals=true on plies=1, isKnownCapture=true excludes +/-184 while preserving draw contempt.
+  const dt4Rook = mkBoard([
+    whtKing(4, 7, 0), whtRook(2, 5, 0),
+    blkKing(2, 0, 0), blkPawn(0, 3, 0)
+  ]);
+  const [ntLo, ntHi] = computeBoardBounds(
+    toMut(dt4Rook), Side.WHITE, Side.WHITE, 1, new Float64Array(2), true, -1, -1, -1, true);
+  assert.equals(ntLo > -184 && ntHi < 184, true, `excludeTerminals must exclude +/-184: [${ntLo}, ${ntHi}]`);
+  assert.equals(ntLo <= -4.0 && ntHi >= 3.0, true, `excludeTerminals must cover draw contempt [-4,3]: [${ntLo}, ${ntHi}]`);
+  const dt4Lose = dt4Rook.makeMove([2, 5], [2, 0], EngineOutcome.ALWAYS_LOSE);
+  const dt4LoseVal = evaluate(dt4Lose, Side.WHITE);
+  assert.equals(dt4LoseVal >= ntLo - 1e-9 && dt4LoseVal <= ntHi + 1e-9, true,
+    `dt4LoseVal=${dt4LoseVal} outside [${ntLo}, ${ntHi}]`);
+  // Default excludeTerminals=false preserves +/-184 for plies=1 && isKnownCapture.
+  const [defLo, defHi] = computeBoardBounds(
+    toMut(dt4Rook), Side.WHITE, Side.WHITE, 1, new Float64Array(2), true, -1);
+  assert.equals(defLo <= -184 && defHi >= 184, true, `default must preserve +/-184: [${defLo}, ${defHi}]`);
+});
+
+addTest('B78 frontier fixedV1 = +/-184 chance nodes: exact parity and accurate narrow-window bounds', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const cases = [
+    {
+      name: 'dt=4 Rook attacks King (d1)',
+      depth: 1,
+      board: mkBoard([
+        whtKing(4, 7, 0), whtRook(2, 5, 0), whtPawn(0, 5, 0),
+        blkKing(2, 0, 0), blkPawn(4, 2, 0)
+      ])
+    },
+    {
+      name: 'at=4 King attacks stronger Rook (odds < 0.5, winFirst=false, d1)',
+      depth: 1,
+      board: mkBoard([
+        whtKing(2, 4, -2), whtPawn(0, 6, 0),
+        blkKing(4, 0, 0), blkRook(2, 3, 4)
+      ])
+    },
+    {
+      name: 'dt=4 PROMOTION_ATTACK onto King (d1)',
+      depth: 1,
+      board: mkBoard([
+        whtKing(4, 7, 0), whtPawn(1, 1, 0), whtRook(0, 6, 0),
+        blkKing(2, 0, 0), blkPawn(4, 2, 0)
+      ])
+    },
+    {
+      name: 'dt=4 Rook attacks King (d2)',
+      depth: 2,
+      board: mkBoard([
+        whtKing(4, 7, 0), whtRook(2, 5, 0), whtPawn(0, 5, 0),
+        blkKing(2, 0, 0), blkRook(4, 2, 0)
+      ])
+    }
+  ];
+  for (const { name, depth, board } of cases) {
+    const ref = bruteForceReference(board, Side.WHITE, depth);
+    utils.disableLogging();
+    const res = new Engine({ maxDepth: depth, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(board, { curSide: Side.WHITE, alpha: -Infinity, beta: Infinity });
+    const low = new Engine({ maxDepth: depth, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(board, { curSide: Side.WHITE, alpha: ref.score + 5, beta: ref.score + 15 });
+    const high = new Engine({ maxDepth: depth, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(board, { curSide: Side.WHITE, alpha: ref.score - 15, beta: ref.score - 5 });
+    utils.enableLogging();
+    assert.equals(Math.abs(res.score - ref.score) < 1e-9, true, `${name}: got ${res.score}, ref ${ref.score}`);
+    assert.equals(low.bound, TT_BOUND.UPPER, `${name}: narrow low must be UPPER`);
+    assert.equals(low.score <= ref.score + 5, true, `${name}: narrow low fail-soft`);
+    assert.equals(high.bound, TT_BOUND.LOWER, `${name}: narrow high must be LOWER`);
+    assert.equals(high.score >= ref.score - 5, true, `${name}: narrow high fail-soft`);
+  }
+
+  // Near-draw-clock dt=4: outcome2 draws (halfMoveClock=39 -> 40 on attack lose? No, attack resets clock! Test 3-fold rep!).
+  const drawBoard = mkBoard([
+    whtKing(4, 7, 0), whtRook(2, 5, 0),
+    blkKing(2, 0, 0), blkPawn(4, 2, 0)
+  ], { sideToMove: Side.WHITE, halfMoveClock: 39 });
+  utils.disableLogging();
+  const drawRes = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(drawBoard, { curSide: Side.WHITE, alpha: -Infinity, beta: Infinity });
+  utils.enableLogging();
+  assert.equals(Number.isFinite(drawRes.score), true, 'near-draw dt=4 finite');
+  assert.equals(drawRes.score <= 184 && drawRes.score >= -184, true, 'near-draw dt=4 bounded');
 });
