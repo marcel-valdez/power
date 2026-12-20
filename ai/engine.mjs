@@ -484,9 +484,20 @@ for (let sq = 0; sq < 40; sq++) {
 
 const MAX_PLY = 64;
 const PVS_EPS = 1e-6;
-const EVAL_CACHE_SIZE = 65536;
+const ENGINE_TT_BUCKETS = 131072; // 262,144 slots = 5.0 MiB (reduces d5 TT same-gen evictions from 52%)
+const EVAL_CACHE_SIZE = 32768; // 544 KiB (L2/L3 sweet spot on d5 vs 64k/128k/256k)
 const EVAL_CACHE_MASK = EVAL_CACHE_SIZE - 1;
 const EVAL_STM_MIX = 0x9E3779B9;
+
+const QUIET_PRIO_W = new Int16Array(40);
+const QUIET_PRIO_B = new Int16Array(40);
+for (let sq = 0; sq < 40; sq++) {
+  const x = SQ_X[sq];
+  const y = SQ_Y[sq];
+  const centerBonus = x === 2 ? 2 : (x === 1 || x === 3 ? 1 : 0);
+  QUIET_PRIO_W[sq] = 500 + (7 - y) * 4 + centerBonus;
+  QUIET_PRIO_B[sq] = 500 + y * 4 + centerBonus;
+}
 
 /**
  * Computes a deterministic move-ordering priority (higher is searched first)
@@ -610,25 +621,106 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
   }
 };
 
-const orderPackedMoves = (board, moves, prios, count, curSide, preferredPackedMove) => {
+const orderPackedMoves = (board, moves, count, curSide, preferredPackedMove) => {
   if (count <= 1) {
     return;
   }
-  for (let i = 0; i < count; i++) {
-    prios[i] = getPackedMovePriority(board, moves[i], curSide, preferredPackedMove);
+  const hasPref = preferredPackedMove !== NO_PACKED_MOVE;
+  if (board._isMutable === true) {
+    const codes = board._codes;
+    const powers = board._powers;
+    const quietPrio = curSide === Side.WHITE ? QUIET_PRIO_W : QUIET_PRIO_B;
+    for (let i = 0; i < count; i++) {
+      const m = moves[i];
+      let p;
+      const typeCode = m >>> 12;
+      if (typeCode === MOVE_TYPE_CODE.MOVE) {
+        p = quietPrio[m & 0x3F];
+      } else if (typeCode === MOVE_TYPE_CODE.ATTACK ||
+                 typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
+        const srcIdx = (m >>> 6) & 0x3F;
+        const dstIdx = m & 0x3F;
+        const defIdx = typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK
+          ? SQ_Y[srcIdx] * 5 + SQ_X[dstIdx]
+          : dstIdx;
+        const ac = codes[srcIdx];
+        const dc = codes[defIdx];
+        const at = ac & 7;
+        const dt = dc & 7;
+        let winOdds = 0;
+        if (ac !== 0 && dc !== 0) {
+          const ap = (dt === 4 && at !== 4) ? 0 : powers[srcIdx];
+          const dp = (at === 4 && dt !== 4) ? 0 : powers[defIdx];
+          winOdds = winOddsFast(ap, dp);
+        }
+        if (dt === 4) {
+          p = 6000 + Math.round(winOdds * 50);
+        } else {
+          const ev = winOdds * TARGET_CODE_VALUES[dt] - (1 - winOdds) * TARGET_CODE_VALUES[at];
+          p = (winOdds < 0.5 && ev < 0)
+            ? 200 + Math.round(ev * 20)
+            : 2000 + Math.round(ev * 100);
+          // Clamp defensively (e.g. King-attacks-Pawn as winOdds -> 0) so sign bit 31 stays 0.
+          if (p < 0) {
+            p = 0;
+          }
+        }
+      } else if (typeCode === MOVE_TYPE_CODE.SACRIFICE) {
+        p = 100;
+      } else if (typeCode === MOVE_TYPE_CODE.CASTLE) {
+        p = 1000;
+      } else if (typeCode === MOVE_TYPE_CODE.PROMOTION) {
+        p = 4500;
+      } else if (typeCode === MOVE_TYPE_CODE.PROMOTION_ATTACK) {
+        const srcIdx = (m >>> 6) & 0x3F;
+        const dstIdx = m & 0x3F;
+        const dc = codes[dstIdx];
+        const dt = dc & 7;
+        if (dt === 4) {
+          p = 6500;
+        } else {
+          const ac = codes[srcIdx];
+          let winOdds = 0;
+          if (ac !== 0 && dc !== 0) {
+            const at = ac & 7;
+            const dp = at === 4 ? 0 : powers[dstIdx];
+            winOdds = winOddsFast(powers[srcIdx], dp);
+          }
+          p = 5000 + TARGET_CODE_VALUES[dt] * 100 + Math.round(winOdds * 50);
+        }
+      } else {
+        p = 0;
+      }
+      moves[i] = (p << 16) | m;
+    }
+    if (hasPref) {
+      for (let i = 0; i < count; i++) {
+        if ((moves[i] & 0xFFFF) === preferredPackedMove) {
+          moves[i] = (10000 << 16) | preferredPackedMove;
+          break;
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < count; i++) {
+      const m = moves[i];
+      let p = getPackedMovePriority(board, m, curSide, preferredPackedMove);
+      if (p < 0) {
+        p = 0;
+      }
+      moves[i] = (p << 16) | m;
+    }
   }
-  // Stable insertion sort avoids O(n log n) priority recomputations and extra closures.
+  // Stable insertion sort on packed (prio << 16) | move; sign bit 31 and low 16 bits of pKey are 0.
   for (let i = 1; i < count; i++) {
-    const move = moves[i];
-    const prio = prios[i];
+    const packed = moves[i];
+    const pKey = packed & 0x7FFF0000;
     let j = i - 1;
-    while (j >= 0 && prios[j] < prio) {
+    while (j >= 0 && moves[j] < pKey) {
       moves[j + 1] = moves[j];
-      prios[j + 1] = prios[j];
       j--;
     }
-    moves[j + 1] = move;
-    prios[j + 1] = prio;
+    moves[j + 1] = packed;
   }
 };
 
@@ -708,6 +800,137 @@ const createSideCacheView = (tt, side) => ({
   totalSize: () => tt.size(side)
 });
 
+/**
+ * Exact legality check for a packed move on a MutableSearchBoard, matching
+ * genPackedActionsMutable across all 4 piece types and all 7 move types.
+ */
+export const isPackedMoveLegalMutable = (board, packedMove, curSide) => {
+  if (board._isMutable !== true || (packedMove & ~0x7FFF) !== 0) {
+    return false;
+  }
+  const typeCode = (packedMove >>> 12) & 0xF;
+  if (typeCode > 6) {
+    return false;
+  }
+  const srcIdx = (packedMove >>> 6) & 0x3F;
+  const dstIdx = packedMove & 0x3F;
+  if (srcIdx >= 40 || dstIdx >= 40 || srcIdx === dstIdx) {
+    return false;
+  }
+  const codes = board._codes;
+  const sideBit = curSide === Side.BLACK ? 8 : 0;
+  const sc = codes[srcIdx];
+  if (sc === 0 || (sc & 8) !== sideBit) {
+    return false;
+  }
+  const pt = sc & 7;
+  const tc = codes[dstIdx];
+  const sx = SQ_X[srcIdx];
+  const sy = SQ_Y[srcIdx];
+  const dx = SQ_X[dstIdx];
+  const dy = SQ_Y[dstIdx];
+  const ddx = dx - sx;
+  const ddy = dy - sy;
+
+  if (pt === 1) {
+    const isWhite = sideBit === 0;
+    const dirY = isWhite ? -1 : 1;
+    const promoY = isWhite ? 0 : 7;
+    if (ddx === 0) {
+      if (tc !== 0) {
+        return false;
+      }
+      const wantType = dy === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.MOVE;
+      if (typeCode !== wantType) {
+        return false;
+      }
+      if (ddy === dirY) {
+        return true;
+      }
+      if (ddy === dirY + dirY) {
+        return codes[srcIdx + (isWhite ? -5 : 5)] === 0;
+      }
+      return false;
+    }
+    if ((ddx === 1 || ddx === -1) && ddy === dirY) {
+      if (tc !== 0) {
+        if ((tc & 8) === sideBit) {
+          if ((tc & 7) === 4) {
+            return false;
+          }
+          const wantType = dy === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.SACRIFICE;
+          return typeCode === wantType;
+        }
+        const wantType = dy === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
+        return typeCode === wantType;
+      }
+      if (typeCode !== MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
+        return false;
+      }
+      const ep = board.enPassant;
+      return ep !== null && ep !== undefined && ep.side !== curSide && ep.x === dx && ep.y === sy;
+    }
+    return false;
+  }
+
+  if (pt === 2) {
+    const adx = ddx < 0 ? -ddx : ddx;
+    const ady = ddy < 0 ? -ddy : ddy;
+    if (adx <= 1 && ady <= 1) {
+      return tc === 0 && typeCode === MOVE_TYPE_CODE.MOVE;
+    }
+    if ((adx === 2 && (ady === 0 || ady === 2)) || (adx === 0 && ady === 2)) {
+      const midSq = (sy + (ddy >> 1)) * 5 + (sx + (ddx >> 1));
+      if (codes[midSq] === 0) {
+        return false;
+      }
+      if (tc === 0) return typeCode === MOVE_TYPE_CODE.MOVE;
+      if ((tc & 8) !== sideBit) return typeCode === MOVE_TYPE_CODE.ATTACK;
+      if ((tc & 7) !== 4) return typeCode === MOVE_TYPE_CODE.SACRIFICE;
+      return false;
+    }
+    return false;
+  }
+
+  if (pt === 3) {
+    let step;
+    if (ddx === 0) step = ddy > 0 ? 5 : -5;
+    else if (ddy === 0) step = ddx > 0 ? 1 : -1;
+    else return false;
+    for (let sq = srcIdx + step; sq !== dstIdx; sq += step) {
+      if (codes[sq] !== 0) {
+        return false;
+      }
+    }
+    if (tc === 0) return typeCode === MOVE_TYPE_CODE.MOVE;
+    if ((tc & 8) !== sideBit) return typeCode === MOVE_TYPE_CODE.ATTACK;
+    if ((tc & 7) !== 4) return typeCode === MOVE_TYPE_CODE.SACRIFICE;
+    return false;
+  }
+
+  if (pt === 4) {
+    const adx = ddx < 0 ? -ddx : ddx;
+    const ady = ddy < 0 ? -ddy : ddy;
+    if (adx <= 1 && ady <= 1) {
+      if (tc === 0) return typeCode === MOVE_TYPE_CODE.MOVE;
+      if ((tc & 8) !== sideBit) return typeCode === MOVE_TYPE_CODE.ATTACK;
+      return false;
+    }
+    if (ady === 0 && adx === 2) {
+      if (typeCode !== MOVE_TYPE_CODE.CASTLE) {
+        return false;
+      }
+      const castles = board._castles;
+      return castles[srcIdx] !== 0 &&
+        castles[dstIdx] !== 0 &&
+        (tc & 7) === 3 &&
+        (tc & 8) === sideBit &&
+        codes[(srcIdx + dstIdx) >> 1] === 0;
+    }
+  }
+  return false;
+};
+
 const isCachedPackedMoveLegal = (board, packedMove, curSide, depth) => {
   if (packedMove === NO_PACKED_MOVE) {
     return depth !== 0;
@@ -757,7 +980,7 @@ export function Engine({
   checkArgument(() => playingSide === Side.WHITE || playingSide === Side.BLACK,
     'Side needs to be Side.WHITE or Side.BLACK');
 
-  const _tt = new TranspositionTable();
+  const _tt = new TranspositionTable(ENGINE_TT_BUCKETS);
   const _evalKeyHi = new Uint32Array(EVAL_CACHE_SIZE);
   const _evalKeyLo = new Uint32Array(EVAL_CACHE_SIZE);
   const _evalVal = new Float64Array(EVAL_CACHE_SIZE);
@@ -769,7 +992,6 @@ export function Engine({
   const _star2ProbeOut = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
   let _star2DidPrune = false;
   const _plyMoves = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
-  const _plyPrios = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
   const _counterMoves = new Int32Array(1600);
   const _mutableBoard = new MutableSearchBoard();
   _mutableBoard._fastMode = true;
@@ -1783,8 +2005,116 @@ export function Engine({
     const betaWindow = beta;
     const isMax = curSide === playingSide;
     const isMin = !isMax;
+    const oppSide = nextSide(curSide);
+    const nextDepth = depth + 1;
+    const allowPvs = remainingDepth >= 1;
+    const preferred = pvPackedMove !== NO_PACKED_MOVE ? pvPackedMove : ttPacked;
+    // Snapshot countermove before searching preferred: deeper nodes can overwrite the same key.
+    const cmMove = (prevMoveKey >= 0 && prevMoveKey < 1600) ? _counterMoves[prevMoveKey] : 0;
+    let bestScore = isMax ? -Infinity : Infinity;
+    let bestPacked = NO_PACKED_MOVE;
+    let bestPromo = null;
+    let skipPreferred = NO_PACKED_MOVE;
+
+    if (!isRoot && board._isMutable === true && preferred !== NO_PACKED_MOVE &&
+        isPackedMoveLegalMutable(board, preferred, curSide)) {
+      const score = evalMovePacked(
+        board, preferred, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+      if (searchCtx.timedOut) {
+        return NaN;
+      }
+      bestScore = score;
+      bestPacked = preferred;
+      skipPreferred = preferred;
+      if (isMax) {
+        alpha = Math.max(alpha, bestScore);
+      } else {
+        beta = Math.min(beta, bestScore);
+      }
+      if (beta <= alpha) {
+        if (prevMoveKey >= 0 && prevMoveKey < 1600 &&
+            ((preferred >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE) {
+          _counterMoves[prevMoveKey] = preferred;
+        }
+        const bound = bestScore <= alphaWindow
+          ? TT_BOUND.UPPER
+          : (bestScore >= betaWindow ? TT_BOUND.LOWER : TT_BOUND.EXACT);
+        if (!isDrawRisk) {
+          _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
+        }
+        searchCtx.lastBound = bound;
+        return bestScore;
+      }
+    }
+
+    // Stage countermove right after preferred (before genPackedActions) to cut off without movegen.
+    let skipCm = NO_PACKED_MOVE;
+    if (!isRoot && board._isMutable === true && cmMove !== 0 && cmMove !== preferred &&
+        isPackedMoveLegalMutable(board, cmMove, curSide)) {
+      let score;
+      if (skipPreferred !== NO_PACKED_MOVE && allowPvs && (beta - alpha) > PVS_EPS &&
+          (isMax ? Number.isFinite(alpha) : Number.isFinite(beta))) {
+        if (isMax) {
+          score = evalMovePacked(
+            board, cmMove, alpha, alpha + PVS_EPS, oppSide, nextDepth, depthLimit, searchCtx);
+          if (searchCtx.timedOut) {
+            return NaN;
+          }
+          if (score > alpha && score < beta && searchCtx.lastBound !== TT_BOUND.EXACT) {
+            score = evalMovePacked(
+              board, cmMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          }
+        } else {
+          score = evalMovePacked(
+            board, cmMove, beta - PVS_EPS, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          if (searchCtx.timedOut) {
+            return NaN;
+          }
+          if (score < beta && score > alpha && searchCtx.lastBound !== TT_BOUND.EXACT) {
+            score = evalMovePacked(
+              board, cmMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+          }
+        }
+      } else {
+        score = evalMovePacked(
+          board, cmMove, alpha, beta, oppSide, nextDepth, depthLimit, searchCtx);
+      }
+      if (searchCtx.timedOut) {
+        return NaN;
+      }
+      skipCm = cmMove;
+      if (isMax && bestScore < score) {
+        bestScore = score;
+        bestPacked = cmMove;
+        alpha = Math.max(alpha, bestScore);
+        if (beta <= alpha) {
+          const bound = bestScore <= alphaWindow
+            ? TT_BOUND.UPPER
+            : (bestScore >= betaWindow ? TT_BOUND.LOWER : TT_BOUND.EXACT);
+          if (!isDrawRisk) {
+            _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
+          }
+          searchCtx.lastBound = bound;
+          return bestScore;
+        }
+      } else if (isMin && bestScore > score) {
+        bestScore = score;
+        bestPacked = cmMove;
+        beta = Math.min(beta, bestScore);
+        if (beta <= alpha) {
+          const bound = bestScore <= alphaWindow
+            ? TT_BOUND.UPPER
+            : (bestScore >= betaWindow ? TT_BOUND.LOWER : TT_BOUND.EXACT);
+          if (!isDrawRisk) {
+            _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
+          }
+          searchCtx.lastBound = bound;
+          return bestScore;
+        }
+      }
+    }
+
     const moves = depth < MAX_PLY ? _plyMoves[depth] : new Int32Array(128);
-    const prios = depth < MAX_PLY ? _plyPrios[depth] : new Int32Array(128);
     const moveCount = genPackedActions(board, curSide, moves);
     if (moveCount === 0) {
       searchCtx.lastBound = TT_BOUND.EXACT;
@@ -1795,34 +2125,42 @@ export function Engine({
       return evaluate(board, playingSide);
     }
 
-    const preferred = pvPackedMove !== NO_PACKED_MOVE ? pvPackedMove : ttPacked;
-    orderPackedMoves(board, moves, prios, moveCount, curSide, preferred);
-    const cmMove = (prevMoveKey >= 0 && prevMoveKey < 1600) ? _counterMoves[prevMoveKey] : 0;
-    if (cmMove !== 0 && cmMove !== preferred && moveCount > 1) {
-      for (let i = 1; i < moveCount; i++) {
-        if (moves[i] === cmMove && prios[i] < 1000) {
-          const mp = prios[i] + 300;
-          let j = i - 1;
-          while (j >= 0 && prios[j] < mp) {
-            moves[j + 1] = moves[j];
-            prios[j + 1] = prios[j];
-            j--;
+    let orderCount = moveCount;
+    if (skipPreferred !== NO_PACKED_MOVE || skipCm !== NO_PACKED_MOVE) {
+      let w = 0;
+      for (let k = 0; k < moveCount; k++) {
+        const mv = moves[k];
+        if (mv !== skipPreferred && mv !== skipCm) {
+          moves[w++] = mv;
+        }
+      }
+      orderCount = w;
+    }
+    orderPackedMoves(
+      board, moves, orderCount, curSide,
+      skipPreferred !== NO_PACKED_MOVE ? NO_PACKED_MOVE : preferred);
+    if (skipCm === NO_PACKED_MOVE && cmMove !== 0 && cmMove !== preferred && orderCount > 1) {
+      const startIdx = skipPreferred !== NO_PACKED_MOVE ? 0 : 1;
+      for (let i = startIdx; i < orderCount; i++) {
+        if ((moves[i] & 0xFFFF) === cmMove) {
+          const curPrio = moves[i] >>> 16;
+          if (curPrio < 1000) {
+            const mpKey = (curPrio + 300) << 16;
+            const cmPacked = mpKey | cmMove;
+            let j = i - 1;
+            while (j >= 0 && moves[j] < mpKey) {
+              moves[j + 1] = moves[j];
+              j--;
+            }
+            moves[j + 1] = cmPacked;
           }
-          moves[j + 1] = cmMove;
-          prios[j + 1] = mp;
           break;
         }
       }
     }
 
-    const oppSide = nextSide(curSide);
-    const nextDepth = depth + 1;
-    const allowPvs = remainingDepth >= 1;
-    let bestScore = isMax ? -Infinity : Infinity;
-    let bestPacked = NO_PACKED_MOVE;
-    let bestPromo = null;
-    for (let i = 0; i < moveCount; i++) {
-      const packedMove = moves[i];
+    for (let i = 0; i < orderCount; i++) {
+      const packedMove = moves[i] & 0xFFFF;
       if (isRoot) {
         searchCtx.lastPromotion = null;
       }
@@ -1832,7 +2170,9 @@ export function Engine({
         tc === MOVE_TYPE_CODE.CASTLE ||
         tc === MOVE_TYPE_CODE.SACRIFICE ||
         tc === MOVE_TYPE_CODE.PROMOTION;
-      if (i > 0 && allowPvs && isDet && (beta - alpha) > PVS_EPS &&
+      if ((i > 0 || skipPreferred !== NO_PACKED_MOVE || skipCm !== NO_PACKED_MOVE) &&
+          allowPvs && isDet &&
+          (beta - alpha) > PVS_EPS &&
           (isMax ? Number.isFinite(alpha) : Number.isFinite(beta))) {
         if (isMax) {
           score = evalMovePacked(
