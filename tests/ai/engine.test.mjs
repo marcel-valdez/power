@@ -6,11 +6,11 @@ import {King} from '../../core/king.mjs';
 import {Rook} from '../../core/rook.mjs';
 import {GameStatus, Side, MoveType, PieceType} from '../../core/power.common.mjs';
 import {addTest, assert} from '../../tests/test_framework.mjs';
-import {Engine, drawContemptScore} from '../../ai/engine.mjs';
+import {Engine, drawContemptScore, computeBoardBounds} from '../../ai/engine.mjs';
 import {TT_BOUND} from '../../ai/transpositionTable.mjs';
 import {genActions, evaluate} from '../../ai/eval.mjs';
 import {computeBoardHash} from '../../ai/boardHash.mjs';
-import {fromBoard} from '../../ai/searchBoard.mjs';
+import {fromBoard, MutableSearchBoard} from '../../ai/searchBoard.mjs';
 import {
   blkPawn, blkKnight, blkRook, whtPawn, whtKnight, whtRook, whtKing, blkKing
 } from '../../tests/power_test_utils.mjs';
@@ -1292,4 +1292,246 @@ addTest('PR #145 regressions: non-mutable chance re-search, frontier PROMOTION_A
   utils.enableLogging();
   assert.equals(isLegalAction(startBoard, Side.WHITE, d3.action), true);
   assert.equals(Number.isFinite(d3.score), true);
+});
+
+addTest('B55 computeBoardBounds: mathematically sound and strictly tighter than +/-600', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const toMut = (b) => {
+    const m = new MutableSearchBoard();
+    m.loadFromBoard(b);
+    return m;
+  };
+  const checkSoundRec = (board, playingSide, curSide, pliesLeft, lo, hi, label) => {
+    if (board.gameStatus !== GameStatus.IN_PROGRESS || pliesLeft === 0) {
+      const val = board.gameStatus === GameStatus.DRAW
+        ? drawContemptScore(board, playingSide)
+        : evaluate(board, playingSide);
+      assert.equals(val >= lo - 1e-9 && val <= hi + 1e-9, true,
+        `${label}: val=${val} outside [${lo}, ${hi}]`);
+      return;
+    }
+    const actions = genActions(board, curSide);
+    const opp = curSide === Side.WHITE ? Side.BLACK : Side.WHITE;
+    for (let i = 0; i < actions.length; i++) {
+      const a = actions[i];
+      if (a.type === MoveType.ATTACK || a.type === MoveType.EN_PASSANT_ATTACK) {
+        const bw = board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_WIN);
+        const bl = board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_LOSE);
+        checkSoundRec(bw, playingSide, opp, pliesLeft - 1, lo, hi, `${label} W:${a.type}`);
+        checkSoundRec(bl, playingSide, opp, pliesLeft - 1, lo, hi, `${label} L:${a.type}`);
+      } else if (a.type === MoveType.PROMOTION) {
+        const p = board.makeMove(a.src, a.dst);
+        checkSoundRec(p.setPromotion(PieceType.ROOK), playingSide, opp, pliesLeft - 1, lo, hi, `${label} PR`);
+        checkSoundRec(p.setPromotion(PieceType.KNIGHT), playingSide, opp, pliesLeft - 1, lo, hi, `${label} PK`);
+      } else if (a.type === MoveType.PROMOTION_ATTACK) {
+        const pw = board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_WIN);
+        const bl = board.makeMove(a.src, a.dst, EngineOutcome.ALWAYS_LOSE);
+        checkSoundRec(pw.setPromotion(PieceType.ROOK), playingSide, opp, pliesLeft - 1, lo, hi, `${label} PAR`);
+        checkSoundRec(pw.setPromotion(PieceType.KNIGHT), playingSide, opp, pliesLeft - 1, lo, hi, `${label} PAK`);
+        checkSoundRec(bl, playingSide, opp, pliesLeft - 1, lo, hi, `${label} PAL`);
+      } else {
+        const bn = board.makeMove(a.src, a.dst);
+        checkSoundRec(bn, playingSide, opp, pliesLeft - 1, lo, hi, `${label} ${a.type}`);
+      }
+    }
+  };
+
+  // 1) Starting board bounds are strictly tighter than [-600, 600] and always Float64Array.
+  const startBoard = new Board();
+  const sBounds = computeBoardBounds(toMut(startBoard), Side.WHITE, Side.WHITE, 2);
+  const [sLo, sHi] = sBounds;
+  assert.equals(sBounds instanceof Float64Array, true, 'computeBoardBounds returns Float64Array');
+  assert.equals(sLo >= -600 && sLo < sHi && sHi <= 600, true, `start bounds ordered: [${sLo}, ${sHi}]`);
+  assert.equals(sLo > -600 && sHi < 600, true, `start bounds tighter than +/-600: [${sLo}, ${sHi}]`);
+
+  // 2) Negative-power sacrifice chain (-1,-1 -> 0 -> +1 -> +2) obeys phi conservation!
+  const negSac = mkBoard([
+    whtKing(2, 7, -1), whtPawn(1, 7, -1), whtPawn(3, 7, -1), whtRook(2, 6, -1),
+    blkKing(2, 0, -2), blkPawn(1, 1, -2), blkRook(4, 2, -3)
+  ]);
+  const [nsLo, nsHi] = computeBoardBounds(toMut(negSac), Side.WHITE, Side.WHITE, 2);
+  checkSoundRec(negSac, Side.WHITE, Side.WHITE, 2, nsLo, nsHi, 'negSac d2');
+
+  // 3) Huge power disparity (high Rook/Knight usefulAttackCount!)
+  const hiPow = mkBoard([
+    whtKing(2, 7, 5), whtRook(2, 5, 4), whtKnight(1, 4, 3), whtPawn(0, 1, 2),
+    blkKing(4, 0, -4), blkRook(2, 1, -5), blkKnight(3, 2, -3), blkPawn(1, 6, -2)
+  ]);
+  const [hpLo, hpHi] = computeBoardBounds(toMut(hiPow), Side.WHITE, Side.WHITE, 1);
+  assert.equals(hpHi > 184, true, `high power diff board must allow eval > 184, got ${hpHi}`);
+  checkSoundRec(hiPow, Side.WHITE, Side.WHITE, 1, hpLo, hpHi, 'hiPow d1');
+
+  // 4) Non-tactical endgame at maxPlies=1 excludes unreachable +/-184 terminals!
+  const endCalm = mkBoard([
+    whtKing(2, 7, 0), whtPawn(0, 5, 0),
+    blkKing(2, 0, 0), blkPawn(4, 2, 0)
+  ]);
+  const [ecLo, ecHi] = computeBoardBounds(toMut(endCalm), Side.WHITE, Side.WHITE, 1);
+  assert.equals(ecLo > -184 && ecHi < 184, true,
+    `calm endgame maxPlies=1 should exclude +/-184: [${ecLo}, ${ecHi}]`);
+  // Tightening check: Kings cannot receive sacrifices, so max King delta is 0 -> +46 (NOT +92).
+  assert.equals(ecHi < 70, true, `no bogus +46 King sacrifice bump expected: hi=${ecHi}`);
+  checkSoundRec(endCalm, Side.WHITE, Side.WHITE, 1, ecLo, ecHi, 'endCalm d1');
+
+  // 5) Missing King falls back safely to [-600, 600]
+  const noKing = mkBoard([whtRook(0, 0, 0), blkRook(4, 7, 0)]);
+  const [nkLo, nkHi] = computeBoardBounds(toMut(noKing), Side.WHITE, Side.WHITE, 2);
+  assert.equals(nkLo, -600);
+  assert.equals(nkHi, 600);
+
+  // 6) Regression (Bug 1): negative-power pawn promotion resets power to 0 (Phi 0.5 -> 1.0, NKMaxPow >= 0).
+  for (const kp of [10, 8]) {
+    const negPromo = mkBoard([
+      whtKing(4, 7, kp), whtPawn(2, 1, -2),
+      blkKing(0, 0, kp)
+    ], { sideToMove: Side.WHITE });
+    const [npLo, npHi] = computeBoardBounds(toMut(negPromo), Side.WHITE, Side.WHITE, 1);
+    checkSoundRec(negPromo, Side.WHITE, Side.WHITE, 1, npLo, npHi, `negPromo kp=${kp} d1`);
+  }
+
+  // 7) Regression (Bug 2): positive-power pawn promotion drops minNK to 0, raising enemy usefulAttackCount!
+  const posPromo = mkBoard([
+    whtKing(4, 0, 10), whtRook(2, 5, 40), whtRook(1, 7, 40), whtRook(3, 7, 40),
+    blkKing(0, 0, 10), blkPawn(2, 6, 40)
+  ], { sideToMove: Side.BLACK });
+  const [ppLo, ppHi] = computeBoardBounds(toMut(posPromo), Side.WHITE, Side.BLACK, 1);
+  checkSoundRec(posPromo, Side.WHITE, Side.BLACK, 1, ppLo, ppHi, 'posPromo d1');
+
+  // 8) Regression: isKnownCapture = true with promoSrcSq for negative & positive pawn powers.
+  const knownNegPromo = mkBoard([
+    whtKing(4, 7, 10), whtPawn(1, 1, -3), whtRook(3, 6, 2),
+    blkKing(4, 0, 10), blkRook(2, 0, 0)
+  ], { sideToMove: Side.WHITE });
+  const [knLo, knHi] = computeBoardBounds(
+    toMut(knownNegPromo), Side.WHITE, Side.WHITE, 3, new Float64Array(2), true, 1 * 5 + 1);
+  const knAfterWin = knownNegPromo.makeMove([1, 1], [2, 0], EngineOutcome.ALWAYS_WIN).setPromotion(PieceType.ROOK);
+  checkSoundRec(knAfterWin, Side.WHITE, Side.BLACK, 2, knLo, knHi, 'knownNegPromo sub2');
+
+  const knownPosPromo = mkBoard([
+    whtKing(4, 0, 10), whtRook(2, 5, 40), whtRook(1, 7, 40), whtRook(3, 7, 40),
+    blkKing(0, 0, 10), blkPawn(2, 6, 40)
+  ], { sideToMove: Side.BLACK });
+  // [2,6] -> [3,7] is a PROMOTION_ATTACK against whtRook(3,7,40)
+  const [kpLo, kpHi] = computeBoardBounds(
+    toMut(knownPosPromo), Side.WHITE, Side.BLACK, 2, new Float64Array(2), true, 6 * 5 + 2);
+  const kpAfterWin = knownPosPromo.makeMove([2, 6], [3, 7], EngineOutcome.ALWAYS_WIN).setPromotion(PieceType.ROOK);
+  checkSoundRec(kpAfterWin, Side.WHITE, Side.WHITE, 1, kpLo, kpHi, 'knownPosPromo sub1');
+});
+
+addTest('B55 Star2 probing & dynamic bounds: exact parity vs bruteForceReference and accurate bounds', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+
+  // Position with immediate recapture & King capture tactics (exercises Star2 fail-low/fail-high!)
+  const tacticCases = [
+    {
+      name: 'recapture MIN polarity',
+      board: mkBoard([
+        whtKing(2, 7, 0), whtRook(2, 4, 0), whtPawn(1, 5, 0),
+        blkKing(2, 0, 0), blkRook(2, 2, 0), blkRook(0, 2, 0), blkPawn(3, 3, 0)
+      ], { sideToMove: Side.WHITE }),
+      side: Side.WHITE
+    },
+    {
+      name: 'King-capture reply after attack',
+      board: mkBoard([
+        whtKing(2, 6, 0), whtRook(1, 5, 0), whtPawn(3, 4, 0),
+        blkKing(2, 2, 0), blkRook(2, 4, 0), blkKnight(3, 2, 0)
+      ], { sideToMove: Side.WHITE }),
+      side: Side.WHITE
+    },
+    {
+      name: 'promotion attack onto enemy King (Star2 probe)',
+      board: mkBoard([
+        whtKing(4, 7, 0), whtPawn(1, 1, 0), whtRook(0, 4, 0),
+        blkKing(2, 0, 0), blkRook(3, 0, 0), blkKnight(2, 2, 0)
+      ], { sideToMove: Side.WHITE }),
+      side: Side.WHITE
+    },
+    {
+      name: 'promotion attack with recapture',
+      board: mkBoard([
+        whtKing(4, 7, 0), whtPawn(1, 1, 0), whtRook(0, 4, 0),
+        blkKing(3, 0, 0), blkRook(2, 0, 0), blkKnight(2, 2, 0)
+      ], { sideToMove: Side.WHITE }),
+      side: Side.WHITE
+    },
+    {
+      name: 'draw risk near 40 half-moves',
+      board: mkBoard([
+        whtKing(2, 7, 0), whtRook(0, 6, 0),
+        blkKing(2, 0, 0), blkRook(4, 1, 0)
+      ], { sideToMove: Side.WHITE, halfMoveClock: 38 }),
+      side: Side.WHITE,
+      usesDrawContempt: true
+    }
+  ];
+
+  // Explicit MAX-polarity test: playingSide=WHITE while curSide=BLACK (so oppSide=WHITE is MAX).
+  {
+    const maxPolBoard = mkBoard([
+      whtKing(2, 7, 0), whtRook(2, 4, 0), whtKnight(3, 4, 1),
+      blkKing(2, 0, 0), blkRook(2, 2, 0), blkPawn(1, 3, 0)
+    ], { sideToMove: Side.BLACK });
+    utils.disableLogging();
+    const res = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(maxPolBoard, { curSide: Side.BLACK, alpha: -Infinity, beta: Infinity });
+    utils.enableLogging();
+    assert.equals(isLegalAction(maxPolBoard, Side.BLACK, res.action), true, 'MAX polarity legal');
+    assert.equals(Number.isFinite(res.score), true, 'MAX polarity finite');
+    // Narrow window forcing MAX-side Star2 fail-high / fail-low.
+    utils.disableLogging();
+    const low = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(maxPolBoard, { curSide: Side.BLACK, alpha: res.score + 3, beta: res.score + 8 });
+    const high = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(maxPolBoard, { curSide: Side.BLACK, alpha: res.score - 8, beta: res.score - 3 });
+    utils.enableLogging();
+    assert.equals(low.bound, TT_BOUND.UPPER, 'MAX polarity narrow low must be UPPER');
+    assert.equals(low.score <= res.score + 3, true, 'MAX polarity narrow low fail-soft');
+    assert.equals(high.bound, TT_BOUND.LOWER, 'MAX polarity narrow high must be LOWER');
+    assert.equals(high.score >= res.score - 3, true, 'MAX polarity narrow high fail-soft');
+  }
+
+  for (const { name, board, side, usesDrawContempt } of tacticCases) {
+    utils.disableLogging();
+    const res = new Engine({ maxDepth: 2, playingSide: side, timeLimitMillis: 30000 }).computeMove(board);
+    utils.enableLogging();
+    assert.equals(isLegalAction(board, side, res.action), true, `${name} legal`);
+    if (usesDrawContempt) {
+      assert.equals(res.score, drawContemptScore(board, side),
+        `${name}: expected draw contempt ${drawContemptScore(board, side)}, got ${res.score}`);
+      continue;
+    }
+    const ref = bruteForceReference(board, side, 2);
+    assert.equals(
+      Math.abs(res.score - ref.score) < 1e-9,
+      true,
+      `${name}: got ${res.score}, ref ${ref.score}`
+    );
+
+    // Narrow windows above & below true score must return UPPER / LOWER (never EXACT!)
+    utils.disableLogging();
+    const low = new Engine({ maxDepth: 2, playingSide: side, timeLimitMillis: 30000 })
+      .computeMove(board, { alpha: ref.score + 3, beta: ref.score + 8, curSide: side });
+    const high = new Engine({ maxDepth: 2, playingSide: side, timeLimitMillis: 30000 })
+      .computeMove(board, { alpha: ref.score - 8, beta: ref.score - 3, curSide: side });
+    utils.enableLogging();
+    assert.equals(low.bound, TT_BOUND.UPPER, `${name} narrow low must be UPPER`);
+    assert.equals(low.score <= ref.score + 3, true, `${name} narrow low fail-soft`);
+    assert.equals(high.bound, TT_BOUND.LOWER, `${name} narrow high must be LOWER`);
+    assert.equals(high.score >= ref.score - 3, true, `${name} narrow high fail-soft`);
+  }
 });
