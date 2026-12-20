@@ -24,7 +24,7 @@ import {
   MOVE_TYPE_BY_CODE,
   unpackAction
 } from '../ai/transpositionTable.mjs';
-import {genPackedActions, evaluate} from '../ai/eval.mjs';
+import {genPackedActions, evaluate, evaluateMutable, winOddsFast} from '../ai/eval.mjs';
 import {computeBoardHashParts} from '../ai/boardHash.mjs';
 import {SearchBoard, MutableSearchBoard} from '../ai/searchBoard.mjs';
 
@@ -86,6 +86,13 @@ const TARGET_PIECE_VALUES = Object.freeze({
   [PieceType.KNIGHT]: 3,
   [PieceType.PAWN]: 1
 });
+const TARGET_CODE_VALUES = new Uint8Array([0, 1, 3, 5, 10]);
+const SQ_X = new Uint8Array(40);
+const SQ_Y = new Uint8Array(40);
+for (let sq = 0; sq < 40; sq++) {
+  SQ_X[sq] = sq % 5;
+  SQ_Y[sq] = (sq / 5) | 0;
+}
 
 const MAX_PLY = 64;
 
@@ -101,10 +108,68 @@ const getPackedMovePriority = (board, packedMove, curSide, preferredPackedMove) 
   const typeCode = (packedMove >>> 12) & 0xF;
   const srcIdx = (packedMove >>> 6) & 0x3F;
   const dstIdx = packedMove & 0x3F;
-  const srcX = srcIdx % 5;
-  const srcY = (srcIdx / 5) | 0;
-  const dstX = dstIdx % 5;
-  const dstY = (dstIdx / 5) | 0;
+
+  if (board._isMutable === true) {
+    const codes = board._codes;
+    const powers = board._powers;
+    switch (typeCode) {
+    case MOVE_TYPE_CODE.PROMOTION_ATTACK: {
+      const dc = codes[dstIdx];
+      const dt = dc & 7;
+      if (dt === 4) {
+        return 6500;
+      }
+      const ac = codes[srcIdx];
+      let winOdds = 0;
+      if (ac !== 0 && dc !== 0) {
+        const at = ac & 7;
+        const dp = at === 4 ? 0 : powers[dstIdx];
+        winOdds = winOddsFast(powers[srcIdx], dp);
+      }
+      return 5000 + TARGET_CODE_VALUES[dt] * 100 + Math.round(winOdds * 50);
+    }
+    case MOVE_TYPE_CODE.PROMOTION:
+      return 4500;
+    case MOVE_TYPE_CODE.ATTACK:
+    case MOVE_TYPE_CODE.EN_PASSANT_ATTACK: {
+      const defIdx = typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK
+        ? SQ_Y[srcIdx] * 5 + SQ_X[dstIdx]
+        : dstIdx;
+      const ac = codes[srcIdx];
+      const dc = codes[defIdx];
+      const dt = dc & 7;
+      let winOdds = 0;
+      if (ac !== 0 && dc !== 0) {
+        const at = ac & 7;
+        const ap = (dt === 4 && at !== 4) ? 0 : powers[srcIdx];
+        const dp = (at === 4 && dt !== 4) ? 0 : powers[defIdx];
+        winOdds = winOddsFast(ap, dp);
+      }
+      if (dt === 4) {
+        return 6000 + Math.round(winOdds * 50);
+      }
+      return 2000 + TARGET_CODE_VALUES[dt] * 100 + Math.round(winOdds * 50);
+    }
+    case MOVE_TYPE_CODE.CASTLE:
+      return 1000;
+    case MOVE_TYPE_CODE.MOVE: {
+      const dstX = SQ_X[dstIdx];
+      const dstY = SQ_Y[dstIdx];
+      const rankBonus = curSide === Side.WHITE ? (7 - dstY) : dstY;
+      const centerBonus = dstX === 2 ? 2 : (dstX === 1 || dstX === 3 ? 1 : 0);
+      return 500 + rankBonus * 4 + centerBonus;
+    }
+    case MOVE_TYPE_CODE.SACRIFICE:
+      return 100;
+    default:
+      return 0;
+    }
+  }
+
+  const srcX = SQ_X[srcIdx];
+  const srcY = SQ_Y[srcIdx];
+  const dstX = SQ_X[dstIdx];
+  const dstY = SQ_Y[dstIdx];
 
   switch (typeCode) {
   case MOVE_TYPE_CODE.PROMOTION_ATTACK: {
@@ -934,6 +999,9 @@ export function Engine({
       }
       if (board.gameStatus === GameStatus.DRAW || isSearchRep) {
         return drawContemptScore(board, playingSide);
+      }
+      if (board._isMutable === true && board.gameStatus === GameStatus.IN_PROGRESS) {
+        return evaluateMutable(board, playingSide);
       }
       return evaluate(board, playingSide);
     }
