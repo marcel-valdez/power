@@ -71,6 +71,9 @@ const PAWN_XY_WHITE = new Float64Array(40);
 const PAWN_XY_BLACK = new Float64Array(40);
 const KING_EG_HM_W = new Int16Array(40);
 const KING_EG_HM_B = new Int16Array(40);
+const KING_MG_HM_W = new Int16Array(40);
+const KING_MG_HM_B = new Int16Array(40);
+const KING_MG_RANK_HM_W = new Int16Array([-2000, -2000, -2000, -2000, -2000, -1300, -600, 0]);
 const PASSED_PAWN_HM_W = new Int16Array([0, 2000, 1600, 1200, 900, 600, 400, 0]);
 const PASSED_PAWN_HM_B = new Int16Array([0, 400, 600, 900, 1200, 1600, 2000, 0]);
 const KING_EG_RANK_HM_W = new Int16Array([400, 600, 800, 800, 600, 400, 200, 0]);
@@ -123,6 +126,9 @@ const initialize = () => {
       const egHm = KING_EG_FILE_HM[x] + KING_EG_RANK_HM_W[y];
       KING_EG_HM_W[idx] = egHm;
       KING_EG_HM_B[(7 - y) * 5 + x] = egHm;
+      const mgHm = KING_MG_RANK_HM_W[y];
+      KING_MG_HM_W[idx] = mgHm;
+      KING_MG_HM_B[(7 - y) * 5 + x] = mgHm;
 
       const rb = idx << 2;
       ROOK_LEN[rb] = y;
@@ -1328,6 +1334,8 @@ export const evaluateMutable = (board, side) => {
   let majorMinorCount = 0;
   let wKingEgHm = 0;
   let bKingEgHm = 0;
+  let wKingMgHm = 0;
+  let bKingMgHm = 0;
   let totalHm = 0;
 
   // Pass 1: score King, Rook, Knight immediately in Int32 half-millis; defer only Pawns.
@@ -1455,8 +1463,10 @@ export const evaluateMutable = (board, side) => {
         : (((1 + computeWinOdds(power, 0)) * 1000) | 0) * 368;
       if (isWhite) {
         wKingEgHm += KING_EG_HM_W[sq];
+        wKingMgHm += KING_MG_HM_W[sq];
       } else {
         bKingEgHm += KING_EG_HM_B[sq];
+        bKingMgHm += KING_MG_HM_B[sq];
       }
     }
 
@@ -1591,7 +1601,8 @@ export const evaluateMutable = (board, side) => {
         : PAWN_BASE_HM_LUT_B[(power + WIN_ODDS_OFFSET) * 40 + sq];
     } else {
       const xyMult = isWhite ? PAWN_XY_WHITE[sq] : PAWN_XY_BLACK[sq];
-      const passedBonus = passed ? ((isWhite ? PASSED_PAWN_HM_W[y] : PASSED_PAWN_HM_B[y]) / 2000) : 0;
+      const rawPassed = passed ? (isWhite ? PASSED_PAWN_HM_W[y] : PASSED_PAWN_HM_B[y]) : 0;
+      const passedBonus = (rawPassed && tacticalBonus === BLOCKED_PAWN_PENALTY ? (rawPassed >> 1) : rawPassed) / 2000;
       const posMult = xyMult + passedBonus + tacticalBonus;
       const odds = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
         ? WIN_ODDS_LUT[power + WIN_ODDS_OFFSET]
@@ -1610,6 +1621,8 @@ export const evaluateMutable = (board, side) => {
   }
   if (majorMinorCount <= 2) {
     totalHm += wKingEgHm - bKingEgHm;
+  } else {
+    totalHm += wKingMgHm - bKingMgHm;
   }
 
   const hm = side === Side.BLACK ? -totalHm : totalHm;
@@ -1654,6 +1667,8 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
   let majorMinorCount = 0;
   let wKingEgHm = 0;
   let bKingEgHm = 0;
+  let wKingMgHm = 0;
+  let bKingMgHm = 0;
   for (let i = 0; i < pieceCount; i++) {
     const piece = _evalPieces[i];
     const pSide = piece.side;
@@ -1671,8 +1686,10 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
       posMult = 0;
       if (isWhite) {
         wKingEgHm += KING_EG_HM_W[y * 5 + x];
+        wKingMgHm += KING_MG_HM_W[y * 5 + x];
       } else {
         bKingEgHm += KING_EG_HM_B[y * 5 + x];
+        bKingMgHm += KING_MG_HM_B[y * 5 + x];
       }
     } else if (pType === PieceType.ROOK) {
       majorMinorCount++;
@@ -1762,8 +1779,8 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
       pieceValue = PAWN_SCORE;
       const xyIdx = y * 5 + x;
       const xyMult = isWhite ? PAWN_XY_WHITE[xyIdx] : PAWN_XY_BLACK[xyIdx];
-      const passedBonus = isPassedPawnFast(x, y, pSide)
-        ? ((isWhite ? PASSED_PAWN_HM_W[y] : PASSED_PAWN_HM_B[y]) / 2000)
+      const rawPassed = isPassedPawnFast(x, y, pSide)
+        ? (isWhite ? PASSED_PAWN_HM_W[y] : PASSED_PAWN_HM_B[y])
         : 0;
       const promoY = isWhite ? 0 : 7;
       let tacticalBonus = 0;
@@ -1782,6 +1799,7 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
           }
         }
       }
+      const passedBonus = (rawPassed && tacticalBonus === BLOCKED_PAWN_PENALTY ? (rawPassed >> 1) : rawPassed) / 2000;
       posMult = xyMult + passedBonus + tacticalBonus;
     }
 
@@ -1799,7 +1817,9 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
   const stmBlack = sideToMove === Side.BLACK;
   const wFork = wPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_OFF_BONUS : PROMO_FORK_IMM_BONUS) : 0;
   const bFork = bPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_IMM_BONUS : PROMO_FORK_OFF_BONUS) : 0;
-  const kNet = majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : 0;
+  const kNet = majorMinorCount <= 2
+    ? (wKingEgHm - bKingEgHm) / 2000
+    : (wKingMgHm - bKingMgHm) / 2000;
   boardValue += side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet);
   return roundToMillisFast(boardValue);
 };
