@@ -330,6 +330,9 @@ export const computeBoardBounds = (
     lo -= 1.0;
     hi += 1.0;
   }
+  // B20a: multi-attacker King battery (+/-2.50 on turn / +/-1.00 off turn).
+  lo -= 2.5;
+  hi += 2.5;
 
   if (plies >= 1) {
     const drawLo = pKMin - eKMax - 4.0;
@@ -1610,7 +1613,7 @@ export function Engine({
           return ps;
         }
       }
-      const oppKingSq = findKingSq(board._codes, oppSide === Side.BLACK ? 0 : 8);
+      const oppKingSq = oppSide === Side.BLACK ? board._wKingSq : board._bKingSq;
       if (oppKingSq >= 0) {
         const kingCap = findCaptureOntoSquare(board, oppSide, oppKingSq);
         if (kingCap !== NO_PACKED_MOVE) {
@@ -2514,7 +2517,7 @@ export function Engine({
         Math.abs(alpha) < 100 &&
         !searchCtx.inProbCut) {
       const ownSideBit = curSide === Side.BLACK ? 8 : 0;
-      const ownKingSq = findKingSq(board._codes, ownSideBit);
+      const ownKingSq = curSide === Side.BLACK ? board._bKingSq : board._wKingSq;
       if (ownKingSq >= 0 && !canSideAttackSquare(board._codes, ownSideBit ^ 8, ownKingSq)) {
         const pcDepthLimit = depthLimit - PROBCUT_REDUCTION;
         const pcA = isMax ? (beta + PROBCUT_SIGMA - PVS_EPS) : (alpha - PROBCUT_SIGMA);
@@ -2828,8 +2831,8 @@ export function Engine({
         }
       }
       if (hasLmpCandidate) {
-        const ownKingSq = findKingSq(lmpCodes, curSide === Side.BLACK ? 8 : 0);
-        const enemyKingSq = findKingSq(lmpCodes, oppSide === Side.BLACK ? 8 : 0);
+        const ownKingSq = curSide === Side.BLACK ? board._bKingSq : board._wKingSq;
+        const enemyKingSq = oppSide === Side.BLACK ? board._bKingSq : board._wKingSq;
         if (ownKingSq >= 0 && enemyKingSq >= 0 &&
             !canSideAttackSquare(lmpCodes, oppSide === Side.BLACK ? 8 : 0, ownKingSq)) {
           lmpEnemyKingX = SQ_X[enemyKingSq];
@@ -2880,7 +2883,29 @@ export function Engine({
             (curSide === Side.WHITE ? dstY <= 2 : dstY >= 5);
           const kdx = dstX - lmpEnemyKingX;
           const kdy = dstY - lmpEnemyKingY;
-          if (!isPromoThreat && (kdx < -1 || kdx > 1 || kdy < -1 || kdy > 1)) {
+          let isKingThreat = false;
+          if (kdx >= -1 && kdx <= 1 && kdy >= -1 && kdy <= 1) {
+            isKingThreat = true;
+          } else {
+            const mp = lmpCodes[srcIdx] & 7;
+            if (mp === 3) {
+              if (dstX === lmpEnemyKingX || dstY === lmpEnemyKingY) {
+                const step = dstX === lmpEnemyKingX ? (dstY < lmpEnemyKingY ? 5 : -5) : (dstX < lmpEnemyKingX ? 1 : -1);
+                const eSq = lmpEnemyKingY * 5 + lmpEnemyKingX;
+                let clear = true;
+                for (let sq = dstIdx + step; sq !== eSq; sq += step) {
+                  if (lmpCodes[sq] !== 0) { clear = false; break; }
+                }
+                isKingThreat = clear;
+              }
+            } else if (mp === 2 &&
+                ((kdx === 2 || kdx === -2) && (kdy === 0 || kdy === 2 || kdy === -2) ||
+                 (kdx === 0 && (kdy === 2 || kdy === -2)))) {
+              const midSq = (dstIdx + lmpEnemyKingY * 5 + lmpEnemyKingX) >> 1;
+              if (lmpCodes[midSq] !== 0) isKingThreat = true;
+            }
+          }
+          if (!isPromoThreat && !isKingThreat) {
             this.lmpPrunedCount++;
             lmpPruned = true;
             continue;
