@@ -34,6 +34,12 @@ import {MOVE_TYPE_CODE} from '../ai/transpositionTable.mjs';
 
 const BOARD_HEIGHT = 8;
 const BOARD_WIDTH = 5;
+const SQ_X = new Int8Array(40);
+const SQ_Y = new Int8Array(40);
+for (let sq = 0; sq < 40; sq++) {
+  SQ_X[sq] = sq % BOARD_WIDTH;
+  SQ_Y[sq] = (sq / BOARD_WIDTH) | 0;
+}
 const MAX_UNDO_PLY = 64;
 const RH_SIZE = 512;
 const RH_MASK = RH_SIZE - 1;
@@ -1131,6 +1137,8 @@ export class MutableSearchBoard {
       y1: 0,
       x2: 0,
       y2: 0,
+      sq1: 0,
+      sq2: 0,
       srcPiece: null,
       srcOldType: PieceType.PAWN,
       srcOldCode: 0,
@@ -1499,6 +1507,10 @@ export class MutableSearchBoard {
   }
 
   makeQuietMove(x1, y1, x2, y2) {
+    this.makeQuietMoveSq(y1 * BOARD_WIDTH + x1, y2 * BOARD_WIDTH + x2);
+  }
+
+  makeQuietMoveSq(sq1, sq2) {
     const ply = this._ply;
     const frame = this._undoStack[ply];
     this._ply = ply + 1;
@@ -1516,13 +1528,9 @@ export class MutableSearchBoard {
     frame.halfMoveClock = this.halfMoveClock;
     frame.hasRepRisk = this._hasRepRisk;
     frame.isSearchRep = this._isSearchRep;
-    frame.x1 = x1;
-    frame.y1 = y1;
-    frame.x2 = x2;
-    frame.y2 = y2;
+    frame.sq1 = sq1;
+    frame.sq2 = sq2;
 
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
     const codes = this._codes;
     const powers = this._powers;
     const castles = this._castles;
@@ -1564,6 +1572,14 @@ export class MutableSearchBoard {
     }
 
     if (!this._fastMode) {
+      const x1 = SQ_X[sq1];
+      const y1 = SQ_Y[sq1];
+      const x2 = SQ_X[sq2];
+      const y2 = SQ_Y[sq2];
+      frame.x1 = x1;
+      frame.y1 = y1;
+      frame.x2 = x2;
+      frame.y2 = y2;
       const rows = this._rows;
       const src = rows[y1][x1];
       frame.srcPiece = src;
@@ -1585,12 +1601,12 @@ export class MutableSearchBoard {
     let resetHalfMove = false;
     if (srcIsPawn) {
       resetHalfMove = true;
-      if (y1 - y2 === 2 || y2 - y1 === 2) {
+      if (sq1 - sq2 === 10 || sq2 - sq1 === 10) {
         if (this._fastMode) {
           const epObj = this._epPool[ply];
           epObj.side = srcSideBit === 1 ? Side.BLACK : Side.WHITE;
-          epObj.x = x2;
-          epObj.y = y2;
+          epObj.x = SQ_X[sq2];
+          epObj.y = SQ_Y[sq2];
           nextEp = epObj;
         } else {
           nextEp = frame.srcPiece;
@@ -1620,13 +1636,13 @@ export class MutableSearchBoard {
     this._hasRepRisk = frame.hasRepRisk;
     this._isSearchRep = frame.isSearchRep;
 
-    const x1 = frame.x1;
-    const y1 = frame.y1;
-    const x2 = frame.x2;
-    const y2 = frame.y2;
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
+    const sq1 = frame.sq1;
+    const sq2 = frame.sq2;
     if (!this._fastMode) {
+      const x1 = frame.x1;
+      const y1 = frame.y1;
+      const x2 = frame.x2;
+      const y2 = frame.y2;
       const rows = this._rows;
       const src = frame.srcPiece;
       src.x = x1;
@@ -1647,6 +1663,10 @@ export class MutableSearchBoard {
   }
 
   makeAttackMove(x1, y1, x2, y2, attackerWins) {
+    this.makeAttackMoveSq(y1 * BOARD_WIDTH + x1, y2 * BOARD_WIDTH + x2, attackerWins);
+  }
+
+  makeAttackMoveSq(sq1, sq2, attackerWins) {
     const ply = this._ply;
     const frame = this._undoStack[ply];
     this._ply = ply + 1;
@@ -1664,13 +1684,9 @@ export class MutableSearchBoard {
     frame.halfMoveClock = this.halfMoveClock;
     frame.hasRepRisk = this._hasRepRisk;
     frame.isSearchRep = this._isSearchRep;
-    frame.x1 = x1;
-    frame.y1 = y1;
-    frame.x2 = x2;
-    frame.y2 = y2;
+    frame.sq1 = sq1;
+    frame.sq2 = sq2;
 
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
     const codes = this._codes;
     const powers = this._powers;
     const castles = this._castles;
@@ -1753,6 +1769,14 @@ export class MutableSearchBoard {
         nextStatus = (srcCode & 8) === 0 ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
       }
       if (!fast) {
+        const x1 = SQ_X[sq1];
+        const y1 = SQ_Y[sq1];
+        const x2 = SQ_X[sq2];
+        const y2 = SQ_Y[sq2];
+        frame.x1 = x1;
+        frame.y1 = y1;
+        frame.x2 = x2;
+        frame.y2 = y2;
         const rows = this._rows;
         const src = rows[y1][x1];
         frame.srcPiece = src;
@@ -1801,6 +1825,14 @@ export class MutableSearchBoard {
         nextStatus = (dstCode & 8) !== 0 ? GameStatus.BLACK_WON : GameStatus.WHITE_WON;
       }
       if (!fast) {
+        const x1 = SQ_X[sq1];
+        const y1 = SQ_Y[sq1];
+        const x2 = SQ_X[sq2];
+        const y2 = SQ_Y[sq2];
+        frame.x1 = x1;
+        frame.y1 = y1;
+        frame.x2 = x2;
+        frame.y2 = y2;
         const rows = this._rows;
         const dst = rows[y2][x2];
         frame.srcPiece = rows[y1][x1];
@@ -1830,11 +1862,13 @@ export class MutableSearchBoard {
     this._hasRepRisk = frame.hasRepRisk;
     this._isSearchRep = frame.isSearchRep;
 
-    const x1 = frame.x1;
-    const y1 = frame.y1;
-    const x2 = frame.x2;
-    const y2 = frame.y2;
+    const sq1 = frame.sq1;
+    const sq2 = frame.sq2;
     if (!this._fastMode) {
+      const x1 = frame.x1;
+      const y1 = frame.y1;
+      const x2 = frame.x2;
+      const y2 = frame.y2;
       const rows = this._rows;
       const src = frame.srcPiece;
       src.power = frame.srcOldPower;
@@ -1850,8 +1884,6 @@ export class MutableSearchBoard {
       dst.canCastle = frame.dstOldCanCastle;
       rows[y2][x2] = dst;
     }
-    const sq1 = y1 * BOARD_WIDTH + x1;
-    const sq2 = y2 * BOARD_WIDTH + x2;
     const codes = this._codes;
     const powers = this._powers;
     const castles = this._castles;
