@@ -1332,6 +1332,9 @@ export const evaluateMutable = (board, side) => {
 
   let pawnCount = 0;
   let majorMinorCount = 0;
+  let wNonKing = 0;
+  let bNonKing = 0;
+  let matDiff = 0;
   let wKingEgHm = 0;
   let bKingEgHm = 0;
   let wKingMgHm = 0;
@@ -1359,9 +1362,13 @@ export const evaluateMutable = (board, side) => {
       const y = SQ_Y[sq];
       const x = SQ_X[sq];
       if (isWhite) {
+        wNonKing++;
+        matDiff += 1;
         if (y > _whiteMaxPawnY[x]) _whiteMaxPawnY[x] = y;
-      } else if (y < _blackMinPawnY[x]) {
-        _blackMinPawnY[x] = y;
+      } else {
+        bNonKing++;
+        matDiff -= 1;
+        if (y < _blackMinPawnY[x]) _blackMinPawnY[x] = y;
       }
       continue;
     }
@@ -1371,6 +1378,7 @@ export const evaluateMutable = (board, side) => {
 
     if (pType === 3) {
       majorMinorCount++;
+      if (isWhite) { wNonKing++; matDiff += 5; } else { bNonKing++; matDiff -= 5; }
       let actionsCount = 0;
       let usefulAttackCount = 0;
       const rb = sq << 2;
@@ -1417,6 +1425,7 @@ export const evaluateMutable = (board, side) => {
       }
     } else if (pType === 2) {
       majorMinorCount++;
+      if (isWhite) { wNonKing++; matDiff += 3; } else { bNonKing++; matDiff -= 3; }
       let moveCount = 0;
       let usefulAttackCount = 0;
       const kb = sq << 3;
@@ -1655,6 +1664,13 @@ export const evaluateMutable = (board, side) => {
   } else if (bKingAtk === 1 && wKingPow < 0 && stmBlack) {
     totalHm -= 2000;
   }
+  if (wNonKing > 0 && bNonKing > 0 && majorMinorCount < 6) {
+    if (matDiff >= 4) {
+      totalHm += (6 - majorMinorCount) * 400;
+    } else if (matDiff <= -4) {
+      totalHm -= (6 - majorMinorCount) * 400;
+    }
+  }
 
   const hm = side === Side.BLACK ? -totalHm : totalHm;
   return ((hm < 0 ? hm + 1 : hm) >> 1) / 1000;
@@ -1677,6 +1693,9 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
   let bKingSq = -1;
   let wKingPow = 0;
   let bKingPow = 0;
+  let wNonKing = 0;
+  let bNonKing = 0;
+  let matDiff = 0;
   for (let r = 0; r < 8; r++) {
     const row = rows[r];
     for (let c = 0; c < 5; c++) {
@@ -1685,11 +1704,17 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
         _evalPieces[pieceCount++] = piece;
         if (piece.type === PieceType.PAWN) {
           if (piece.side === Side.WHITE) {
+            wNonKing++;
+            matDiff += 1;
             if (r > _whiteMaxPawnY[c]) {
               _whiteMaxPawnY[c] = r;
             }
-          } else if (r < _blackMinPawnY[c]) {
-            _blackMinPawnY[c] = r;
+          } else {
+            bNonKing++;
+            matDiff -= 1;
+            if (r < _blackMinPawnY[c]) {
+              _blackMinPawnY[c] = r;
+            }
           }
         } else if (piece.type === PieceType.KING) {
           if (piece.side === Side.WHITE) {
@@ -1699,6 +1724,10 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
             bKingSq = r * 5 + c;
             bKingPow = piece.power;
           }
+        } else if (piece.type === PieceType.ROOK) {
+          if (piece.side === Side.WHITE) { wNonKing++; matDiff += 5; } else { bNonKing++; matDiff -= 5; }
+        } else if (piece.type === PieceType.KNIGHT) {
+          if (piece.side === Side.WHITE) { wNonKing++; matDiff += 3; } else { bNonKing++; matDiff -= 3; }
         }
       }
     }
@@ -1888,6 +1917,15 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
     ? (wKingEgHm - bKingEgHm) / 2000
     : (wKingMgHm - bKingMgHm) / 2000;
   boardValue += side === Side.WHITE ? (wFork - bFork + kNet + wBat - bBat) : (bFork - wFork - kNet + bBat - wBat);
+  if (wNonKing > 0 && bNonKing > 0 && majorMinorCount < 6) {
+    if (matDiff >= 4) {
+      const bonus = (6 - majorMinorCount) * 0.2;
+      boardValue += side === Side.WHITE ? bonus : -bonus;
+    } else if (matDiff <= -4) {
+      const bonus = (6 - majorMinorCount) * 0.2;
+      boardValue += side === Side.WHITE ? -bonus : bonus;
+    }
+  }
   return roundToMillisFast(boardValue);
 };
 
