@@ -839,6 +839,7 @@ const assertBoardStateParity = (sb, mb, context = '') => {
   assert.equals(mb._h2, sb._h2, `${prefix}_h2`);
   assert.equals(mb.gameStatus, sb.gameStatus, `${prefix}gameStatus`);
   assert.equals(mb.sideToMove, sb.sideToMove, `${prefix}sideToMove`);
+  assert.equals(mb._stmBit, sb.sideToMove === Side.BLACK ? 1 : 0, `${prefix}_stmBit`);
   assert.equals(mb.halfMoveClock, sb.halfMoveClock, `${prefix}halfMoveClock`);
   assert.equals(mb._hasRepRisk, sb._hasRepRisk, `${prefix}_hasRepRisk`);
   assert.equals(mb._isSearchRep, sb._isSearchRep, `${prefix}_isSearchRep`);
@@ -1107,4 +1108,495 @@ addTest('MutableSearchBoard: randomized recursive make/unmake differential fuzz 
 
   utils.log(`[mutable-fuzz] verified ${totalPlies} recursive make/unmake plies`);
   assert.equals(totalPlies >= 1500, true, `expected >= 1500 plies, got ${totalPlies}`);
+});
+
+addTest('MutableSearchBoard._finishTurn: halfMoveClock bounds cycle scan and skips pre-reset entries', () => {
+  const mb = new MutableSearchBoard();
+  const baseBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [4, 6], power: 0, canCastle: false }),
+  ]);
+
+  // 1a. Irreversible move (ply 1) sets halfMoveClock=0, hLen=1.
+  // Inject a stale pre-reset matching hash at root history with count=2.
+  // At ply 2 (reversible), hmc=0 === hLen-1 < hLen, so root history MUST be skipped.
+  const bAfterPawn = baseBoard.makeMove([4, 6], [4, 5]);
+  const bAfterRook = bAfterPawn.makeMove([2, 0], [1, 0]);
+  const staleKey = computePositionKey(bAfterRook.getRows(), bAfterRook.enPassant, bAfterRook.sideToMove);
+  const rootWithStale = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [4, 6], power: 0, canCastle: false }),
+  ], { positionHistory: { [staleKey]: 2 } });
+
+  assert.equals(mb.loadFromBoard(rootWithStale), true);
+  // Ply 1: irreversible pawn push -> hmc=0, hLen=1
+  mb.makeMoveCoords(4, 6, 4, 5, MOVE_TYPE_CODE[MoveType.MOVE]);
+  assert.equals(mb.halfMoveClock, 0);
+  assert.equals(mb._histLen, 1);
+  // Ply 2: reversible black king move to bAfterRook -> hmc=0 === hLen-1 < hLen (root skipped!)
+  mb.makeQuietMove(2, 0, 1, 0);
+  assert.equals(mb.halfMoveClock, 1);
+  assert.equals(mb.gameStatus, GameStatus.IN_PROGRESS, 'stale root history must not trigger draw when hmc === hLen - 1');
+  assert.equals(mb._hasRepRisk, false, 'stale root history must not set _hasRepRisk when hmc === hLen - 1');
+  assert.equals(mb._isSearchRep, false, 'stale root history must not set _isSearchRep when hmc === hLen - 1');
+  mb.unmakeQuietMove();
+  assert.equals(mb._histLen, 1);
+  mb.unmakeMove();
+  assert.equals(mb._histLen, 0);
+
+  // 1b. Direct search-history scan bound: hLen=4, hmc=2 -> nextHalfMove=3 -> minIdx=1.
+  // Inject a matching hash at index 0 (distance 4 > nextHalfMove=3, pre-reset).
+  assert.equals(mb.loadFromBoard(baseBoard), true);
+  mb.makeQuietMove(4, 6, 4, 5); // ply 1 (idx 0): W pawn push (irreversible -> hmc=0)
+  mb.makeQuietMove(2, 0, 1, 0); // ply 2 (idx 1): B king (hmc=1)
+  mb.makeQuietMove(0, 5, 1, 5); // ply 3 (idx 2): W rook (hmc=2)
+  mb.makeQuietMove(1, 0, 2, 0); // ply 4 (idx 3): B king (hmc=3)
+  // Remember repHash of ply 5 (W rook 1,5->0,5, which matches ply 1 at idx 0!).
+  mb.makeQuietMove(1, 5, 0, 5);
+  const targetH1 = mb._histH1[mb._histLen - 1];
+  const targetH2 = mb._histH2[mb._histLen - 1];
+  mb.unmakeQuietMove();
+  // Now at ply 4 (hLen=4): overwrite idx 0 (pre-reset) with targetH1/targetH2 count=2,
+  // and clamp halfMoveClock to 2 (so nextHalfMove=3, minIdx=4-3=1 -> idx 0 is OUT of bounds!).
+  mb._histH1[0] = targetH1;
+  mb._histH2[0] = targetH2;
+  mb._histCount[0] = 2;
+  mb.halfMoveClock = 2;
+  mb.makeQuietMove(1, 5, 0, 5);
+  assert.equals(mb.gameStatus, GameStatus.IN_PROGRESS, 'pre-reset idx 0 must not be scanned when nextHalfMove=3, hLen=4');
+  assert.equals(mb._hasRepRisk, false, 'pre-reset idx 0 must not set _hasRepRisk');
+  assert.equals(mb._isSearchRep, false, 'pre-reset idx 0 must not set _isSearchRep');
+  mb.unmakeQuietMove();
+
+  // Control: with halfMoveClock=3 (nextHalfMove=4, minIdx=0), idx 0 IS within bounds and triggers DRAW.
+  mb.halfMoveClock = 3;
+  mb.makeQuietMove(1, 5, 0, 5);
+  assert.equals(mb.gameStatus, GameStatus.DRAW, 'idx 0 must be scanned when nextHalfMove=4, hLen=4');
+  assert.equals(mb._hasRepRisk, true, 'idx 0 match must set _hasRepRisk');
+  assert.equals(mb._isSearchRep, true, 'idx 0 match must set _isSearchRep');
+});
+
+addTest('MutableSearchBoard._finishTurn: 2-fold and 3-fold cycles within halfMoveClock still detect draw and _hasRepRisk', () => {
+  const mb = new MutableSearchBoard();
+  const baseBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [4, 6], power: 0, canCastle: false }),
+  ]);
+
+  // Cycle back to ply 1 (AFTER irreversible pawn push, so hmc < hLen the entire time!).
+  assert.equals(mb.loadFromBoard(baseBoard), true);
+  mb.makeQuietMove(4, 6, 4, 5); // ply 1 (idx 0): irreversible pawn push -> hmc=0, hLen=1
+  assert.equals(mb._hasRepRisk, false);
+  assert.equals(mb._isSearchRep, false);
+
+  // First 4-ply cycle returning to ply 1 (hmc=3, hLen=4 -> hmc === hLen - 1!).
+  mb.makeQuietMove(2, 0, 1, 0); // ply 2 (hmc=1)
+  mb.makeQuietMove(0, 5, 1, 5); // ply 3 (hmc=2)
+  mb.makeQuietMove(1, 0, 2, 0); // ply 4 (hmc=3)
+  mb.makeQuietMove(1, 5, 0, 5); // ply 5 == ply 1 (hmc=4, hLen=5 -> count 2!)
+  assert.equals(mb.halfMoveClock, 4);
+  assert.equals(mb._histLen, 5);
+  assert.equals(mb.gameStatus, GameStatus.IN_PROGRESS, '2-fold is not yet draw');
+  assert.equals(mb._hasRepRisk, true, '2-fold cycle within halfMoveClock sets _hasRepRisk');
+  assert.equals(mb._isSearchRep, true, '2-fold cycle within halfMoveClock sets _isSearchRep');
+
+  // Non-repeating move keeps _hasRepRisk, clears _isSearchRep.
+  mb.makeQuietMove(2, 0, 3, 0); // ply 6 (hmc=5, new position!)
+  assert.equals(mb._hasRepRisk, true);
+  assert.equals(mb._isSearchRep, false);
+  mb.unmakeQuietMove();
+
+  // Complete second cycle returning to ply 1 (count 3 -> DRAW!).
+  mb.makeQuietMove(2, 0, 1, 0); // ply 6 (hmc=5, repeats ply 2)
+  mb.makeQuietMove(0, 5, 1, 5); // ply 7 (hmc=6, repeats ply 3)
+  mb.makeQuietMove(1, 0, 2, 0); // ply 8 (hmc=7, repeats ply 4)
+  mb.makeQuietMove(1, 5, 0, 5); // ply 9 == ply 1 (hmc=8, count 3!)
+  assert.equals(mb.gameStatus, GameStatus.DRAW, '3-fold cycle within halfMoveClock triggers DRAW');
+  assert.equals(mb._hasRepRisk, true);
+  assert.equals(mb._isSearchRep, true);
+
+  // Unmake all 9 plies and verify clean restoration.
+  for (let i = 0; i < 9; i++) {
+    mb.unmakeQuietMove();
+  }
+  assert.equals(mb._ply, 0);
+  assert.equals(mb._histLen, 0);
+  assert.equals(mb.halfMoveClock, 0);
+  assert.equals(mb._hasRepRisk, false);
+  assert.equals(mb._isSearchRep, false);
+  assert.equals(mb.gameStatus, GameStatus.IN_PROGRESS);
+});
+
+addTest('MutableSearchBoard._finishTurn: root-history boundary at halfMoveClock === hLen vs halfMoveClock === hLen - 1', () => {
+  const mb = new MutableSearchBoard();
+  const baseBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [4, 6], power: 0, canCastle: false }),
+  ]);
+  const rootKey = computePositionKey(baseBoard.getRows(), baseBoard.enPassant, baseBoard.sideToMove);
+
+  // Case A: hmc === hLen (3 === 3) on 4-ply cycle returning to root with count=1 -> count=2 (_hasRepRisk, _isSearchRep).
+  const rootCount1 = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [4, 6], power: 0, canCastle: false }),
+  ], { positionHistory: { [rootKey]: 1 }, halfMoveClock: 0 });
+  assert.equals(mb.loadFromBoard(rootCount1), true);
+  mb.makeQuietMove(0, 5, 1, 5); // ply 1 (hmc=1, hLen=1)
+  mb.makeQuietMove(2, 0, 1, 0); // ply 2 (hmc=2, hLen=2)
+  mb.makeQuietMove(1, 5, 0, 5); // ply 3 (hmc=3, hLen=3 -> hmc === hLen!)
+  mb.makeQuietMove(1, 0, 2, 0); // ply 4 == root
+  assert.equals(mb.gameStatus, GameStatus.IN_PROGRESS);
+  assert.equals(mb._hasRepRisk, true, 'hmc === hLen checks root history (count 1 -> 2)');
+  assert.equals(mb._isSearchRep, true, 'hmc === hLen checks _rootRepH1/_rootRepH2');
+  for (let i = 0; i < 4; i++) mb.unmakeQuietMove();
+
+  // Case B: hmc === hLen (3 === 3) on 4-ply cycle returning to root with count=2 -> count=3 (DRAW).
+  const rootCount2 = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [4, 6], power: 0, canCastle: false }),
+  ], { positionHistory: { [rootKey]: 2 }, halfMoveClock: 0 });
+  assert.equals(mb.loadFromBoard(rootCount2), true);
+  mb.makeQuietMove(0, 5, 1, 5);
+  mb.makeQuietMove(2, 0, 1, 0);
+  mb.makeQuietMove(1, 5, 0, 5);
+  mb.makeQuietMove(1, 0, 2, 0); // ply 4 == root (hmc was 3 === hLen=3)
+  assert.equals(mb.gameStatus, GameStatus.DRAW, 'hmc === hLen detects 3-fold draw from root history');
+  assert.equals(mb._hasRepRisk, true);
+  assert.equals(mb._isSearchRep, true);
+  for (let i = 0; i < 4; i++) mb.unmakeQuietMove();
+
+  // Case C: Exact boundary hmc === hLen - 1 (2 === 3 - 1) MUST skip root history and _rootRepH1/_rootRepH2.
+  assert.equals(mb.loadFromBoard(rootCount2), true);
+  mb.makeQuietMove(0, 5, 1, 5);
+  mb.makeQuietMove(2, 0, 1, 0);
+  mb.makeQuietMove(1, 5, 0, 5);
+  // Artificially set halfMoveClock to hLen - 1 (= 2) and clear _hasRepRisk (since rootCount2 had 2-fold).
+  mb.halfMoveClock = 2;
+  mb._hasRepRisk = false;
+  mb.makeQuietMove(1, 0, 2, 0); // ply 4 == root, but hmc=2 === hLen-1 < hLen
+  assert.equals(mb.gameStatus, GameStatus.IN_PROGRESS, 'hmc === hLen - 1 must skip root history lookup');
+  assert.equals(mb._hasRepRisk, false, 'hmc === hLen - 1 must not trigger _hasRepRisk from root history');
+  assert.equals(mb._isSearchRep, false, 'hmc === hLen - 1 must not check _rootRepH1/_rootRepH2');
+  for (let i = 0; i < 4; i++) mb.unmakeQuietMove();
+
+  // Case D: Exact boundary hmc === hLen (1 === 1) with positionHistory containing ply-2 target at count=2.
+  const bP1 = baseBoard.makeMove([0, 5], [1, 5]);
+  const bP2 = bP1.makeMove([2, 0], [1, 0]);
+  const p2Key = computePositionKey(bP2.getRows(), bP2.enPassant, bP2.sideToMove);
+  const rootWithP2 = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [4, 6], power: 0, canCastle: false }),
+  ], { positionHistory: { [p2Key]: 2 }, halfMoveClock: 0 });
+  assert.equals(mb.loadFromBoard(rootWithP2), true);
+  mb.makeQuietMove(0, 5, 1, 5); // ply 1 (hmc=1, hLen=1 -> hmc === hLen!)
+  mb.makeQuietMove(2, 0, 1, 0); // ply 2 matches rootWithP2 history (count 2 -> 3 DRAW)
+  assert.equals(mb.gameStatus, GameStatus.DRAW, 'hmc === hLen (1 === 1) checks root history');
+  assert.equals(mb._hasRepRisk, true);
+  assert.equals(mb._isSearchRep, false, 'root history hit that is not root position has _isSearchRep=false');
+  mb.unmakeQuietMove();
+  mb.unmakeQuietMove();
+
+  // Case E: Non-IN_PROGRESS / pending promo returns without pushing to _hist, and unmake restores _histLen.
+  assert.equals(mb.loadFromBoard(baseBoard), true);
+  mb.gameStatus = GameStatus.DRAW;
+  mb.makeQuietMove(0, 5, 1, 5);
+  assert.equals(mb._histLen, 0, 'terminal status must not push to history');
+  assert.equals(mb._isSearchRep, false);
+  mb.unmakeQuietMove();
+  assert.equals(mb._histLen, 0, 'unmake after terminal status keeps _histLen=0');
+});
+
+addTest('B71: MutableSearchBoard._stmBit stays strictly synchronized across loadFromBoard, all 7 move types, promoPending, and terminal status', () => {
+  const mb = new MutableSearchBoard();
+  assert.equals(mb.sideToMove, Side.WHITE, 'constructor sideToMove');
+  assert.equals(mb._stmBit, 0, 'constructor _stmBit');
+
+  const assertStm = (expectedSide, ctx) => {
+    assert.equals(mb.sideToMove, expectedSide, `${ctx} sideToMove`);
+    assert.equals(mb._stmBit, expectedSide === Side.BLACK ? 1 : 0, `${ctx} _stmBit`);
+  };
+
+  // loadFromBoard for WHITE and BLACK
+  const startW = new Board();
+  assert.equals(mb.loadFromBoard(startW), true);
+  assertStm(Side.WHITE, 'loadFromBoard WHITE');
+  const startB = startW.copy({ sideToMove: Side.BLACK });
+  assert.equals(mb.loadFromBoard(startB), true);
+  assertStm(Side.BLACK, 'loadFromBoard BLACK');
+
+  const verifyMoveStm = (board, action, outcome, promo, expectFlip, ctx) => {
+    const startSide = board.sideToMove;
+    const endSide = expectFlip
+      ? (startSide === Side.WHITE ? Side.BLACK : Side.WHITE)
+      : startSide;
+    assert.equals(mb.loadFromBoard(board), true, `${ctx} load`);
+    assertStm(startSide, `${ctx} before`);
+    mb.makeMoveCoords(
+      action.src[0], action.src[1], action.dst[0], action.dst[1],
+      MOVE_TYPE_CODE[action.type], outcome, promo
+    );
+    assertStm(endSide, `${ctx} after make`);
+    mb.unmakeMove();
+    assertStm(startSide, `${ctx} after unmake`);
+  };
+
+  // 1. MOVE (W & B)
+  verifyMoveStm(startW, { src: [0, 6], dst: [0, 4], type: MoveType.MOVE }, EngineOutcome.NONE, null, true, 'MOVE W double');
+  verifyMoveStm(startB, { src: [0, 1], dst: [0, 3], type: MoveType.MOVE }, EngineOutcome.NONE, null, true, 'MOVE B double');
+
+  // 2. CASTLE (W & B)
+  const castleW = createBoardWithPieces([
+    new Rook({ side: Side.WHITE, position: [0, 7], power: 0, canCastle: true }),
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: true }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]);
+  const castleB = createBoardWithPieces([
+    new Rook({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: true }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: true }),
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+  ], { sideToMove: Side.BLACK });
+  verifyMoveStm(castleW, { src: [2, 7], dst: [0, 7], type: MoveType.CASTLE }, EngineOutcome.NONE, null, true, 'CASTLE W');
+  verifyMoveStm(castleB, { src: [2, 0], dst: [4, 0], type: MoveType.CASTLE }, EngineOutcome.NONE, null, true, 'CASTLE B');
+
+  // 3. SACRIFICE (normal & forbidden friendly king)
+  const sacW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [2, 5], power: 1, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [0, 5], power: 0 }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]);
+  verifyMoveStm(sacW, { src: [2, 5], dst: [0, 5], type: MoveType.SACRIFICE }, EngineOutcome.NONE, null, true, 'SACRIFICE valid');
+  verifyMoveStm(sacW, { src: [2, 5], dst: [2, 7], type: MoveType.SACRIFICE }, EngineOutcome.NONE, null, false, 'SACRIFICE king forbidden');
+
+  // 4. ATTACK (normal win/lose + terminal king capture win/lose)
+  const atkW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 1, canCastle: false }),
+    new Rook({ side: Side.BLACK, position: [0, 1], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]);
+  verifyMoveStm(atkW, { src: [0, 5], dst: [0, 1], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_WIN, null, true, 'ATTACK win');
+  verifyMoveStm(atkW, { src: [0, 5], dst: [0, 1], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_LOSE, null, true, 'ATTACK lose');
+  const atkKingW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [2, 5], power: 1, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ]);
+  verifyMoveStm(atkKingW, { src: [2, 5], dst: [2, 0], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_WIN, null, false, 'ATTACK king capture terminal');
+  const kingSuicideB = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [2, 1], power: 3, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { sideToMove: Side.BLACK });
+  verifyMoveStm(kingSuicideB, { src: [2, 0], dst: [2, 1], type: MoveType.ATTACK }, EngineOutcome.ALWAYS_LOSE, null, false, 'ATTACK king suicide terminal');
+
+  // 5. EN_PASSANT_ATTACK (win & lose)
+  const epPawn = new Pawn({ side: Side.BLACK, position: [1, 3], power: 0 });
+  const epW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [0, 3], power: 0 }),
+    epPawn,
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { enPassant: epPawn, sideToMove: Side.WHITE });
+  verifyMoveStm(epW, { src: [0, 3], dst: [1, 2], type: MoveType.EN_PASSANT_ATTACK }, EngineOutcome.ALWAYS_WIN, null, true, 'EP win');
+  verifyMoveStm(epW, { src: [0, 3], dst: [1, 2], type: MoveType.EN_PASSANT_ATTACK }, EngineOutcome.ALWAYS_LOSE, null, true, 'EP lose');
+
+  // 6. PROMOTION (resolved flips, promoPending does NOT flip)
+  const promoW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [0, 1], power: 0 }),
+    new King({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: false }),
+  ]);
+  verifyMoveStm(promoW, { src: [0, 1], dst: [0, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.ROOK, true, 'PROMOTION W resolved');
+  verifyMoveStm(promoW, { src: [0, 1], dst: [0, 0], type: MoveType.PROMOTION }, EngineOutcome.NONE, null, false, 'PROMOTION W pending');
+  const promoB = createBoardWithPieces([
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.BLACK, position: [0, 6], power: 0 }),
+    new King({ side: Side.WHITE, position: [4, 7], power: 0, canCastle: false }),
+  ], { sideToMove: Side.BLACK });
+  verifyMoveStm(promoB, { src: [0, 6], dst: [0, 7], type: MoveType.PROMOTION }, EngineOutcome.NONE, PieceType.KNIGHT, true, 'PROMOTION B resolved');
+  verifyMoveStm(promoB, { src: [0, 6], dst: [0, 7], type: MoveType.PROMOTION }, EngineOutcome.NONE, null, false, 'PROMOTION B pending');
+
+  // 7. PROMOTION_ATTACK (resolved flips, promoPending does NOT flip, king capture does NOT flip)
+  const paW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [1, 1], power: 1 }),
+    new Rook({ side: Side.BLACK, position: [0, 0], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+    new Pawn({ side: Side.BLACK, position: [3, 0], power: 0 }),
+    new Pawn({ side: Side.WHITE, position: [4, 1], power: 0 }),
+  ]);
+  verifyMoveStm(paW, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_WIN, PieceType.ROOK, true, 'PA win resolved');
+  verifyMoveStm(paW, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_WIN, null, false, 'PA win pending');
+  verifyMoveStm(paW, { src: [1, 1], dst: [0, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_LOSE, null, true, 'PA lose vs rook');
+  verifyMoveStm(paW, { src: [1, 1], dst: [2, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_WIN, PieceType.ROOK, false, 'PA win vs king terminal');
+  verifyMoveStm(paW, { src: [4, 1], dst: [3, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_LOSE, null, false, 'PA lose vs pawn pending');
+  verifyMoveStm(paW, { src: [4, 1], dst: [3, 0], type: MoveType.PROMOTION_ATTACK }, EngineOutcome.ALWAYS_LOSE, PieceType.KNIGHT, true, 'PA lose vs pawn resolved');
+
+  // Pre-existing terminal status board: move must NOT flip _stmBit or sideToMove
+  const drawBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { gameStatus: GameStatus.DRAW, sideToMove: Side.BLACK });
+  verifyMoveStm(drawBoard, { src: [2, 0], dst: [1, 0], type: MoveType.MOVE }, EngineOutcome.NONE, null, false, 'terminal DRAW board');
+
+  // Promotion threat score flips when _stmBit changes (evaluateMutable reads _stmBit).
+  const threatW = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Pawn({ side: Side.WHITE, position: [0, 1], power: 0 }),
+    new King({ side: Side.BLACK, position: [4, 0], power: 0, canCastle: false }),
+  ], { sideToMove: Side.WHITE });
+  assert.equals(mb.loadFromBoard(threatW), true);
+  assert.equals(evaluate(mb, Side.WHITE), evaluate(threatW, Side.WHITE), 'evalMut W-stm promo threat');
+  assert.equals(mb.loadFromBoard(threatW.copy({ sideToMove: Side.BLACK })), true);
+  assert.equals(evaluate(mb, Side.WHITE), evaluate(threatW.copy({ sideToMove: Side.BLACK }), Side.WHITE), 'evalMut B-stm promo threat');
+
+  // Out-of-turn root call (e.g. PERF_POSITIONS where sideToMove=WHITE, BLACK moves first):
+  // next side is opponent of movingSide (WHITE), and unmake restores WHITE (0).
+  assert.equals(mb.loadFromBoard(startW), true);
+  assertStm(Side.WHITE, 'out-of-turn root');
+  mb.makeQuietMove(0, 1, 0, 3);
+  assertStm(Side.WHITE, 'out-of-turn BLACK move -> next WHITE');
+  mb.unmakeQuietMove();
+  assertStm(Side.WHITE, 'out-of-turn BLACK unmake -> restored WHITE');
+});
+
+addTest('B71: MutableSearchBoard scalar (_h1, _h2) matches computeBoardHashParts bit-for-bit across all 7 move types, power boundaries, and random playouts', () => {
+  const mb = new MutableSearchBoard();
+  const out = new Uint32Array(2);
+  const assertHashMatches = (label) => {
+    computeBoardHashParts(mb, out);
+    assert.equals(mb._h1, out[0], `${label} _h1`);
+    assert.equals(mb._h2, out[1], `${label} _h2`);
+  };
+
+  // Out-of-range power boundaries (-40, -33, -32, 31, 32, 45) across MOVE, ATTACK, SACRIFICE, PROMOTION.
+  for (const p of [-40, -33, -32, 31, 32, 45]) {
+    const b = createBoardWithPieces([
+      new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: true }),
+      new Rook({ side: Side.WHITE, position: [0, 5], power: p, canCastle: true }),
+      new Pawn({ side: Side.WHITE, position: [1, 5], power: p }),
+      new Rook({ side: Side.BLACK, position: [0, 2], power: p, canCastle: true }),
+      new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: true }),
+    ]);
+    assert.equals(mb.loadFromBoard(b), true);
+    assertHashMatches(`power=${p} load`);
+
+    // Quiet move
+    mb.makeQuietMove(0, 5, 0, 4);
+    assertHashMatches(`power=${p} quiet make`);
+    mb.unmakeQuietMove();
+    assertHashMatches(`power=${p} quiet unmake`);
+
+    // Attack win & lose (defender with canCastle=true)
+    mb.makeMoveCoords(0, 5, 0, 2, MOVE_TYPE_CODE[MoveType.ATTACK], EngineOutcome.ALWAYS_WIN);
+    assertHashMatches(`power=${p} atk win make`);
+    mb.unmakeMove();
+    assertHashMatches(`power=${p} atk win unmake`);
+    mb.makeMoveCoords(0, 5, 0, 2, MOVE_TYPE_CODE[MoveType.ATTACK], EngineOutcome.ALWAYS_LOSE);
+    assertHashMatches(`power=${p} atk lose make`);
+    mb.unmakeMove();
+    assertHashMatches(`power=${p} atk lose unmake`);
+
+    // Sacrifice
+    mb.makeMoveCoords(0, 5, 1, 5, MOVE_TYPE_CODE[MoveType.SACRIFICE]);
+    assertHashMatches(`power=${p} sac make`);
+    mb.unmakeMove();
+    assertHashMatches(`power=${p} sac unmake`);
+  }
+
+  // Out-of-bounds enPassant scratch cleared by move and restored by unmake.
+  const oobEpBoard = createBoardWithPieces([
+    new King({ side: Side.WHITE, position: [2, 7], power: 0, canCastle: false }),
+    new Rook({ side: Side.WHITE, position: [0, 5], power: 0, canCastle: false }),
+    new King({ side: Side.BLACK, position: [2, 0], power: 0, canCastle: false }),
+  ], { enPassant: new Pawn({ side: Side.BLACK, position: [9, -2], power: 0 }) });
+  assert.equals(mb.loadFromBoard(oobEpBoard), true);
+  assertHashMatches('oob ep load');
+  mb.makeQuietMove(0, 5, 1, 5);
+  assertHashMatches('oob ep cleared');
+  mb.unmakeQuietMove();
+  assertHashMatches('oob ep restored');
+
+  // Random playouts covering all 7 move types (both _fastMode=false and _fastMode=true).
+  const rng = makeRng(0xB71C0DE1);
+  let totalPlies = 0;
+  for (const fastMode of [false, true]) {
+    mb._fastMode = fastMode;
+    for (let g = 0; g < 20; g++) {
+      let cb = new Board();
+      let sb = fromBoard(cb);
+      assert.equals(mb.loadFromBoard(cb), true);
+      if (!fastMode) assertHashMatches(`fast=${fastMode} g=${g} root`);
+      assert.equals(mb._h1, sb._h1, `fast=${fastMode} g=${g} root sb._h1`);
+      assert.equals(mb._h2, sb._h2, `fast=${fastMode} g=${g} root sb._h2`);
+      assert.equals(mb._stmBit, sb.sideToMove === Side.BLACK ? 1 : 0);
+
+      let depth = 0;
+      const savedSbs = [sb];
+      while (depth < 40 && sb.gameStatus === GameStatus.IN_PROGRESS && !sb.pendingPromotion) {
+        const actions = genActions(sb, sb.sideToMove);
+        if (actions.length === 0) break;
+        const action = actions[Math.floor(rng() * actions.length)];
+        const isStoch = action.type === MoveType.ATTACK ||
+          action.type === MoveType.EN_PASSANT_ATTACK ||
+          action.type === MoveType.PROMOTION_ATTACK;
+        const isPromo = action.type === MoveType.PROMOTION ||
+          action.type === MoveType.PROMOTION_ATTACK;
+        const outcome = isStoch
+          ? (rng() < 0.5 ? EngineOutcome.ALWAYS_WIN : EngineOutcome.ALWAYS_LOSE)
+          : EngineOutcome.NONE;
+        const promo = isPromo
+          ? (rng() < 0.85 ? (rng() < 0.5 ? PieceType.ROOK : PieceType.KNIGHT) : null)
+          : null;
+
+        sb = sb.applyAction(action, outcome, promo);
+        mb.makeMoveCoords(
+          action.src[0], action.src[1], action.dst[0], action.dst[1],
+          MOVE_TYPE_CODE[action.type], outcome, promo
+        );
+        depth++;
+        totalPlies++;
+        savedSbs.push(sb);
+        if (!fastMode) {
+          assertHashMatches(`fast=${fastMode} g=${g} ply=${depth} ${action.type}`);
+        } else {
+          computeBoardHashParts(sb, out);
+          assert.equals(mb._h1, out[0], `fast=true g=${g} ply=${depth} ${action.type} _h1`);
+          assert.equals(mb._h2, out[1], `fast=true g=${g} ply=${depth} ${action.type} _h2`);
+        }
+        assert.equals(mb._stmBit, sb.sideToMove === Side.BLACK ? 1 : 0, `fast=${fastMode} g=${g} ply=${depth} _stmBit`);
+      }
+
+      // Unmake full playout back to root and verify hash & _stmBit at every ply.
+      for (let d = depth - 1; d >= 0; d--) {
+        mb.unmakeMove();
+        const prevSb = savedSbs[d];
+        if (!fastMode) {
+          assertHashMatches(`fast=${fastMode} g=${g} unmake ply=${d}`);
+        } else {
+          assert.equals(mb._h1, prevSb._h1, `fast=true g=${g} unmake ply=${d} _h1`);
+          assert.equals(mb._h2, prevSb._h2, `fast=true g=${g} unmake ply=${d} _h2`);
+        }
+        assert.equals(mb._stmBit, prevSb.sideToMove === Side.BLACK ? 1 : 0, `fast=${fastMode} g=${g} unmake ply=${d} _stmBit`);
+      }
+    }
+  }
+  utils.log(`[B71-playouts] verified ${totalPlies} playout make+unmake plies`);
+  assert.equals(totalPlies >= 800, true, `expected >= 800 plies, got ${totalPlies}`);
 });

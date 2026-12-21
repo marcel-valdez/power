@@ -44,6 +44,24 @@ const ROOK_DY_BLACK = new Int8Array([1, -1, 0, 0]);
 
 const WIN_ODDS_OFFSET = 16;
 const WIN_ODDS_LUT = new Float64Array(33);
+const KING_HM_LUT = new Int32Array(33);
+const PAWN_BASE_HM_LUT_W = new Uint16Array(40 * 33);
+const PAWN_BASE_HM_LUT_B = new Uint16Array(40 * 33);
+const ROOK_LUT_OFF_W = new Uint16Array(40);
+const ROOK_LUT_OFF_B = new Uint16Array(40);
+const KNIGHT_LUT_OFF_W = new Uint16Array(40);
+const KNIGHT_LUT_OFF_B = new Uint16Array(40);
+const ROOK_HM_LUT = new Uint16Array(7 * 33 * 32);
+const KNIGHT_HM_LUT = new Uint16Array(11 * 33 * 32);
+
+const ROOK_STEP = new Int8Array([-5, 5, 1, -1]);
+const ROOK_STEP_B = new Int8Array([5, -5, 1, -1]);
+const ROOK_LEN = new Uint8Array(40 * 4);
+const ROOK_LEN_B = new Uint8Array(40 * 4);
+const KNIGHT_MID_SQ = new Int8Array(40 * 8);
+const KNIGHT_JUMP_SQ = new Int8Array(40 * 8);
+const KNIGHT_MID_SQ_W = new Int8Array(40 * 8);
+const KNIGHT_JUMP_SQ_W = new Int8Array(40 * 8);
 
 const ROOK_XY_WHITE = new Float64Array(40);
 const ROOK_XY_BLACK = new Float64Array(40);
@@ -55,6 +73,14 @@ const PAWN_XY_BLACK = new Float64Array(40);
 const _whiteMaxPawnY = new Int8Array(5);
 const _blackMinPawnY = new Int8Array(5);
 const _evalPieces = new Array(40);
+const _pawnSqs = new Uint8Array(40);
+let _lastPawnPromoQuiet = false;
+const SQ_X = new Uint8Array(40);
+const SQ_Y = new Uint8Array(40);
+for (let sq = 0; sq < 40; sq++) {
+  SQ_X[sq] = sq % 5;
+  SQ_Y[sq] = (sq / 5) | 0;
+}
 
 const initialize = () => {
   PIECE_SCORES[PieceType.PAWN] = PAWN_SCORE;
@@ -88,11 +114,107 @@ const initialize = () => {
       PAWN_XY_BLACK[idx] = horiz + (
         y === 2 ? 0.1 : (y === 3 ? 0.2 : (y === 4 ? 0.25 : (y === 5 ? 0.33 : (y === 6 ? 0.5 : 0))))
       );
+
+      const rb = idx << 2;
+      ROOK_LEN[rb] = y;
+      ROOK_LEN[rb + 1] = 7 - y;
+      ROOK_LEN[rb + 2] = 4 - x;
+      ROOK_LEN[rb + 3] = x;
+      ROOK_LEN_B[rb] = 7 - y;
+      ROOK_LEN_B[rb + 1] = y;
+      ROOK_LEN_B[rb + 2] = 4 - x;
+      ROOK_LEN_B[rb + 3] = x;
+
+      const kb = idx << 3;
+      for (let d = 0; d < 8; d++) {
+        const dx = KNIGHT_DX[d];
+        const dy = KNIGHT_DY[d];
+        const mx = x + dx;
+        const my = y + dy;
+        if (my < 0 || my >= 8 || mx < 0 || mx >= 5) {
+          KNIGHT_MID_SQ[kb + d] = -1;
+          KNIGHT_JUMP_SQ[kb + d] = -1;
+        } else {
+          KNIGHT_MID_SQ[kb + d] = my * 5 + mx;
+          const jx = mx + dx;
+          const jy = my + dy;
+          KNIGHT_JUMP_SQ[kb + d] = (jy < 0 || jy >= 8 || jx < 0 || jx >= 5) ? -1 : (jy * 5 + jx);
+        }
+        const dyW = KNIGHT_DY_WHITE[d];
+        const myW = y + dyW;
+        if (myW < 0 || myW >= 8 || mx < 0 || mx >= 5) {
+          KNIGHT_MID_SQ_W[kb + d] = -1;
+          KNIGHT_JUMP_SQ_W[kb + d] = -1;
+        } else {
+          KNIGHT_MID_SQ_W[kb + d] = myW * 5 + mx;
+          const jxW = mx + dx;
+          const jyW = myW + dyW;
+          KNIGHT_JUMP_SQ_W[kb + d] = (jyW < 0 || jyW >= 8 || jxW < 0 || jxW >= 5) ? -1 : (jyW * 5 + jxW);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < 33; i++) {
+    const odds = WIN_ODDS_LUT[i];
+    KING_HM_LUT[i] = (((1 + odds) * 1000) | 0) * 368;
+    const base = i * 40;
+    for (let sq = 0; sq < 40; sq++) {
+      PAWN_BASE_HM_LUT_W[base + sq] = (((1 + odds + PAWN_XY_WHITE[sq]) * 1000) | 0) * 2;
+      PAWN_BASE_HM_LUT_B[base + sq] = (((1 + odds + PAWN_XY_BLACK[sq]) * 1000) | 0) * 2;
+    }
+  }
+
+  const rookXyVals = [];
+  const rookXyMap = new Map();
+  const knightXyVals = [];
+  const knightXyMap = new Map();
+  for (let sq = 0; sq < 40; sq++) {
+    const rxyW = ROOK_XY_WHITE[sq];
+    if (!rookXyMap.has(rxyW)) {
+      rookXyMap.set(rxyW, rookXyVals.length);
+      rookXyVals.push(rxyW);
+    }
+    ROOK_LUT_OFF_W[sq] = rookXyMap.get(rxyW) * (33 * 32);
+
+    const kxyW = KNIGHT_XY_WHITE[sq];
+    if (!knightXyMap.has(kxyW)) {
+      knightXyMap.set(kxyW, knightXyVals.length);
+      knightXyVals.push(kxyW);
+    }
+    KNIGHT_LUT_OFF_W[sq] = knightXyMap.get(kxyW) * (33 * 32);
+  }
+  for (let sq = 0; sq < 40; sq++) {
+    ROOK_LUT_OFF_B[sq] = rookXyMap.get(ROOK_XY_BLACK[sq]) * (33 * 32);
+    KNIGHT_LUT_OFF_B[sq] = knightXyMap.get(KNIGHT_XY_BLACK[sq]) * (33 * 32);
+  }
+  for (let id = 0; id < rookXyVals.length; id++) {
+    const xy = rookXyVals[id];
+    const idBase = id * (33 * 32);
+    for (let i = 0; i < 33; i++) {
+      const odds = WIN_ODDS_LUT[i];
+      const pBase = idBase + (i << 5);
+      for (let n = 0; n < 32; n++) {
+        const posMult = ((n / 20.0) / 2.0) + xy;
+        ROOK_HM_LUT[pBase + n] = (((1 + odds + posMult) * 1000) | 0) * 10;
+      }
+    }
+  }
+  for (let id = 0; id < knightXyVals.length; id++) {
+    const xy = knightXyVals[id];
+    const idBase = id * (33 * 32);
+    for (let i = 0; i < 33; i++) {
+      const odds = WIN_ODDS_LUT[i];
+      const pBase = idBase + (i << 5);
+      for (let n = 0; n < 32; n++) {
+        const posMult = xy + ((n / 20.0) / 2.0);
+        KNIGHT_HM_LUT[pBase + n] = (((1 + odds + posMult) * 1000) | 0) * 5;
+      }
     }
   }
 };
 
-const winOddsFast = (attackPower, defendPower) => {
+export const winOddsFast = (attackPower, defendPower) => {
   const diff = attackPower - defendPower;
   if (diff >= -WIN_ODDS_OFFSET && diff <= WIN_ODDS_OFFSET) {
     return WIN_ODDS_LUT[diff + WIN_ODDS_OFFSET];
@@ -324,8 +446,14 @@ const getKnightPositionMultiplier = (board, knight) => {
 const PASSED_PAWN_BONUS = 0.5;
 const PROMO_THREAT_IMM_BONUS = 4.0;
 const PROMO_THREAT_OFF_BONUS = 1.5;
+const PROMO_ALLY_KNIGHT_IMM_BONUS = 1.5;
+const PROMO_ALLY_KNIGHT_OFF_BONUS = 0.5;
 const PROMO_NEG_POWER_BONUS = 0.5;
 const PROMO_HIGH_POWER_STEP = 0.5;
+const PROMO_FORK_IMM_BONUS = 1.0;
+const PROMO_FORK_OFF_BONUS = 2.0;
+const PROMO_FORK_IMM_HM = ((PROMO_FORK_IMM_BONUS * 1000) | 0) * 2;
+const PROMO_FORK_OFF_HM = ((PROMO_FORK_OFF_BONUS * 1000) | 0) * 2;
 const BLOCKED_PAWN_PENALTY = -0.3;
 
 /**
@@ -402,6 +530,7 @@ const getPawnMovementMultiplier = (board, pawn, useFastPassed = false) => {
 };
 
 const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
+  _lastPawnPromoQuiet = false;
   const {x, y, side, power} = pawn;
   const isWhite = side === Side.WHITE;
   const promoY = isWhite ? 0 : 7;
@@ -420,6 +549,7 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
 
   let canPromoQuiet = false;
   let bestPromoAttackOdds = 0;
+  let bestAllyKnightBonus = 0;
 
   if (y === oneStepY) {
     if (frontPiece === null || frontPiece === undefined) {
@@ -433,9 +563,14 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
         const target = frontRow[nx];
         if (target !== null && target !== undefined) {
           if (target.side === side) {
-            if (target.type !== PieceType.KING) {
+            if (target.type === PieceType.PAWN) {
               canPromoQuiet = true;
-              break;
+            } else if (target.type === PieceType.KNIGHT && target.power < 2) {
+              const baseKnightPromo = isOwnTurn ? PROMO_ALLY_KNIGHT_IMM_BONUS : PROMO_ALLY_KNIGHT_OFF_BONUS;
+              const knightBonus = target.power <= 0 ? baseKnightPromo : baseKnightPromo * 0.5;
+              if (knightBonus > bestAllyKnightBonus) {
+                bestAllyKnightBonus = knightBonus;
+              }
             }
           } else {
             let odds;
@@ -462,6 +597,7 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
 
   let bonus = 0;
   if (canPromoQuiet) {
+    _lastPawnPromoQuiet = true;
     if (power < 0) {
       bonus = basePromo + PROMO_NEG_POWER_BONUS;
     } else if (power >= 2) {
@@ -470,10 +606,15 @@ const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
     } else {
       bonus = basePromo;
     }
-  } else if (bestPromoAttackOdds > 0) {
-    bonus = basePromo * bestPromoAttackOdds;
-    if (power < 0) {
-      bonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+  } else {
+    if (bestPromoAttackOdds > 0) {
+      bonus = basePromo * bestPromoAttackOdds;
+      if (power < 0) {
+        bonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+      }
+    }
+    if (bestAllyKnightBonus > bonus) {
+      bonus = bestAllyKnightBonus;
     }
   }
 
@@ -963,7 +1104,172 @@ const genPackedActionsStd8x5 = (board, rows, side, outMoves) => {
   return count;
 };
 
+/**
+ * Zero-object packed Int32 move generator over MutableSearchBoard._codes/_castles.
+ * Exact unsorted order parity with genPackedActionsStd8x5.
+ */
+export const genPackedActionsMutable = (board, side, outMoves) => {
+  const codes = board._codes;
+  const castles = board._castles;
+  const isWhite = side === Side.WHITE;
+  const sideBit = isWhite ? 0 : 8;
+  const dirSq = isWhite ? -5 : 5;
+  const promoY = isWhite ? 0 : 7;
+  const rookSteps = isWhite ? ROOK_STEP : ROOK_STEP_B;
+  const rookLens = isWhite ? ROOK_LEN : ROOK_LEN_B;
+  const kMid = isWhite ? KNIGHT_MID_SQ_W : KNIGHT_MID_SQ;
+  const kJump = isWhite ? KNIGHT_JUMP_SQ_W : KNIGHT_JUMP_SQ;
+  const ep = board.enPassant;
+  const hasEp = ep !== null && ep !== undefined && ep.side !== side;
+  const epX = hasEp ? ep.x : -1;
+  const epY = hasEp ? ep.y : -1;
+  let count = 0;
+
+  for (let sq = 0; sq < 40; sq++) {
+    const code = codes[sq];
+    if (code === 0 || (code & 8) !== sideBit) {
+      continue;
+    }
+    const pType = code & 7;
+    const srcShift = sq << 6;
+
+    if (pType === 3) {
+      const rb = sq << 2;
+      for (let d = 0; d < 4; d++) {
+        const len = rookLens[rb + d];
+        if (len === 0) continue;
+        const step = rookSteps[d];
+        let tSq = sq;
+        for (let s = 0; s < len; s++) {
+          tSq += step;
+          const tc = codes[tSq];
+          if (tc === 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | tSq;
+          } else {
+            if ((tc & 8) !== sideBit) {
+              outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | tSq;
+            } else if ((tc & 7) !== 4) {
+              outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | tSq;
+            }
+            break;
+          }
+        }
+      }
+    } else if (pType === 2) {
+      const kb = sq << 3;
+      let jumpMask = 0;
+      for (let d = 0; d < 8; d++) {
+        const mSq = kMid[kb + d];
+        if (mSq < 0) continue;
+        if (codes[mSq] === 0) {
+          outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | mSq;
+        } else {
+          jumpMask |= (1 << d);
+        }
+      }
+      if (jumpMask !== 0) {
+        for (let d = 0; d < 8; d++) {
+          if ((jumpMask & (1 << d)) === 0) continue;
+          const jSq = kJump[kb + d];
+          if (jSq < 0) continue;
+          const tc = codes[jSq];
+          if (tc === 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | jSq;
+          } else if ((tc & 8) !== sideBit) {
+            outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | jSq;
+          } else if ((tc & 7) !== 4) {
+            outMoves[count++] = (MOVE_TYPE_CODE.SACRIFICE << 12) | srcShift | jSq;
+          }
+        }
+      }
+    } else if (pType === 1) {
+      const y = SQ_Y[sq];
+      const ny1 = isWhite ? y - 1 : y + 1;
+      if (ny1 < 0 || ny1 >= 8) continue;
+      const fSq = sq + dirSq;
+      if (codes[fSq] === 0) {
+        const tc1 = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.MOVE;
+        outMoves[count++] = (tc1 << 12) | srcShift | fSq;
+        const fSq2 = fSq + dirSq;
+        if (fSq2 >= 0 && fSq2 < 40 && codes[fSq2] === 0) {
+          const ny2 = isWhite ? ny1 - 1 : ny1 + 1;
+          const tc2 = ny2 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.MOVE;
+          outMoves[count++] = (tc2 << 12) | srcShift | fSq2;
+        }
+      }
+      const x = SQ_X[sq];
+      if (x > 0) {
+        const dSq = fSq - 1;
+        const tc = codes[dSq];
+        if (tc !== 0) {
+          if ((tc & 8) === sideBit) {
+            if ((tc & 7) !== 4) {
+              const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.SACRIFICE;
+              outMoves[count++] = (mt << 12) | srcShift | dSq;
+            }
+          } else {
+            const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
+            outMoves[count++] = (mt << 12) | srcShift | dSq;
+          }
+        } else if (hasEp && epX === x - 1 && epY === y) {
+          outMoves[count++] = (MOVE_TYPE_CODE.EN_PASSANT_ATTACK << 12) | srcShift | dSq;
+        }
+      }
+      if (x < 4) {
+        const dSq = fSq + 1;
+        const tc = codes[dSq];
+        if (tc !== 0) {
+          if ((tc & 8) === sideBit) {
+            if ((tc & 7) !== 4) {
+              const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION : MOVE_TYPE_CODE.SACRIFICE;
+              outMoves[count++] = (mt << 12) | srcShift | dSq;
+            }
+          } else {
+            const mt = ny1 === promoY ? MOVE_TYPE_CODE.PROMOTION_ATTACK : MOVE_TYPE_CODE.ATTACK;
+            outMoves[count++] = (mt << 12) | srcShift | dSq;
+          }
+        } else if (hasEp && epX === x + 1 && epY === y) {
+          outMoves[count++] = (MOVE_TYPE_CODE.EN_PASSANT_ATTACK << 12) | srcShift | dSq;
+        }
+      }
+    } else {
+      const kb = sq << 3;
+      for (let d = 0; d < 8; d++) {
+        const tSq = kMid[kb + d];
+        if (tSq < 0) continue;
+        const tc = codes[tSq];
+        if (tc === 0) {
+          outMoves[count++] = (MOVE_TYPE_CODE.MOVE << 12) | srcShift | tSq;
+        } else if ((tc & 8) !== sideBit) {
+          outMoves[count++] = (MOVE_TYPE_CODE.ATTACK << 12) | srcShift | tSq;
+        }
+      }
+      if (castles[sq] !== 0) {
+        const x = SQ_X[sq];
+        if (x >= 2 && codes[sq - 1] === 0) {
+          const rSq = sq - 2;
+          const rc = codes[rSq];
+          if ((rc & 7) === 3 && (rc & 8) === sideBit && castles[rSq] !== 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.CASTLE << 12) | srcShift | rSq;
+          }
+        }
+        if (x <= 2 && codes[sq + 1] === 0) {
+          const rSq = sq + 2;
+          const rc = codes[rSq];
+          if ((rc & 7) === 3 && (rc & 8) === sideBit && castles[rSq] !== 0) {
+            outMoves[count++] = (MOVE_TYPE_CODE.CASTLE << 12) | srcShift | rSq;
+          }
+        }
+      }
+    }
+  }
+  return count;
+};
+
 export const genPackedActions = (board, side, outMoves) => {
+  if (board._isMutable === true) {
+    return genPackedActionsMutable(board, side, outMoves);
+  }
   const rows = board.getRows();
   if (board._isFastBoard === true || isStd8x5Board(rows)) {
     return genPackedActionsStd8x5(board, rows, side, outMoves);
@@ -977,6 +1283,307 @@ export const genPackedActions = (board, side, outMoves) => {
     }
   }
   return count;
+};
+
+const roundToMillisFast = (n) => ((n >= -2000000 && n <= 2000000) ? (((n * 1000) | 0) / 1000) : (Math.trunc(n * 1000) / 1000));
+
+/**
+ * Fused single-pass Int32 half-millis flat typed-array evaluator for MutableSearchBoard (8x5).
+ * Exact half-millis mathematical evaluation (0.0005-pt units) with L1d-resident Uint16Array LUTs
+ * for Rook/Knight/Pawn base scores and Int32Array LUT for King (codes: 1=P,2=N,3=R,4=K; bit 3 = BLACK).
+ */
+export const evaluateMutable = (board, side) => {
+  const codes = board._codes;
+  const powers = board._powers;
+  const stmBlack = board._stmBit === 1;
+
+  _whiteMaxPawnY[0] = -1;
+  _whiteMaxPawnY[1] = -1;
+  _whiteMaxPawnY[2] = -1;
+  _whiteMaxPawnY[3] = -1;
+  _whiteMaxPawnY[4] = -1;
+  _blackMinPawnY[0] = 8;
+  _blackMinPawnY[1] = 8;
+  _blackMinPawnY[2] = 8;
+  _blackMinPawnY[3] = 8;
+  _blackMinPawnY[4] = 8;
+
+  let pawnCount = 0;
+  let totalHm = 0;
+
+  // Pass 1: score King, Rook, Knight immediately in Int32 half-millis; defer only Pawns.
+  for (let sq = 0; sq < 40; sq++) {
+    const code = codes[sq];
+    if (code === 0) {
+      continue;
+    }
+    const pType = code & 7;
+    const pSideBit = code & 8;
+    const isWhite = pSideBit === 0;
+
+    if (pType === 1) {
+      _pawnSqs[pawnCount++] = sq;
+      const y = SQ_Y[sq];
+      const x = SQ_X[sq];
+      if (isWhite) {
+        if (y > _whiteMaxPawnY[x]) _whiteMaxPawnY[x] = y;
+      } else if (y < _blackMinPawnY[x]) {
+        _blackMinPawnY[x] = y;
+      }
+      continue;
+    }
+
+    const power = powers[sq];
+    let phm;
+
+    if (pType === 3) {
+      let actionsCount = 0;
+      let usefulAttackCount = 0;
+      const rb = sq << 2;
+      for (let d = 0; d < 4; d++) {
+        const len = ROOK_LEN[rb + d];
+        const step = ROOK_STEP[d];
+        let tSq = sq;
+        for (let k = 0; k < len; k++) {
+          tSq += step;
+          const tc = codes[tSq];
+          if (tc === 0) {
+            actionsCount++;
+          } else {
+            if ((tc & 8) !== pSideBit) {
+              actionsCount++;
+              const tt = tc & 7;
+              if (tt === 4) {
+                usefulAttackCount += 4;
+              } else {
+                const tp = powers[tSq];
+                if (tp < power) {
+                  usefulAttackCount += tt === 3 ? (power - tp) * 2 : (tt === 2 ? power - tp : 0);
+                }
+              }
+            } else if ((tc & 7) !== 4) {
+              actionsCount++;
+            }
+            break;
+          }
+        }
+      }
+
+      const n = actionsCount + usefulAttackCount;
+      if (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET && n < 32) {
+        phm = ROOK_HM_LUT[(isWhite ? ROOK_LUT_OFF_W[sq] : ROOK_LUT_OFF_B[sq]) + ((power + WIN_ODDS_OFFSET) << 5) + n];
+      } else {
+        const posMult = (n / 20.0) / 2.0 + (isWhite ? ROOK_XY_WHITE[sq] : ROOK_XY_BLACK[sq]);
+        const odds = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
+          ? WIN_ODDS_LUT[power + WIN_ODDS_OFFSET]
+          : computeWinOdds(power, 0);
+        phm = (((1 + odds + posMult) * 1000) | 0) * 10;
+      }
+    } else if (pType === 2) {
+      let moveCount = 0;
+      let usefulAttackCount = 0;
+      const kb = sq << 3;
+      for (let d = 0; d < 8; d++) {
+        const mSq = KNIGHT_MID_SQ[kb + d];
+        if (mSq < 0) {
+          continue;
+        }
+        if (codes[mSq] === 0) {
+          moveCount++;
+          continue;
+        }
+        const jSq = KNIGHT_JUMP_SQ[kb + d];
+        if (jSq < 0) {
+          continue;
+        }
+        const tc = codes[jSq];
+        if (tc === 0) {
+          moveCount++;
+        } else if ((tc & 8) !== pSideBit) {
+          moveCount++;
+          const tt = tc & 7;
+          if (tt === 3) {
+            const diff = power - powers[jSq];
+            usefulAttackCount += 2 + (diff > 0 ? diff * 3 : 0);
+          } else if (tt === 4) {
+            usefulAttackCount += 4;
+          } else {
+            const tp = powers[jSq];
+            if (tp < power) {
+              usefulAttackCount += tt === 2 ? (power - tp) * 2 : (power - tp);
+            }
+          }
+        } else if ((tc & 7) !== 4) {
+          moveCount++;
+        }
+      }
+
+      const n = moveCount + usefulAttackCount;
+      if (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET && n < 32) {
+        phm = KNIGHT_HM_LUT[(isWhite ? KNIGHT_LUT_OFF_W[sq] : KNIGHT_LUT_OFF_B[sq]) + ((power + WIN_ODDS_OFFSET) << 5) + n];
+      } else {
+        const posMult = (isWhite ? KNIGHT_XY_WHITE[sq] : KNIGHT_XY_BLACK[sq]) + (n / 20.0) / 2.0;
+        const odds = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
+          ? WIN_ODDS_LUT[power + WIN_ODDS_OFFSET]
+          : computeWinOdds(power, 0);
+        phm = (((1 + odds + posMult) * 1000) | 0) * 5;
+      }
+    } else {
+      phm = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
+        ? KING_HM_LUT[power + WIN_ODDS_OFFSET]
+        : (((1 + computeWinOdds(power, 0)) * 1000) | 0) * 368;
+    }
+
+    totalHm += isWhite ? phm : -phm;
+  }
+
+  // Pass 2: score deferred Pawns only (now that _whiteMaxPawnY/_blackMinPawnY are complete).
+  let wPromoThreats = 0;
+  let bPromoThreats = 0;
+  for (let i = 0; i < pawnCount; i++) {
+    const sq = _pawnSqs[i];
+    const code = codes[sq];
+    const pSideBit = code & 8;
+    const isWhite = pSideBit === 0;
+    const power = powers[sq];
+    const x = SQ_X[sq];
+    const y = SQ_Y[sq];
+
+    let passed = false;
+    if (isWhite) {
+      if (y > 0) {
+        passed = _blackMinPawnY[x] >= y &&
+          (x === 0 || _blackMinPawnY[x - 1] >= y) &&
+          (x === 4 || _blackMinPawnY[x + 1] >= y);
+      }
+    } else if (y < 7) {
+      passed = _whiteMaxPawnY[x] <= y &&
+        (x === 0 || _whiteMaxPawnY[x - 1] <= y) &&
+        (x === 4 || _whiteMaxPawnY[x + 1] <= y);
+    }
+
+    let tacticalBonus = 0;
+    if (y !== (isWhite ? 0 : 7)) {
+      const dirSq = isWhite ? -5 : 5;
+      const frontSq = sq + dirSq;
+      const fc = codes[frontSq];
+      const oneStepY = isWhite ? 1 : 6;
+      const twoStepY = isWhite ? 2 : 5;
+      if (y === oneStepY || y === twoStepY || fc !== 0) {
+        const isOwnTurn = isWhite ? !stmBlack : stmBlack;
+        const basePromo = isOwnTurn ? PROMO_THREAT_IMM_BONUS : PROMO_THREAT_OFF_BONUS;
+        let canPromoQuiet = false;
+        let bestPromoAttackOdds = 0;
+        let bestAllyKnightBonus = 0;
+
+        if (y === oneStepY) {
+          if (fc === 0) {
+            canPromoQuiet = true;
+          } else {
+            for (let dx = -1; dx <= 1; dx += 2) {
+              const nx = x + dx;
+              if (nx < 0 || nx >= 5) continue;
+              const dSq = frontSq + dx;
+              const tc = codes[dSq];
+              if (tc !== 0) {
+                if ((tc & 8) === pSideBit) {
+                  const tt = tc & 7;
+                  if (tt === 1) {
+                    canPromoQuiet = true;
+                  } else if (tt === 2) {
+                    const kp = powers[dSq];
+                    if (kp < 2) {
+                      const baseKnightPromo = isOwnTurn ? PROMO_ALLY_KNIGHT_IMM_BONUS : PROMO_ALLY_KNIGHT_OFF_BONUS;
+                      const knightBonus = kp <= 0 ? baseKnightPromo : baseKnightPromo * 0.5;
+                      if (knightBonus > bestAllyKnightBonus) {
+                        bestAllyKnightBonus = knightBonus;
+                      }
+                    }
+                  }
+                } else {
+                  const tt = tc & 7;
+                  let odds;
+                  if (tt === 1) {
+                    odds = 1.0;
+                  } else {
+                    const diff = (tt === 4 ? 0 : power) - powers[dSq];
+                    odds = (diff >= -WIN_ODDS_OFFSET && diff <= WIN_ODDS_OFFSET)
+                      ? WIN_ODDS_LUT[diff + WIN_ODDS_OFFSET]
+                      : computeWinOdds(tt === 4 ? 0 : power, powers[dSq]);
+                  }
+                  if (odds > bestPromoAttackOdds) bestPromoAttackOdds = odds;
+                }
+              }
+            }
+          }
+        } else if (y === twoStepY && fc === 0 && codes[frontSq + dirSq] === 0) {
+          canPromoQuiet = true;
+        }
+
+        if (canPromoQuiet) {
+          if (isWhite) {
+            wPromoThreats++;
+          } else {
+            bPromoThreats++;
+          }
+          if (power < 0) {
+            tacticalBonus = basePromo + PROMO_NEG_POWER_BONUS;
+          } else if (power >= 2) {
+            const discount = (power - 1 < 3 ? power - 1 : 3) * PROMO_HIGH_POWER_STEP;
+            tacticalBonus = basePromo - discount;
+            if (tacticalBonus < 0.5) tacticalBonus = 0.5;
+          } else {
+            tacticalBonus = basePromo;
+          }
+        } else {
+          if (bestPromoAttackOdds > 0) {
+            tacticalBonus = basePromo * bestPromoAttackOdds;
+            if (power < 0) {
+              tacticalBonus += PROMO_NEG_POWER_BONUS * bestPromoAttackOdds;
+            }
+          }
+          if (bestAllyKnightBonus > tacticalBonus) {
+            tacticalBonus = bestAllyKnightBonus;
+          }
+        }
+
+        if (fc !== 0) {
+          const hasDiagEnemy =
+            (x > 0 && codes[frontSq - 1] !== 0 && (codes[frontSq - 1] & 8) !== pSideBit) ||
+            (x < 4 && codes[frontSq + 1] !== 0 && (codes[frontSq + 1] & 8) !== pSideBit);
+          if (!hasDiagEnemy) {
+            tacticalBonus += BLOCKED_PAWN_PENALTY;
+          }
+        }
+      }
+    }
+
+    let phm;
+    if (!passed && tacticalBonus === 0 && power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET) {
+      phm = isWhite
+        ? PAWN_BASE_HM_LUT_W[(power + WIN_ODDS_OFFSET) * 40 + sq]
+        : PAWN_BASE_HM_LUT_B[(power + WIN_ODDS_OFFSET) * 40 + sq];
+    } else {
+      const xyMult = isWhite ? PAWN_XY_WHITE[sq] : PAWN_XY_BLACK[sq];
+      const posMult = xyMult + (passed ? PASSED_PAWN_BONUS : 0) + tacticalBonus;
+      const odds = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
+        ? WIN_ODDS_LUT[power + WIN_ODDS_OFFSET]
+        : computeWinOdds(power, 0);
+      phm = (((1 + odds + posMult) * 1000) | 0) * 2;
+    }
+
+    totalHm += isWhite ? phm : -phm;
+  }
+
+  if (wPromoThreats >= 2) {
+    totalHm += stmBlack ? PROMO_FORK_OFF_HM : PROMO_FORK_IMM_HM;
+  }
+  if (bPromoThreats >= 2) {
+    totalHm -= stmBlack ? PROMO_FORK_IMM_HM : PROMO_FORK_OFF_HM;
+  }
+
+  const hm = side === Side.BLACK ? -totalHm : totalHm;
+  return ((hm < 0 ? hm + 1 : hm) >> 1) / 1000;
 };
 
 const evaluateStd8x5 = (rows, side, sideToMove) => {
@@ -1012,6 +1619,8 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
   }
 
   let boardValue = 0;
+  let wPromoThreats = 0;
+  let bPromoThreats = 0;
   for (let i = 0; i < pieceCount; i++) {
     const piece = _evalPieces[i];
     const pSide = piece.side;
@@ -1122,6 +1731,13 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
         if (y === (isWhite ? 1 : 6) || y === (isWhite ? 2 : 5) ||
             (fp !== null && fp !== undefined)) {
           tacticalBonus = getPawnTacticalBonus(rows, piece, sideToMove);
+          if (_lastPawnPromoQuiet) {
+            if (isWhite) {
+              wPromoThreats++;
+            } else {
+              bPromoThreats++;
+            }
+          }
         }
       }
       posMult = xyMult + passedBonus + tacticalBonus;
@@ -1130,7 +1746,7 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
     const odds = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
       ? WIN_ODDS_LUT[power + WIN_ODDS_OFFSET]
       : computeWinOdds(power, 0);
-    const pieceScore = pieceValue * roundToMillis(1 + odds + posMult);
+    const pieceScore = pieceValue * roundToMillisFast(1 + odds + posMult);
     if (pSide === side) {
       boardValue += pieceScore;
     } else {
@@ -1138,7 +1754,11 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
     }
   }
 
-  return roundToMillis(boardValue);
+  const stmBlack = sideToMove === Side.BLACK;
+  const wFork = wPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_OFF_BONUS : PROMO_FORK_IMM_BONUS) : 0;
+  const bFork = bPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_IMM_BONUS : PROMO_FORK_OFF_BONUS) : 0;
+  boardValue += side === Side.WHITE ? (wFork - bFork) : (bFork - wFork);
+  return roundToMillisFast(boardValue);
 };
 
 export const evaluate = (board, side) => {
@@ -1147,6 +1767,10 @@ export const evaluate = (board, side) => {
 
   if (board.gameStatus !== GameStatus.IN_PROGRESS) {
     return gameEndedValue(board.gameStatus, side);
+  }
+
+  if (board._isMutable === true) {
+    return evaluateMutable(board, side);
   }
 
   const rows = board.getRows();
