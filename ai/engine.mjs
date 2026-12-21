@@ -565,7 +565,7 @@ const PVS_ZERO_TOL = PVS_EPS * 1.001;
 const PROBCUT_MIN_DEPTH = 4;
 const PROBCUT_SIGMA = 8.0;
 const PROBCUT_REDUCTION = 3;
-const ENGINE_TT_BUCKETS = 131072; // 131,072 x 3-way 64-byte AoS buckets = 8.0 MiB (393,216 slots)
+const ENGINE_TT_BUCKETS = 65536; // 65,536 x 3-way 64-byte AoS buckets = 4.0 MiB (196,608 slots)
 const EVAL_CACHE_BUCKETS = 16384; // 16,384 x 2-way 32-byte AoS buckets = 512 KiB (32,768 slots x 16B)
 const EVAL_CACHE_BUCKET_MASK = EVAL_CACHE_BUCKETS - 1;
 const EVAL_STM_HI_1 = SIDE_TO_MOVE_HI[1];
@@ -573,7 +573,8 @@ const EVAL_STM_LO_1 = SIDE_TO_MOVE_LO[1];
 
 const QUIET_PRIO_W = new Int16Array(40);
 const QUIET_PRIO_B = new Int16Array(40);
-const QUIET_HIST_SIZE = 2 * 40 * 40; // 3200: [sideHistBase + srcIdx * 40 + dstIdx]
+const SQ_PAIR_COUNT = 40 * 64; // 2560: direct (m & 0xFFF) = (srcIdx << 6) | dstIdx indexing (max 2535)
+const QUIET_HIST_SIZE = 2 * SQ_PAIR_COUNT; // 5120: [sideHistBase + (m & 0xFFF)]
 const QUIET_HIST_MAX = 400; // max quiet prio = 530 + 400 = 930 < 1000 (CASTLE)
 const KING_RISK_PENALTY = 25;
 const KING_QUIET_OFFSET = 35;
@@ -668,7 +669,7 @@ export const getPackedMovePriority = (
         p -= KING_QUIET_OFFSET;
       }
       if (quietHistory !== null && srcIdx < 40 && dstIdx < 40) {
-        const h = quietHistory[(curSide === Side.BLACK ? 1600 : 0) + srcIdx * 40 + dstIdx];
+        const h = quietHistory[(curSide === Side.BLACK ? SQ_PAIR_COUNT : 0) + (packedMove & 0xFFF)];
         if (h > 0) {
           p += h > QUIET_HIST_MAX ? QUIET_HIST_MAX : h;
         }
@@ -752,7 +753,7 @@ export const getPackedMovePriority = (
       p -= KING_QUIET_OFFSET;
     }
     if (quietHistory !== null && srcIdx < 40 && dstIdx < 40) {
-      const h = quietHistory[(curSide === Side.BLACK ? 1600 : 0) + srcIdx * 40 + dstIdx];
+      const h = quietHistory[(curSide === Side.BLACK ? SQ_PAIR_COUNT : 0) + (packedMove & 0xFFF)];
       if (h > 0) {
         p += h > QUIET_HIST_MAX ? QUIET_HIST_MAX : h;
       }
@@ -777,7 +778,7 @@ export const orderPackedMoves = (
     const codes = board._codes;
     const powers = board._powers;
     const quietPrio = curSide === Side.WHITE ? QUIET_PRIO_W : QUIET_PRIO_B;
-    const sideHistBase = curSide === Side.BLACK ? 1600 : 0;
+    const sideHistBase = curSide === Side.BLACK ? SQ_PAIR_COUNT : 0;
     const hasHist = quietHistory !== null;
     for (let i = 0; i < count; i++) {
       const m = moves[i];
@@ -791,7 +792,7 @@ export const orderPackedMoves = (
           p -= KING_QUIET_OFFSET;
         }
         if (hasHist) {
-          const h = quietHistory[sideHistBase + srcIdx * 40 + dstIdx];
+          const h = quietHistory[sideHistBase + (m & 0xFFF)];
           if (h > 0) {
             p += h > QUIET_HIST_MAX ? QUIET_HIST_MAX : h;
           }
@@ -1269,8 +1270,8 @@ export function Engine({
   const _star2ProbeOut = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
   let _star2DidPrune = false;
   const _plyMoves = Array.from({ length: MAX_PLY }, () => new Int32Array(128));
-  const _counterMoves = new Int32Array(1600);
-  const _followUpMoves = new Int32Array(1600);
+  const _counterMoves = new Int32Array(SQ_PAIR_COUNT);
+  const _followUpMoves = new Int32Array(SQ_PAIR_COUNT);
   const _quietHistory = new Int16Array(QUIET_HIST_SIZE);
   const _moveStack = new Int32Array(MAX_PLY).fill(-1);
   const _killer1 = new Int32Array(MAX_PLY).fill(NO_PACKED_MOVE);
@@ -1319,7 +1320,7 @@ export function Engine({
     if (srcIdx >= 40 || dstIdx >= 40) {
       return;
     }
-    const idx = (curSide === Side.BLACK ? 1600 : 0) + srcIdx * 40 + dstIdx;
+    const idx = (curSide === Side.BLACK ? SQ_PAIR_COUNT : 0) + (packedMove & 0xFFF);
     const bonus = remainingDepth > 0 ? remainingDepth * remainingDepth : 1;
     const nextVal = _quietHistory[idx] + bonus;
     _quietHistory[idx] = nextVal > QUIET_HIST_MAX ? QUIET_HIST_MAX : nextVal;
@@ -1968,7 +1969,7 @@ export function Engine({
 
     const moveDepth = nextDepth - 1;
     const isTrackedQuiet = isMoveOrCastle(typeCode);
-    const curMoveKey = (isTrackedQuiet && srcIdx < 40 && dstIdx < 40) ? (srcIdx * 40 + dstIdx) : -1;
+    const curMoveKey = (isTrackedQuiet && srcIdx < 40 && dstIdx < 40) ? (packedMove & 0xFFF) : -1;
     if (moveDepth >= 0 && moveDepth < MAX_PLY) {
       _moveStack[moveDepth] = curMoveKey;
     }
@@ -2550,9 +2551,9 @@ export function Engine({
     const allowPvs = remainingDepth >= 1;
     const preferred = pvPackedMove !== NO_PACKED_MOVE ? pvPackedMove : ttPacked;
     // Snapshot countermove and follow-up before searching preferred: deeper nodes can overwrite the same key.
-    const cmMove = (prevMoveKey >= 0 && prevMoveKey < 1600) ? _counterMoves[prevMoveKey] : 0;
+    const cmMove = (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT) ? _counterMoves[prevMoveKey] : 0;
     const prevOwnMoveKey = (depth >= 2 && depth < MAX_PLY) ? _moveStack[depth - 2] : -1;
-    const fuMove = (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) ? _followUpMoves[prevOwnMoveKey] : 0;
+    const fuMove = (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT) ? _followUpMoves[prevOwnMoveKey] : 0;
     let bestScore = isMax ? -Infinity : Infinity;
     let bestPacked = NO_PACKED_MOVE;
     let bestPromo = null;
@@ -2577,10 +2578,10 @@ export function Engine({
         recordKillerMove(_killer1, _killer2, depth, preferred);
         const prefTc = (preferred >>> 12) & 0xF;
         if (isMoveOrCastle(prefTc)) {
-          if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+          if (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT) {
             _counterMoves[prevMoveKey] = preferred;
           }
-          if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+          if (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT) {
             _followUpMoves[prevOwnMoveKey] = preferred;
           }
           if (prefTc === MOVE_TYPE_CODE.MOVE) {
@@ -2677,19 +2678,19 @@ export function Engine({
               this.killerCutoffs++;
               recordKillerMove(_killer1, _killer2, depth, mv);
               if (mvTrack) {
-                if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+                if (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT) {
                   _counterMoves[prevMoveKey] = mv;
                 }
-                if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+                if (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT) {
                   _followUpMoves[prevOwnMoveKey] = mv;
                 }
               }
             } else if (curSlot === 0) {
               this.followUpCutoffs++;
-              if (prevMoveKey >= 0 && prevMoveKey < 1600 && mvTrack) {
+              if (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT && mvTrack) {
                 _counterMoves[prevMoveKey] = mv;
               }
-            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 && mvTrack) {
+            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT && mvTrack) {
               _followUpMoves[prevOwnMoveKey] = mv;
             }
             if (mvTc === MOVE_TYPE_CODE.MOVE) {
@@ -2715,19 +2716,19 @@ export function Engine({
               this.killerCutoffs++;
               recordKillerMove(_killer1, _killer2, depth, mv);
               if (mvTrack) {
-                if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+                if (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT) {
                   _counterMoves[prevMoveKey] = mv;
                 }
-                if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+                if (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT) {
                   _followUpMoves[prevOwnMoveKey] = mv;
                 }
               }
             } else if (curSlot === 0) {
               this.followUpCutoffs++;
-              if (prevMoveKey >= 0 && prevMoveKey < 1600 && mvTrack) {
+              if (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT && mvTrack) {
                 _counterMoves[prevMoveKey] = mv;
               }
-            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600 && mvTrack) {
+            } else if (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT && mvTrack) {
               _followUpMoves[prevOwnMoveKey] = mv;
             }
             if (mvTc === MOVE_TYPE_CODE.MOVE) {
@@ -2807,7 +2808,7 @@ export function Engine({
     }
 
     const lmpMinMoves = remainingDepth === 0 ? 10 : 14;
-    const lmpHistBase = curSide === Side.BLACK ? 1600 : 0;
+    const lmpHistBase = curSide === Side.BLACK ? SQ_PAIR_COUNT : 0;
     let lmpReady = false;
     let lmpEnemyKingX = -10;
     let lmpEnemyKingY = -10;
@@ -2825,7 +2826,7 @@ export function Engine({
       for (let k = tailStart > 0 ? tailStart : 0; k < orderCount; k++) {
         const km = moves[k];
         if (((km >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE &&
-            _quietHistory[lmpHistBase + ((km >>> 6) & 0x3F) * 40 + (km & 0x3F)] === 0) {
+            _quietHistory[lmpHistBase + (km & 0xFFF)] === 0) {
           hasLmpCandidate = true;
           break;
         }
@@ -2876,7 +2877,7 @@ export function Engine({
           (stagedCount + i) >= lmpMinMoves) {
         const srcIdx = (packedMove >>> 6) & 0x3F;
         const dstIdx = packedMove & 0x3F;
-        if (_quietHistory[lmpHistBase + srcIdx * 40 + dstIdx] === 0) {
+        if (_quietHistory[lmpHistBase + (packedMove & 0xFFF)] === 0) {
           const dstX = SQ_X[dstIdx];
           const dstY = SQ_Y[dstIdx];
           const isPromoThreat = (lmpCodes[srcIdx] & 7) === 1 &&
@@ -2982,10 +2983,10 @@ export function Engine({
           recordKillerMove(_killer1, _killer2, depth, packedMove);
           const pmTc = (packedMove >>> 12) & 0xF;
           if (isMoveOrCastle(pmTc)) {
-            if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+            if (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT) {
               _counterMoves[prevMoveKey] = packedMove;
             }
-            if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+            if (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT) {
               _followUpMoves[prevOwnMoveKey] = packedMove;
             }
             if (pmTc === MOVE_TYPE_CODE.MOVE) {
@@ -3005,10 +3006,10 @@ export function Engine({
           recordKillerMove(_killer1, _killer2, depth, packedMove);
           const pmTc = (packedMove >>> 12) & 0xF;
           if (isMoveOrCastle(pmTc)) {
-            if (prevMoveKey >= 0 && prevMoveKey < 1600) {
+            if (prevMoveKey >= 0 && prevMoveKey < SQ_PAIR_COUNT) {
               _counterMoves[prevMoveKey] = packedMove;
             }
-            if (prevOwnMoveKey >= 0 && prevOwnMoveKey < 1600) {
+            if (prevOwnMoveKey >= 0 && prevOwnMoveKey < SQ_PAIR_COUNT) {
               _followUpMoves[prevOwnMoveKey] = packedMove;
             }
             if (pmTc === MOVE_TYPE_CODE.MOVE) {
