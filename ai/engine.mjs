@@ -17,7 +17,7 @@ import {
   checkArgument
 } from '../core/preconditions.mjs';
 import {
-  TranspositionTable,
+  TranspositionTable3Way,
   TT_BOUND,
   TT_BOUND_FLAG,
   NO_PACKED_MOVE,
@@ -202,7 +202,8 @@ const computeSideNonKingMax = (
 export const computeBoardBounds = (
   board, playingSide, nextCurSide, maxPlies, out = new Float64Array(2),
   isKnownCapture = false, promoSrcSq = -1,
-  captureSrcSq = -1, captureDstSq = -1, excludeTerminals = false
+  captureSrcSq = -1, captureDstSq = -1, excludeTerminals = false,
+  excludeWinTerminal = false
 ) => {
   if (board._isMutable !== true || board.gameStatus !== GameStatus.IN_PROGRESS) {
     out[0] = VALUE_MIN;
@@ -325,6 +326,10 @@ export const computeBoardBounds = (
     lo -= 0.6;
     hi += 0.6;
   }
+  if (pR + pN + eR + eN + pPPromo + ePPromo > 2) {
+    lo -= 1.0;
+    hi += 1.0;
+  }
 
   if (plies >= 1) {
     const drawLo = pKMin - eKMax - 4.0;
@@ -341,21 +346,28 @@ export const computeBoardBounds = (
           if (hi < KING_SCORE && isKingAdjacentToEnemy(codes, nBit, eKingSq)) hi = KING_SCORE;
         }
       } else if (plies === 2 && isKnownCapture && captureSrcSq >= 0 && captureDstSq >= 0 &&
-          (codes[captureDstSq] & 7) !== 4) {
+          ((codes[captureDstSq] & 7) !== 4 || excludeWinTerminal)) {
         const oBit = nBit ^ 8;
         const curKingSq = nBit === pBit ? pKingSq : eKingSq;
         const oppKingSq = nBit === pBit ? eKingSq : pKingSq;
         const savedSrc = codes[captureSrcSq];
         const savedDst = codes[captureDstSq];
         const at = savedSrc & 7;
+        const isKingTgt = (savedDst & 7) === 4;
         const isEP = savedDst === 0;
         // Ply 1 clears captureSrcSq in both outcomes; WIN also occupies captureDstSq
-        // (and clears epCapSq for en passant). Check exact reachable +/-184 terminals.
+        // (and clears epCapSq for en passant). When isKingTgt && excludeWinTerminal,
+        // only ALWAYS_LOSE (enemy King survives at captureDstSq) is bounded.
         codes[captureSrcSq] = 0;
-        const dx = SQ_X_BOUND[oppKingSq] - SQ_X_BOUND[captureDstSq];
-        const dy = SQ_Y_BOUND[oppKingSq] - SQ_Y_BOUND[captureDstSq];
-        const dstAdj = dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1;
-        const canNWin = dstAdj || isKingAdjacentToEnemy(codes, oBit, oppKingSq);
+        let canNWin;
+        if (isKingTgt) {
+          canNWin = isKingAdjacentToEnemy(codes, oBit, oppKingSq);
+        } else {
+          const dx = SQ_X_BOUND[oppKingSq] - SQ_X_BOUND[captureDstSq];
+          const dy = SQ_Y_BOUND[oppKingSq] - SQ_Y_BOUND[captureDstSq];
+          const dstAdj = dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1;
+          canNWin = dstAdj || isKingAdjacentToEnemy(codes, oBit, oppKingSq);
+        }
         let canNLose = at === 4 || canSideAttackSquare(codes, oBit, curKingSq);
         if (!canNLose && isEP) {
           const epCapSq = SQ_Y_BOUND[captureSrcSq] * 5 + SQ_X_BOUND[captureDstSq];
@@ -550,7 +562,7 @@ const PVS_ZERO_TOL = PVS_EPS * 1.001;
 const PROBCUT_MIN_DEPTH = 4;
 const PROBCUT_SIGMA = 8.0;
 const PROBCUT_REDUCTION = 3;
-const ENGINE_TT_BUCKETS = 131072; // 262,144 slots = 5.0 MiB (reduces d5 TT same-gen evictions from 52%)
+const ENGINE_TT_BUCKETS = 131072; // 131,072 x 3-way 64-byte AoS buckets = 8.0 MiB (393,216 slots)
 const EVAL_CACHE_BUCKETS = 16384; // 16,384 x 2-way 32-byte AoS buckets = 512 KiB (32,768 slots x 16B)
 const EVAL_CACHE_BUCKET_MASK = EVAL_CACHE_BUCKETS - 1;
 const EVAL_STM_HI_1 = SIDE_TO_MOVE_HI[1];
@@ -1076,6 +1088,17 @@ export const isPackedMoveLegalMutable = (board, packedMove, curSide) => {
   }
   const pt = sc & 7;
   const tc = codes[dstIdx];
+  if (typeCode === MOVE_TYPE_CODE.MOVE || typeCode === MOVE_TYPE_CODE.EN_PASSANT_ATTACK) {
+    if (tc !== 0) return false;
+  } else if (typeCode === MOVE_TYPE_CODE.ATTACK || typeCode === MOVE_TYPE_CODE.PROMOTION_ATTACK) {
+    if (tc === 0 || (tc & 8) === sideBit) return false;
+  } else if (typeCode === MOVE_TYPE_CODE.SACRIFICE) {
+    if (tc === 0 || (tc & 8) !== sideBit || (tc & 7) === 4) return false;
+  } else if (typeCode === MOVE_TYPE_CODE.CASTLE) {
+    if (tc !== (sideBit | 3)) return false;
+  } else if (tc !== 0 && ((tc & 8) !== sideBit || (tc & 7) === 4)) {
+    return false;
+  }
   const sx = SQ_X[srcIdx];
   const sy = SQ_Y[srcIdx];
   const dx = SQ_X[dstIdx];
@@ -1131,7 +1154,7 @@ export const isPackedMoveLegalMutable = (board, packedMove, curSide) => {
       return tc === 0 && typeCode === MOVE_TYPE_CODE.MOVE;
     }
     if ((adx === 2 && (ady === 0 || ady === 2)) || (adx === 0 && ady === 2)) {
-      const midSq = (sy + (ddy >> 1)) * 5 + (sx + (ddx >> 1));
+      const midSq = (srcIdx + dstIdx) >> 1;
       if (codes[midSq] === 0) {
         return false;
       }
@@ -1231,7 +1254,7 @@ export function Engine({
   checkArgument(() => playingSide === Side.WHITE || playingSide === Side.BLACK,
     'Side needs to be Side.WHITE or Side.BLACK');
 
-  const _tt = new TranspositionTable(ENGINE_TT_BUCKETS);
+  const _tt = new TranspositionTable3Way(ENGINE_TT_BUCKETS);
   const _evalBuf = new ArrayBuffer(EVAL_CACHE_BUCKETS * 32);
   const _evalKeys = new Uint32Array(_evalBuf);
   const _evalVals = new Float64Array(_evalBuf);
@@ -1771,7 +1794,7 @@ export function Engine({
       const promoSrcSq = isPromo2 ? sq1 : -1;
       computeBoardBounds(
         board, playingSide, nextSide(oppSide), depthLimit + 2 - nextDepth,
-        _boundBuf, true, promoSrcSq, sq1, sq2);
+        _boundBuf, true, promoSrcSq, sq1, sq2, false, !Number.isNaN(fixedV1));
       effNodeMin = _boundBuf[0];
       effNodeMax = _boundBuf[1];
     } else if (hasWindow && !isInterior && !Number.isNaN(fixedV1) && nodeMin === VALUE_MIN && nodeMax === VALUE_MAX) {
@@ -2794,13 +2817,25 @@ export function Engine({
         orderCount > 6 &&
         (stagedCount + orderCount) > lmpMinMoves) {
       lmpCodes = board._codes;
-      const ownKingSq = findKingSq(lmpCodes, curSide === Side.BLACK ? 8 : 0);
-      const enemyKingSq = findKingSq(lmpCodes, oppSide === Side.BLACK ? 8 : 0);
-      if (ownKingSq >= 0 && enemyKingSq >= 0 &&
-          !canSideAttackSquare(lmpCodes, oppSide === Side.BLACK ? 8 : 0, ownKingSq)) {
-        lmpEnemyKingX = SQ_X[enemyKingSq];
-        lmpEnemyKingY = SQ_Y[enemyKingSq];
-        lmpReady = true;
+      let hasLmpCandidate = false;
+      const tailStart = lmpMinMoves - stagedCount;
+      for (let k = tailStart > 0 ? tailStart : 0; k < orderCount; k++) {
+        const km = moves[k];
+        if (((km >>> 12) & 0xF) === MOVE_TYPE_CODE.MOVE &&
+            _quietHistory[lmpHistBase + ((km >>> 6) & 0x3F) * 40 + (km & 0x3F)] === 0) {
+          hasLmpCandidate = true;
+          break;
+        }
+      }
+      if (hasLmpCandidate) {
+        const ownKingSq = findKingSq(lmpCodes, curSide === Side.BLACK ? 8 : 0);
+        const enemyKingSq = findKingSq(lmpCodes, oppSide === Side.BLACK ? 8 : 0);
+        if (ownKingSq >= 0 && enemyKingSq >= 0 &&
+            !canSideAttackSquare(lmpCodes, oppSide === Side.BLACK ? 8 : 0, ownKingSq)) {
+          lmpEnemyKingX = SQ_X[enemyKingSq];
+          lmpEnemyKingY = SQ_Y[enemyKingSq];
+          lmpReady = true;
+        }
       }
     }
     let lmpPruned = false;
@@ -2979,7 +3014,8 @@ export function Engine({
       bound = isMax ? TT_BOUND.UPPER : TT_BOUND.LOWER;
     }
 
-    if (!isDrawRisk && !rootTailPrunedHere && !lmpPruned) {
+    if (!isDrawRisk && !rootTailPrunedHere &&
+        (!lmpPruned || (isMax && bound === TT_BOUND.LOWER) || (isMin && bound === TT_BOUND.UPPER))) {
       _tt.storePacked(h1, h2, curSide, bestScore, bestPacked, depthKey, bound);
     }
     searchCtx.lastBound = bound;

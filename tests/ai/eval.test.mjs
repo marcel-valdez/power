@@ -608,8 +608,8 @@ addTest(
       whtPawn(4, 1, 1),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(midgame, Side.WHITE), -39.175);
-    assert.equals(evaluate(midgame, Side.BLACK), 39.175);
+    assert.equals(evaluate(midgame, Side.WHITE), -38.775);
+    assert.equals(evaluate(midgame, Side.BLACK), 38.775);
     assert.deepEquals(formatActions(genActions(midgame, Side.WHITE)), [
       '4,1->4,0:PROMOTION',
       '2,2->2,1:MOVE',
@@ -697,8 +697,8 @@ addTest(
       whtKnight(2, 3, 2),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(knightAttacks, Side.WHITE), -1.307);
-    assert.equals(evaluate(knightAttacks, Side.BLACK), 1.307);
+    assert.equals(evaluate(knightAttacks, Side.WHITE), -1.007);
+    assert.equals(evaluate(knightAttacks, Side.BLACK), 1.007);
     assert.deepEquals(formatActions(genActions(knightAttacks, Side.WHITE)), [
       '1,2->1,1:MOVE',
       '1,2->1,0:PROMOTION',
@@ -968,6 +968,8 @@ const refKingEgRankHmW = [400, 600, 800, 800, 600, 400, 200, 0];
 const refKingEgHm = (isWhite, x, y) => (
   refKingEgFileHm[x] + refKingEgRankHmW[isWhite ? y : (7 - y)]
 );
+const refKingMgRankHmW = [-2000, -2000, -2000, -2000, -2000, -1300, -600, 0];
+const refKingMgHm = (isWhite, y) => refKingMgRankHmW[isWhite ? y : (7 - y)];
 
 const refEvaluateWithComputeMoveType = (board, side) => {
   const rows = board.getRows();
@@ -977,14 +979,18 @@ const refEvaluateWithComputeMoveType = (board, side) => {
   let majorMinorCount = 0;
   let wKingEgHm = 0;
   let bKingEgHm = 0;
+  let wKingMgHm = 0;
+  let bKingMgHm = 0;
   const total = pieces.reduce((sum, piece) => {
     let posMultiplier = 0;
     if (piece.type === PieceType.KING) {
       if (isStd) {
         if (piece.side === Side.WHITE) {
           wKingEgHm += refKingEgHm(true, piece.x, piece.y);
+          wKingMgHm += refKingMgHm(true, piece.y);
         } else {
           bKingEgHm += refKingEgHm(false, piece.x, piece.y);
+          bKingMgHm += refKingMgHm(false, piece.y);
         }
       }
     } else if (piece.type === PieceType.ROOK) {
@@ -1033,10 +1039,12 @@ const refEvaluateWithComputeMoveType = (board, side) => {
       posMultiplier =
         refKnightXYMultiplier(piece) + (((actions.length + useful) / 20.0) / 2.0);
     } else if (piece.type === PieceType.PAWN) {
+      const tb = refPawnTacticalForStd8x5(board, piece, promoCounts);
+      const rawPassed = isPassedPawn(board, piece) ? refPassedPawnBonus(piece) : 0;
       posMultiplier =
         refPawnXYMultiplier(piece) +
-        (isPassedPawn(board, piece) ? refPassedPawnBonus(piece) : 0) +
-        refPawnTacticalForStd8x5(board, piece, promoCounts);
+        (tb === -0.3 ? rawPassed * 0.5 : rawPassed) +
+        tb;
     }
 
     const mult = refRoundToMillis(
@@ -1049,7 +1057,9 @@ const refEvaluateWithComputeMoveType = (board, side) => {
   const stmBlack = board.sideToMove === Side.BLACK;
   const wFork = promoCounts.w >= 2 ? (stmBlack ? 2.0 : 1.0) : 0;
   const bFork = promoCounts.b >= 2 ? (stmBlack ? 1.0 : 2.0) : 0;
-  const kNet = (isStd && majorMinorCount <= 2) ? (wKingEgHm - bKingEgHm) / 2000 : 0;
+  const kNet = isStd
+    ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000)
+    : 0;
   return refRoundToMillis(total + (side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet)));
 };
 
@@ -1178,13 +1188,13 @@ addTest(
     );
     // Expected total for WHITE:
     //   whtRook(2,4,p=2):   5.0 * (1 + 0.875 + 0.425 + 0.25) = +12.75
-    //   whtKing(2,6,p=0):   184 * 1.5 = +276
+    //   whtKing(2,6,p=0):   184 * 1.5 = +276 (B132 MG penalty at y=6: -0.30)
     //   blkRook(2,2,p=0):   -5.0 * (1 + 0.5 + 0.2 + 0.25) = -9.75
     //   blkKnight(4,4,p=0): -2.5 * (1 + 0.5 + 0.33 + 0.125) = -4.8875
     //                       (5 single-square moves; 2-square moves lack a piece to jump)
-    //   blkKing(0,4,p=0):   -184 * 1.5 = -276
-    //   total = trunc(-1.8875 * 1000) / 1000 = -1.887
-    assert.equals(evaluate(formulaBoard, Side.WHITE), -1.887);
+    //   blkKing(0,4,p=0):   -184 * 1.5 = -276 (B132 MG penalty at y=4: -1.00 -> net +0.70)
+    //   total = trunc(-1.1875 * 1000) / 1000 = -1.187
+    assert.equals(evaluate(formulaBoard, Side.WHITE), -1.187);
     assert.equals(
       evaluate(formulaBoard, Side.WHITE),
       refEvaluateWithComputeMoveType(formulaBoard, Side.WHITE)
@@ -1253,6 +1263,8 @@ const refFullEvaluate = (board, side) => {
   let majorMinorCount = 0;
   let wKingEgHm = 0;
   let bKingEgHm = 0;
+  let wKingMgHm = 0;
+  let bKingMgHm = 0;
   let total = 0;
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
@@ -1268,8 +1280,10 @@ const refFullEvaluate = (board, side) => {
           if (isStd) {
             if (piece.side === Side.WHITE) {
               wKingEgHm += refKingEgHm(true, piece.x, piece.y);
+              wKingMgHm += refKingMgHm(true, piece.y);
             } else {
               bKingEgHm += refKingEgHm(false, piece.x, piece.y);
+              bKingMgHm += refKingMgHm(false, piece.y);
             }
           }
         } else if (piece.type === PieceType.ROOK) {
@@ -1311,10 +1325,12 @@ const refFullEvaluate = (board, side) => {
           }
           posMult = refKnightXYMultiplier(piece) + (((acts.length + useful) / 20.0) / 2.0);
         } else if (piece.type === PieceType.PAWN) {
+          const tb = refPawnTacticalForStd8x5(board, piece, promoCounts);
+          const rawPassed = isPassedPawn(board, piece) ? refPassedPawnBonus(piece) : 0;
           posMult =
             refPawnXYMultiplier(piece) +
-            (isPassedPawn(board, piece) ? refPassedPawnBonus(piece) : 0) +
-            refPawnTacticalForStd8x5(board, piece, promoCounts);
+            (tb === -0.3 ? rawPassed * 0.5 : rawPassed) +
+            tb;
         }
       } else {
         if (piece.type === PieceType.ROOK) {
@@ -1333,7 +1349,9 @@ const refFullEvaluate = (board, side) => {
   const stmBlack = board.sideToMove === Side.BLACK;
   const wFork = promoCounts.w >= 2 ? (stmBlack ? 2.0 : 1.0) : 0;
   const bFork = promoCounts.b >= 2 ? (stmBlack ? 1.0 : 2.0) : 0;
-  const kNet = (isStd && majorMinorCount <= 2) ? (wKingEgHm - bKingEgHm) / 2000 : 0;
+  const kNet = isStd
+    ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000)
+    : 0;
   total += side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet);
   return refRoundToMillis(total);
 };
@@ -1564,8 +1582,9 @@ addTest('B19 pawn tactics: 2-step promo jump, tempo, zero-power economics, block
   const ownBlocked = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 4, 0), whtPawn(0, 3, 0)], Side.WHITE);
   const ownFree = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 4, 0), whtPawn(2, 3, 0)], Side.WHITE);
   const blockedDiff = evaluate(ownFree, Side.WHITE) - evaluate(ownBlocked, Side.WHITE);
-  // whtPawn(2,3) vs whtPawn(0,3) adds +0.25 (x=2), plus unblocking whtPawn(0,4) removes -0.3 -> total diff = 0.55!
-  assert.equals(Math.abs(blockedDiff - 0.55) < 1e-9, true, `Expected free-blocked diff 0.55, got ${blockedDiff}`);
+  // whtPawn(2,3) vs whtPawn(0,3) adds +0.25 (x=2), unblocking whtPawn(0,4) removes -0.3,
+  // and B134 restores the halved passed-pawn bonus on y=4 (+0.225) -> total diff = 0.775!
+  assert.equals(Math.abs(blockedDiff - 0.775) < 1e-9, true, `Expected free-blocked diff 0.775, got ${blockedDiff}`);
 
   // 6. Blocked front square with diagonal PROMOTION_ATTACK vs enemy PAWN (odds=1.0).
   const promoAtkImm = makeStdBoard([whtKing(4, 7, 0), blkKing(4, 0, 0), whtPawn(0, 1, 0), blkRook(0, 0, 0), blkPawn(1, 0, 0)], Side.WHITE);
@@ -2221,6 +2240,8 @@ const refExactHalfMillisEvaluate = (board, side) => {
   let majorMinorCount = 0;
   let wKingEgHm = 0;
   let bKingEgHm = 0;
+  let wKingMgHm = 0;
+  let bKingMgHm = 0;
 
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 5; x++) {
@@ -2235,8 +2256,8 @@ const refExactHalfMillisEvaluate = (board, side) => {
       if (p.type === PieceType.KING) {
         const m = ((1 + odds) * 1000) | 0;
         phm = 368 * m;
-        if (isW) wKingEgHm += refKingEgHm(true, x, y);
-        else bKingEgHm += refKingEgHm(false, x, y);
+        if (isW) { wKingEgHm += refKingEgHm(true, x, y); wKingMgHm += refKingMgHm(true, y); }
+        else { bKingEgHm += refKingEgHm(false, x, y); bKingMgHm += refKingMgHm(false, y); }
       } else if (p.type === PieceType.ROOK) {
         majorMinorCount++;
         let actionsCount = 0;
@@ -2394,7 +2415,8 @@ const refExactHalfMillisEvaluate = (board, side) => {
             }
           }
         }
-        const posMult = xy + (passed ? refPassedPawnBonus(p) : 0) + tb;
+        const rawPassed = passed ? refPassedPawnBonus(p) : 0;
+        const posMult = xy + (tb === -0.3 ? rawPassed * 0.5 : rawPassed) + tb;
         const m = ((1 + odds + posMult) * 1000) | 0;
         phm = 2 * m;
       }
@@ -2410,6 +2432,8 @@ const refExactHalfMillisEvaluate = (board, side) => {
   }
   if (majorMinorCount <= 2) {
     totalHm += wKingEgHm - bKingEgHm;
+  } else {
+    totalHm += wKingMgHm - bKingMgHm;
   }
   const hm = side === Side.BLACK ? -totalHm : totalHm;
   return ((hm < 0 ? hm + 1 : hm) >> 1) / 1000;
@@ -3009,9 +3033,9 @@ addTest('B12: endgame King centralization, middlegame zero bonus, progressive pa
   assertParity(mg3, 'mg3');
   assertParity(mg3Corner, 'mg3Corner');
   assert.equals(
-    evaluate(mg3, Side.WHITE),
-    evaluate(mg3Corner, Side.WHITE),
-    'majorMinorCount=3 must apply 0 King positional bonus'
+    Math.abs((evaluate(mg3, Side.WHITE) - evaluate(mg3Corner, Side.WHITE)) - (-1.0)) < 1e-9,
+    true,
+    'majorMinorCount=3 must apply B132 middlegame forward-exposure penalty (-1.0 at y=3 vs 0 at y=7)'
   );
 
   // 3. Progressive passed-pawn bonus strictly increases with advancement and is W/B symmetric.
