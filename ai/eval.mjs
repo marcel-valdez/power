@@ -69,6 +69,12 @@ const KNIGHT_XY_WHITE = new Float64Array(40);
 const KNIGHT_XY_BLACK = new Float64Array(40);
 const PAWN_XY_WHITE = new Float64Array(40);
 const PAWN_XY_BLACK = new Float64Array(40);
+const KING_EG_HM_W = new Int16Array(40);
+const KING_EG_HM_B = new Int16Array(40);
+const PASSED_PAWN_HM_W = new Int16Array([0, 2000, 1600, 1200, 900, 600, 400, 0]);
+const PASSED_PAWN_HM_B = new Int16Array([0, 400, 600, 900, 1200, 1600, 2000, 0]);
+const KING_EG_RANK_HM_W = new Int16Array([400, 600, 800, 800, 600, 400, 200, 0]);
+const KING_EG_FILE_HM = new Int16Array([0, 200, 400, 200, 0]);
 
 const _whiteMaxPawnY = new Int8Array(5);
 const _blackMinPawnY = new Int8Array(5);
@@ -114,6 +120,9 @@ const initialize = () => {
       PAWN_XY_BLACK[idx] = horiz + (
         y === 2 ? 0.1 : (y === 3 ? 0.2 : (y === 4 ? 0.25 : (y === 5 ? 0.33 : (y === 6 ? 0.5 : 0))))
       );
+      const egHm = KING_EG_FILE_HM[x] + KING_EG_RANK_HM_W[y];
+      KING_EG_HM_W[idx] = egHm;
+      KING_EG_HM_B[(7 - y) * 5 + x] = egHm;
 
       const rb = idx << 2;
       ROOK_LEN[rb] = y;
@@ -526,7 +535,14 @@ const getPawnMovementMultiplier = (board, pawn, useFastPassed = false) => {
   const passed = useFastPassed
     ? isPassedPawnFast(pawn.x, pawn.y, pawn.side)
     : isPassedPawn(board, pawn);
-  return passed ? PASSED_PAWN_BONUS : 0;
+  if (!passed) {
+    return 0;
+  }
+  const y = pawn.y;
+  if (y < 0 || y > 7) {
+    return PASSED_PAWN_BONUS;
+  }
+  return (pawn.side === Side.WHITE ? PASSED_PAWN_HM_W[y] : PASSED_PAWN_HM_B[y]) / 2000;
 };
 
 const getPawnTacticalBonus = (rows, pawn, sideToMove) => {
@@ -1309,6 +1325,9 @@ export const evaluateMutable = (board, side) => {
   _blackMinPawnY[4] = 8;
 
   let pawnCount = 0;
+  let majorMinorCount = 0;
+  let wKingEgHm = 0;
+  let bKingEgHm = 0;
   let totalHm = 0;
 
   // Pass 1: score King, Rook, Knight immediately in Int32 half-millis; defer only Pawns.
@@ -1337,6 +1356,7 @@ export const evaluateMutable = (board, side) => {
     let phm;
 
     if (pType === 3) {
+      majorMinorCount++;
       let actionsCount = 0;
       let usefulAttackCount = 0;
       const rb = sq << 2;
@@ -1380,6 +1400,7 @@ export const evaluateMutable = (board, side) => {
         phm = (((1 + odds + posMult) * 1000) | 0) * 10;
       }
     } else if (pType === 2) {
+      majorMinorCount++;
       let moveCount = 0;
       let usefulAttackCount = 0;
       const kb = sq << 3;
@@ -1432,6 +1453,11 @@ export const evaluateMutable = (board, side) => {
       phm = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
         ? KING_HM_LUT[power + WIN_ODDS_OFFSET]
         : (((1 + computeWinOdds(power, 0)) * 1000) | 0) * 368;
+      if (isWhite) {
+        wKingEgHm += KING_EG_HM_W[sq];
+      } else {
+        bKingEgHm += KING_EG_HM_B[sq];
+      }
     }
 
     totalHm += isWhite ? phm : -phm;
@@ -1565,7 +1591,8 @@ export const evaluateMutable = (board, side) => {
         : PAWN_BASE_HM_LUT_B[(power + WIN_ODDS_OFFSET) * 40 + sq];
     } else {
       const xyMult = isWhite ? PAWN_XY_WHITE[sq] : PAWN_XY_BLACK[sq];
-      const posMult = xyMult + (passed ? PASSED_PAWN_BONUS : 0) + tacticalBonus;
+      const passedBonus = passed ? ((isWhite ? PASSED_PAWN_HM_W[y] : PASSED_PAWN_HM_B[y]) / 2000) : 0;
+      const posMult = xyMult + passedBonus + tacticalBonus;
       const odds = (power >= -WIN_ODDS_OFFSET && power <= WIN_ODDS_OFFSET)
         ? WIN_ODDS_LUT[power + WIN_ODDS_OFFSET]
         : computeWinOdds(power, 0);
@@ -1580,6 +1607,9 @@ export const evaluateMutable = (board, side) => {
   }
   if (bPromoThreats >= 2) {
     totalHm -= stmBlack ? PROMO_FORK_IMM_HM : PROMO_FORK_OFF_HM;
+  }
+  if (majorMinorCount <= 2) {
+    totalHm += wKingEgHm - bKingEgHm;
   }
 
   const hm = side === Side.BLACK ? -totalHm : totalHm;
@@ -1621,6 +1651,9 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
   let boardValue = 0;
   let wPromoThreats = 0;
   let bPromoThreats = 0;
+  let majorMinorCount = 0;
+  let wKingEgHm = 0;
+  let bKingEgHm = 0;
   for (let i = 0; i < pieceCount; i++) {
     const piece = _evalPieces[i];
     const pSide = piece.side;
@@ -1636,7 +1669,13 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
     if (pType === PieceType.KING) {
       pieceValue = KING_SCORE;
       posMult = 0;
+      if (isWhite) {
+        wKingEgHm += KING_EG_HM_W[y * 5 + x];
+      } else {
+        bKingEgHm += KING_EG_HM_B[y * 5 + x];
+      }
     } else if (pType === PieceType.ROOK) {
+      majorMinorCount++;
       pieceValue = ROOK_SCORE;
       let actionsCount = 0;
       let usefulAttackCount = 0;
@@ -1674,6 +1713,7 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
       const xyIdx = y * 5 + x;
       posMult = movMult + (isWhite ? ROOK_XY_WHITE[xyIdx] : ROOK_XY_BLACK[xyIdx]);
     } else if (pType === PieceType.KNIGHT) {
+      majorMinorCount++;
       pieceValue = KNIGHT_SCORE;
       let moveCount = 0;
       let usefulAttackCount = 0;
@@ -1722,7 +1762,9 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
       pieceValue = PAWN_SCORE;
       const xyIdx = y * 5 + x;
       const xyMult = isWhite ? PAWN_XY_WHITE[xyIdx] : PAWN_XY_BLACK[xyIdx];
-      const passedBonus = isPassedPawnFast(x, y, pSide) ? PASSED_PAWN_BONUS : 0;
+      const passedBonus = isPassedPawnFast(x, y, pSide)
+        ? ((isWhite ? PASSED_PAWN_HM_W[y] : PASSED_PAWN_HM_B[y]) / 2000)
+        : 0;
       const promoY = isWhite ? 0 : 7;
       let tacticalBonus = 0;
       if (y !== promoY) {
@@ -1757,7 +1799,8 @@ const evaluateStd8x5 = (rows, side, sideToMove) => {
   const stmBlack = sideToMove === Side.BLACK;
   const wFork = wPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_OFF_BONUS : PROMO_FORK_IMM_BONUS) : 0;
   const bFork = bPromoThreats >= 2 ? (stmBlack ? PROMO_FORK_IMM_BONUS : PROMO_FORK_OFF_BONUS) : 0;
-  boardValue += side === Side.WHITE ? (wFork - bFork) : (bFork - wFork);
+  const kNet = majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : 0;
+  boardValue += side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet);
   return roundToMillisFast(boardValue);
 };
 
