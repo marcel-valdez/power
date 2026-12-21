@@ -746,7 +746,7 @@ addTest('Engine.computeMove: enforces remainingDepth on TT cache hits.', () => {
   const legalAction = genActions(board, Side.WHITE)[0];
   const engine = new Engine({ maxDepth: 1, playingSide: Side.WHITE });
 
-  // Cached with remainingDepth 0: iterDepth 0 may reuse it, but it must NOT satisfy depthLimit 1.
+  // Cached with remainingDepth 0: B97 skips root TT cutoffs in searchNode, and pre-loop requires remainingDepth 1.
   engine.whiteCache.set(hash, {
     score: 123,
     action: legalAction,
@@ -755,7 +755,7 @@ addTest('Engine.computeMove: enforces remainingDepth on TT cache hits.', () => {
   utils.disableLogging();
   const missResult = engine.computeMove(board);
   utils.enableLogging();
-  assert.equals(engine.cacheHits, 1);
+  assert.equals(engine.cacheHits, 0);
   assert.notEquals(missResult.score, 123);
   assert.equals(missResult.remainingDepth, 1);
 
@@ -3369,4 +3369,574 @@ addTest('B78 frontier fixedV1 = +/-184 chance nodes: exact parity and accurate n
   utils.enableLogging();
   assert.equals(Number.isFinite(drawRes.score), true, 'near-draw dt=4 finite');
   assert.equals(drawRes.score <= 184 && drawRes.score >= -184, true, 'near-draw dt=4 bounded');
+});
+
+addTest('B89 exact draw-halfmove TT gate: uses DRAW_HALFMOVE_LIMIT with remaining plies', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const pieces = [
+    whtKing(2, 7, 0), whtRook(0, 6, 0),
+    blkKing(2, 0, 0), blkRook(4, 1, 0)
+  ];
+
+  // 4 pieces -> depthLimit = round(3 * 1.3) = 4, rem = 5.
+  // hmc = 34: 34 + 5 = 39 < 40 -> NOT draw risk, pre-loop TT EXACT hit MUST fire!
+  const b34 = mkBoard(pieces, { halfMoveClock: 34 });
+  const h34 = computeBoardHash(b34);
+  const act34 = genActions(b34, Side.WHITE)[0];
+  const eng34 = new Engine({ maxDepth: 3, playingSide: Side.WHITE, timeLimitMillis: 5 });
+  eng34.whiteCache.set(h34, { score: 77, action: act34, remainingDepth: 4, bound: TT_BOUND.EXACT });
+  utils.disableLogging();
+  const r34 = eng34.computeMove(b34);
+  utils.enableLogging();
+  assert.equals(eng34.cacheHits, 1, 'hmc=34 d4 (34+5=39<40) should reuse TT');
+  assert.equals(r34.score, 77, 'hmc=34 d4 should return cached EXACT score');
+
+  // 4 pieces -> maxDepth=5 => depthLimit = round(5 * 1.3) = 7, rem = 8.
+  // hmc = 33: 33 + 8 = 41 >= 40 -> IS draw risk (old threshold 34 missed this!), pre-loop MUST skip TT!
+  // (Shallower iterDepths 0..5 validly hit TT since 33 + 6 = 39 < 40.)
+  const b33 = mkBoard(pieces, { halfMoveClock: 33 });
+  const h33 = computeBoardHash(b33);
+  const act33 = genActions(b33, Side.WHITE)[0];
+  const eng33 = new Engine({ maxDepth: 5, playingSide: Side.WHITE, timeLimitMillis: 5 });
+  eng33.whiteCache.set(h33, { score: 99, action: act33, remainingDepth: 7, bound: TT_BOUND.EXACT });
+  utils.disableLogging();
+  const r33 = eng33.computeMove(b33);
+  utils.enableLogging();
+  assert.notEquals(r33.score, 99, 'hmc=33 d7 must NOT return poisoned TT score');
+
+  // hmc = 39, maxDepth = 0 (39 + 1 = 40 >= 40): EVERY node is draw risk -> zero TT hits anywhere.
+  const b39 = mkBoard(pieces, { halfMoveClock: 39 });
+  const h39 = computeBoardHash(b39);
+  const act39 = genActions(b39, Side.WHITE)[0];
+  const eng39 = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eng39.whiteCache.set(h39, { score: 99, action: act39, remainingDepth: 0, bound: TT_BOUND.EXACT });
+  utils.disableLogging();
+  const r39 = eng39.computeMove(b39);
+  utils.enableLogging();
+  assert.equals(eng39.cacheHits, 0, 'hmc=39 d0 (39+1=40>=40) must NOT reuse TT');
+  assert.notEquals(r39.score, 99, 'hmc=39 d0 must NOT return poisoned TT score');
+});
+
+addTest('B91+B96 promotion and promotion-attack ordering: fast path, object path, orderPackedMoves', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const pack = (tc, sx, sy, dx, dy) => (tc << 12) | ((sy * 5 + sx) << 6) | (dy * 5 + dx);
+
+  const board = mkBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0),
+    // White pawn on (1,1) can:
+    // - PROMOTION onto empty (1,0) -> 4500
+    // - PROMOTION_ATTACK onto strong black Pawn (0,0, pow 5) -> 5600 (always wins!)
+    // - PROMOTION_ATTACK onto strong black Rook (2,0, pow 2, winOdds=0.125) -> 3925
+    whtPawn(1, 1, 0),
+    blkPawn(0, 0, 5),
+    blkRook(2, 0, 2),
+    // White pawn on (3,1) can:
+    // - PROMOTION onto ally Knight (2,0)? No, use separate files on (0..3) below:
+  ]);
+  const bPromo = mkBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0),
+    whtPawn(1, 1, 0),
+    whtPawn(0, 0, 0),
+    whtKnight(2, 0, 0),
+    whtRook(3, 0, 2),
+    whtPawn(2, 1, 0)
+  ]);
+
+  const mb = new MutableSearchBoard();
+  mb.loadFromBoard(board);
+  const mbPromo = new MutableSearchBoard();
+  mbPromo.loadFromBoard(bPromo);
+
+  const paPawn = pack(MOVE_TYPE_CODE.PROMOTION_ATTACK, 1, 1, 0, 0);
+  const paRookLose = pack(MOVE_TYPE_CODE.PROMOTION_ATTACK, 1, 1, 2, 0);
+  const pEmpty = pack(MOVE_TYPE_CODE.PROMOTION, 1, 1, 1, 0);
+  const pAllyPawn = pack(MOVE_TYPE_CODE.PROMOTION, 1, 1, 0, 0);
+  const pAllyKnight = pack(MOVE_TYPE_CODE.PROMOTION, 1, 1, 2, 0);
+  const pAllyRook = pack(MOVE_TYPE_CODE.PROMOTION, 2, 1, 3, 0);
+
+  for (const [label, b] of [['object', board], ['mutable', mb]]) {
+    assert.equals(getPackedMovePriority(b, paPawn, Side.WHITE, NO_PACKED_MOVE), 5600, `${label} PA vs Pawn`);
+    assert.equals(getPackedMovePriority(b, paRookLose, Side.WHITE, NO_PACKED_MOVE), 3925, `${label} PA vs strong Rook`);
+    assert.equals(getPackedMovePriority(b, pEmpty, Side.WHITE, NO_PACKED_MOVE), 4500, `${label} P empty`);
+  }
+  for (const [label, b] of [['object', bPromo], ['mutable', mbPromo]]) {
+    assert.equals(getPackedMovePriority(b, pAllyPawn, Side.WHITE, NO_PACKED_MOVE), 4300, `${label} P ally Pawn`);
+    assert.equals(getPackedMovePriority(b, pAllyKnight, Side.WHITE, NO_PACKED_MOVE), 3800, `${label} P ally Knight`);
+    assert.equals(getPackedMovePriority(b, pAllyRook, Side.WHITE, NO_PACKED_MOVE), 150, `${label} P ally Rook`);
+  }
+
+  // Verify orderPackedMoves mutable fast path matches.
+  const listA = new Int32Array([paRookLose, pEmpty, paPawn]);
+  orderPackedMoves(mb, listA, 3, Side.WHITE, NO_PACKED_MOVE);
+  assert.equals(listA[0] & 0xFFFF, paPawn, 'orderPackedMoves: PA vs Pawn first');
+  assert.equals(listA[1] & 0xFFFF, pEmpty, 'orderPackedMoves: empty P second');
+  assert.equals(listA[2] & 0xFFFF, paRookLose, 'orderPackedMoves: losing PA vs Rook third');
+  assert.equals(listA[0] >>> 16, 5600);
+  assert.equals(listA[1] >>> 16, 4500);
+  assert.equals(listA[2] >>> 16, 3925);
+
+  const listB = new Int32Array([pAllyRook, pAllyKnight, pAllyPawn]);
+  orderPackedMoves(mbPromo, listB, 3, Side.WHITE, NO_PACKED_MOVE);
+  assert.equals(listB[0] & 0xFFFF, pAllyPawn, 'orderPackedMoves: ally Pawn first');
+  assert.equals(listB[1] & 0xFFFF, pAllyKnight, 'orderPackedMoves: ally Knight second');
+  assert.equals(listB[2] & 0xFFFF, pAllyRook, 'orderPackedMoves: ally Rook last');
+  assert.equals(listB[0] >>> 16, 4300);
+  assert.equals(listB[1] >>> 16, 3800);
+  assert.equals(listB[2] >>> 16, 150);
+
+  // Equal-power Rook PA (winOdds=0.5) stays >= 5000 (5525).
+  const bEqRook = mkBoard([
+    whtKing(4, 7, 0), blkKing(4, 0, 0),
+    whtPawn(1, 1, 0), blkRook(2, 0, 0)
+  ]);
+  const mbEq = new MutableSearchBoard();
+  mbEq.loadFromBoard(bEqRook);
+  assert.equals(getPackedMovePriority(bEqRook, paRookLose, Side.WHITE, NO_PACKED_MOVE), 5525);
+  assert.equals(getPackedMovePriority(mbEq, paRookLose, Side.WHITE, NO_PACKED_MOVE), 5525);
+});
+
+addTest('B97 root searchNode skips TT cutoffs/bound-narrowing while keeping pre-loop EXACT', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const board = mkBoard([
+    whtKing(2, 7, 0), whtRook(0, 6, 0), whtPawn(1, 5, 0),
+    blkKing(2, 0, 0), blkRook(4, 1, 0)
+  ]);
+  const hash = computeBoardHash(board);
+  const legalAction = genActions(board, Side.WHITE)[0];
+
+  // Clean reference at maxDepth=2 (5 pieces -> depthLimit = round(2*1.3)=3).
+  const refEng = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  utils.disableLogging();
+  const ref = refEng.computeMove(board);
+  utils.enableLogging();
+
+  // Seed stale EXACT at remainingDepth=2 (< depthLimit 3): must NOT skip populating _rootPrevMoves at iterDepth=2.
+  const exactEng = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  exactEng.whiteCache.set(hash, {
+    score: 50,
+    action: legalAction,
+    remainingDepth: 2,
+    bound: TT_BOUND.EXACT
+  });
+  utils.disableLogging();
+  const exactRes = exactEng.computeMove(board);
+  utils.enableLogging();
+  assert.equals(exactEng.rootPrevCount > 1, true, 'root stale EXACT at iterDepth<depthLimit must still populate rootPrevCount');
+  assert.equals(Math.abs(exactRes.score - ref.score) < 1e-9, true, 'root stale EXACT must not corrupt final score');
+
+  // Seed stale UPPER at remainingDepth=3 (= depthLimit): pre-loop only accepts EXACT, and searchNode must NOT narrow root beta!
+  const upperEng = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  upperEng.whiteCache.set(hash, {
+    score: -50,
+    action: legalAction,
+    remainingDepth: 3,
+    bound: TT_BOUND.UPPER
+  });
+  utils.disableLogging();
+  const upperRes = upperEng.computeMove(board);
+  utils.enableLogging();
+  assert.equals(upperEng.rootPrevCount > 1, true, 'root stale UPPER must not truncate root move loop');
+  assert.equals(Math.abs(upperRes.score - ref.score) < 1e-9, true, 'root stale UPPER must not corrupt final score');
+  // Seed stale EXACT at remainingDepth=1 with 11 pieces (depthLimit=round(2*1.1)=2) and verify rootPrevCount uses iterDepth=1.
+  const exact6Eng = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  exact6Eng.whiteCache.set(hash, {
+    score: 999,
+    action: legalAction,
+    remainingDepth: 2,
+    bound: TT_BOUND.EXACT
+  });
+  utils.disableLogging();
+  const exact6Res = exact6Eng.computeMove(board);
+  utils.enableLogging();
+  assert.equals(exact6Res.score !== 999, true, 'stale EXACT < depthLimit must not return poison score');
+  // With timeLimitMillis=0 on a 1-ply depthLimit=1 (6 pieces: round(1*1.2)=1) test:
+  const board6 = mkBoard([
+    whtKing(2, 7, 0), whtRook(0, 6, 0), whtPawn(1, 5, 0),
+    blkKing(2, 0, 0), blkRook(4, 1, 0), blkPawn(3, 2, 0)
+  ]);
+  const hash6 = computeBoardHash(board6);
+  const act6 = genActions(board6, Side.WHITE)[0];
+  // 2. depth=0 root call (maxDepth=0): stale UPPER (-50) / LOWER (999) must NOT narrow root window or corrupt bound!
+  const ref6d0 = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(board6);
+  const staleLowerEng = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  staleLowerEng.whiteCache.set(hash6, {
+    score: 999,
+    action: act6,
+    remainingDepth: 0,
+    bound: TT_BOUND.LOWER
+  });
+  utils.disableLogging();
+  const staleLowerRes = staleLowerEng.computeMove(board6);
+  utils.enableLogging();
+  assert.equals(staleLowerRes.bound, TT_BOUND.EXACT, 'stale root LOWER must not narrow root alpha or return UPPER');
+  assert.equals(Math.abs(staleLowerRes.score - ref6d0.score) < 1e-9, true, 'stale root LOWER must match clean score');
+  const staleUpperEng = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  staleUpperEng.whiteCache.set(hash6, {
+    score: -50,
+    action: act6,
+    remainingDepth: 0,
+    bound: TT_BOUND.UPPER
+  });
+  utils.disableLogging();
+  const staleUpperRes = staleUpperEng.computeMove(board6);
+  utils.enableLogging();
+  assert.equals(staleUpperRes.bound, TT_BOUND.EXACT, 'stale root UPPER must not narrow root beta or truncate after move 0');
+  assert.equals(Math.abs(staleUpperRes.score - ref6d0.score) < 1e-9, true, 'stale root UPPER must match clean score');
+});
+
+addTest('B95+B99+B100 exact parity: Knight promo PVS scout, 50/50 King attacks, interior PA, Star2 TT probe', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const cases = [
+    {
+      name: 'B95 promotion with Knight/Rook tradeoff (d2)',
+      depth: 2,
+      board: mkBoard([
+        whtKing(4, 7, 0), whtPawn(1, 1, 0), whtRook(0, 6, 0),
+        blkKing(3, 0, 0), blkKnight(2, 2, 0), blkRook(0, 0, 0)
+      ])
+    },
+    {
+      name: 'B99 50/50 King attacks Rook (d1)',
+      depth: 1,
+      board: mkBoard([
+        whtKing(2, 4, 0), whtPawn(0, 6, 0),
+        blkKing(4, 0, 0), blkRook(2, 3, 0)
+      ])
+    },
+    {
+      name: 'B99 50/50 King attacks Knight (d2)',
+      depth: 2,
+      board: mkBoard([
+        whtKing(2, 4, 0), whtPawn(0, 6, 0),
+        blkKing(4, 0, 0), blkKnight(2, 3, 0)
+      ])
+    },
+    {
+      name: 'B99 interior PROMOTION_ATTACK winFirst (d2)',
+      depth: 2,
+      board: mkBoard([
+        whtKing(4, 7, 0), whtPawn(1, 1, 2),
+        blkKing(4, 0, 0), blkRook(0, 0, 0), blkRook(2, 3, 0)
+      ])
+    },
+    {
+      name: 'B100 Star2 King-probe chance node (d2)',
+      depth: 2,
+      board: mkBoard([
+        whtKing(2, 7, 0), whtRook(2, 3, 1), whtPawn(0, 5, 0),
+        blkKing(0, 0, 0), blkRook(2, 1, 0), blkRook(4, 7, 0)
+      ])
+    }
+  ];
+  for (const { name, depth, board } of cases) {
+    const ref = bruteForceReference(board, Side.WHITE, depth);
+    utils.disableLogging();
+    const res = new Engine({ maxDepth: depth, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(board, { curSide: Side.WHITE, alpha: -Infinity, beta: Infinity });
+    const low = new Engine({ maxDepth: depth, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(board, { curSide: Side.WHITE, alpha: ref.score + 2, beta: ref.score + 10 });
+    const high = new Engine({ maxDepth: depth, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+      .computeMove(board, { curSide: Side.WHITE, alpha: ref.score - 10, beta: ref.score - 2 });
+    utils.enableLogging();
+    assert.equals(Math.abs(res.score - ref.score) < 1e-9, true, `${name}: got ${res.score}, ref ${ref.score}`);
+    assert.equals(low.bound, TT_BOUND.UPPER, `${name}: narrow low must be UPPER`);
+    assert.equals(high.bound, TT_BOUND.LOWER, `${name}: narrow high must be LOWER`);
+  }
+});
+
+addTest('B101 non-mutable Board/SearchBoard PROMOTION_ATTACK vs Pawn mirrors B52 always-win', () => {
+  // 4x4 raw Board (non-mutable fallback) & 8x5 SearchBoard at depth=1 (bypasses loadFromBoard).
+  const squares = [
+    [blkPawn(0, 0, 5), null, null, blkKing(3, 0, 0)],
+    [null, whtPawn(1, 1, -2), null, null],
+    [null, null, null, null],
+    [null, null, null, whtKing(3, 3, 0)]
+  ];
+  const rawBoard = new Board({ squares, sideToMove: Side.WHITE });
+  const winRook = rawBoard.makeMove([1, 1], [0, 0], EngineOutcome.ALWAYS_WIN).setPromotion(PieceType.ROOK);
+  const winKnight = rawBoard.makeMove([1, 1], [0, 0], EngineOutcome.ALWAYS_WIN).setPromotion(PieceType.KNIGHT);
+  const expectedPromoScore = Math.max(evaluate(winRook, Side.WHITE), evaluate(winKnight, Side.WHITE));
+
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const sq8 = empty8x5();
+  for (const p of [blkPawn(0, 0, 5), blkKing(4, 0, 0), whtPawn(1, 1, -2), whtKing(4, 7, 0)]) {
+    sq8[p.y][p.x] = p;
+  }
+  const b8x5 = new Board({ squares: sq8, sideToMove: Side.WHITE });
+  const sb = fromBoard(b8x5);
+  const winRook8 = b8x5.makeMove([1, 1], [0, 0], EngineOutcome.ALWAYS_WIN).setPromotion(PieceType.ROOK);
+  const winKnight8 = b8x5.makeMove([1, 1], [0, 0], EngineOutcome.ALWAYS_WIN).setPromotion(PieceType.KNIGHT);
+  const expectedPromoScore8 = Math.max(evaluate(winRook8, Side.WHITE), evaluate(winKnight8, Side.WHITE));
+
+  utils.disableLogging();
+  const rRaw = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(rawBoard);
+  const rSB = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 })
+    .computeMove(sb, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE }, 1);
+  utils.enableLogging();
+  assert.equals(rRaw.action.type, MoveType.PROMOTION_ATTACK, 'raw Board should pick PROMOTION_ATTACK onto Pawn');
+  assert.equals(Math.abs(rRaw.score - expectedPromoScore) < 1e-9, true,
+    `raw Board PA vs Pawn got ${rRaw.score}, expected ${expectedPromoScore}`);
+  assert.equals(rSB.action.type, MoveType.PROMOTION_ATTACK, 'SearchBoard should pick PROMOTION_ATTACK onto Pawn');
+  assert.equals(Math.abs(rSB.score - expectedPromoScore8) < 1e-9, true,
+    `SearchBoard PA vs Pawn got ${rSB.score}, expected ${expectedPromoScore8}`);
+});
+
+addTest('B106 LMP: prunes zero-history trailing quiets at zero-window rem<=1, skips PV/history/TT-poisoning', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+
+  utils.disableLogging();
+  // Starting board: d0 has only root PV node (no LMP); d2 has zero-window rem<=1 scouts (LMP fires).
+  const startBoard = new Board();
+  const startD0 = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  startD0.computeMove(startBoard);
+  assert.equals(startD0.lmpPrunedCount, 0, 'd0 PV root must never trigger LMP');
+
+  const startD2 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  startD2.computeMove(startBoard);
+  assert.equals(startD2.lmpPrunedCount > 0, true, 'd2 zero-window rem<=1 scouts should trigger LMP');
+  startD2.resetCache();
+  assert.equals(startD2.lmpPrunedCount, 0, 'resetCache must reset lmpPrunedCount');
+
+  // History gate at rem=0: zero history prunes, positive history (after >>=1 aging) preserves all moves.
+  const b = mkBoard([
+    whtKing(4, 7, 0), whtPawn(0, 6, 0), whtRook(2, 5, 0),
+    blkKing(0, 0, 0), blkRook(2, 1, 0), blkRook(4, 1, 0), blkPawn(1, 3, 0)
+  ]);
+  const eZero = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eZero.computeMove(b);
+  assert.equals(eZero.lmpPrunedCount > 0, true, 'zero-history trailing quiets at rem=0 should be LMP-pruned');
+
+  const eHist = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eHist._quietHistory.fill(20);
+  eHist.computeMove(b);
+  assert.equals(eHist.lmpPrunedCount, 0, 'non-zero quietHistory moves must never be LMP-pruned');
+
+  // Single legal root move => child at depth=1 rem=0 is a full-window PV node (never LMP-pruned).
+  const bPv = mkBoard([
+    whtKing(4, 7, 0), whtPawn(3, 7, 0), whtPawn(3, 6, 0),
+    blkKing(0, 0, 0), blkRook(2, 1, 0), blkRook(4, 1, 0), blkPawn(1, 3, 0)
+  ]);
+  const ePv = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  ePv.computeMove(bPv);
+  assert.equals(ePv.lmpPrunedCount, 0, 'full-window PV child must never trigger LMP');
+
+  // TT safety at d2: LMP-pruned fail-low nodes must not store TT entries (avoid poisoning deeper searches).
+  const eLmpD2 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  const eNoLmpD2 = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eNoLmpD2._quietHistory.fill(20);
+  eLmpD2.computeMove(b);
+  eNoLmpD2.computeMove(b);
+  utils.enableLogging();
+  assert.equals(eLmpD2.lmpPrunedCount > 0, true, 'd2 should trigger LMP');
+  assert.equals(eNoLmpD2.lmpPrunedCount, 0, 'd2 with full history should not trigger LMP');
+  let suppressedW = 0;
+  for (const wa of genActions(b, Side.WHITE)) {
+    if (wa.type !== MoveType.MOVE) continue;
+    const b1 = b.makeMove(wa.src, wa.dst);
+    for (const ba of genActions(b1, Side.BLACK)) {
+      if (ba.type !== MoveType.MOVE) continue;
+      const hw = computeBoardHash(b1.makeMove(ba.src, ba.dst));
+      if (eNoLmpD2.whiteCache.get(hw) && !eLmpD2.whiteCache.get(hw)) {
+        suppressedW++;
+      }
+    }
+  }
+  assert.equals(suppressedW > 0, true, 'LMP-pruned nodes must suppress TT store');
+});
+
+addTest('B106 LMP: preserves promo-rank Pawn pushes, King-adjacent moves, captures, and King-in-check nodes', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const mkBoard = (pieces, opts = {}) => {
+    const sq = empty8x5();
+    for (const p of pieces) {
+      sq[p.y][p.x] = p;
+    }
+    return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
+  };
+  const histIdx = (side, sx, sy, dx, dy) =>
+    (side === Side.BLACK ? 1600 : 0) + (sy * 5 + sx) * 40 + (dy * 5 + dx);
+
+  utils.disableLogging();
+  // 1. Promo-threat Pawn push (Black dstY = 5 >= 5) preserved; non-promo push (dstY = 4) pruned.
+  const bPromo = mkBoard([
+    whtKing(4, 7, 0), whtPawn(0, 6, 0), whtRook(2, 5, 0),
+    blkKing(0, 0, 0), blkRook(2, 1, 0), blkRook(4, 1, 0), blkPawn(1, 4, 0)
+  ]);
+  const ePromo = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  ePromo._quietHistory.fill(20);
+  ePromo._quietHistory[histIdx(Side.BLACK, 1, 4, 1, 5)] = 0;
+  ePromo.computeMove(bPromo);
+  assert.equals(ePromo.lmpPrunedCount, 0, 'Black promo-threat pawn push (dstY>=5) must not be LMP-pruned');
+
+  const bNonPromo = mkBoard([
+    whtKing(4, 7, 0), whtPawn(0, 6, 0), whtRook(2, 5, 0),
+    blkKing(0, 0, 0), blkRook(2, 1, 0), blkRook(4, 1, 0), blkPawn(1, 3, 0)
+  ]);
+  const eNonPromo = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eNonPromo._quietHistory.fill(20);
+  eNonPromo._quietHistory[histIdx(Side.BLACK, 1, 3, 1, 4)] = 0;
+  eNonPromo.computeMove(bNonPromo);
+  assert.equals(eNonPromo.lmpPrunedCount > 0, true, 'non-promo quiet pawn push (dstY=4) should be LMP-pruned');
+
+  // 2. Enemy-King-adjacent quiet (blkRook (4,1)->(4,6) adj to whtKing (4,7)) preserved; non-adjacent pruned.
+  const eKingAdj = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eKingAdj._quietHistory.fill(20);
+  eKingAdj._quietHistory[histIdx(Side.BLACK, 4, 1, 4, 6)] = 0;
+  eKingAdj.computeMove(bNonPromo);
+  assert.equals(eKingAdj.lmpPrunedCount, 0, 'move landing adjacent to enemy King must not be LMP-pruned');
+
+  const eNonAdj = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eNonAdj._quietHistory.fill(20);
+  eNonAdj._quietHistory[histIdx(Side.BLACK, 4, 1, 4, 5)] = 0;
+  eNonAdj.computeMove(bNonPromo);
+  assert.equals(eNonAdj.lmpPrunedCount > 0, true, 'non-adjacent Rook quiet move should be LMP-pruned');
+
+  // 3. Captures preserved even with zero quietHistory.
+  const eCap = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eCap._quietHistory.fill(20);
+  eCap._quietHistory[histIdx(Side.BLACK, 2, 1, 2, 5)] = 0;
+  eCap._quietHistory[histIdx(Side.BLACK, 4, 1, 4, 7)] = 0;
+  eCap.computeMove(bNonPromo);
+  assert.equals(eCap.lmpPrunedCount, 0, 'captures must never be LMP-pruned');
+
+  // 4. Own King under 1-ply attack (whtRook (0,6) attacks blkKing (0,0)) disables LMP.
+  const bCheck = mkBoard([
+    whtKing(3, 7, 0), whtRook(0, 6, 0),
+    blkKing(0, 0, 0), blkRook(2, 1, 0), blkRook(4, 1, 0), blkPawn(1, 3, 0)
+  ]);
+  const eCheck = new Engine({ maxDepth: 1, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  eCheck.computeMove(bCheck);
+  utils.enableLogging();
+  assert.equals(eCheck.lmpPrunedCount, 0, 'LMP must not prune when own King is under 1-ply attack');
+});
+
+addTest('B105 King-safe deep ProbCut cuts rem>=4 zero-window nodes and skips attacked King / PV / near-mate', () => {
+  const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
+  const sq = empty8x5();
+  const pieces = [
+    blkKing(0, 0, 0), blkRook(2, 0, 0),
+    whtKing(4, 7, 0),
+    whtRook(0, 5, 0), whtRook(1, 5, 0), whtRook(2, 5, 0), whtRook(3, 5, 0)
+  ];
+  for (const p of pieces) {
+    sq[p.y][p.x] = p;
+  }
+  // 7 pieces -> getDepthLimitForBoard(maxDepth=5) === Math.round(5 * 1.2) === 6.
+  // Calling computeMove(..., depth=1) makes depth=2 !isRoot with remainingDepth === 4.
+  const board = new Board({ squares: sq, sideToMove: Side.BLACK });
+  const mb = new MutableSearchBoard();
+  assert.equals(mb.loadFromBoard(board), true);
+  const wKingMove = { src: [4, 7], dst: [3, 7], type: MoveType.MOVE };
+
+  const seedOtherChildren = (parent, side, skipKey, cache, score, bound) => {
+    for (const a of genActions(parent, side)) {
+      const k = `${a.src[0]},${a.src[1]}->${a.dst[0]},${a.dst[1]}`;
+      if (k === skipKey) continue;
+      const outs = (a.type === MoveType.ATTACK ||
+                    a.type === MoveType.EN_PASSANT_ATTACK ||
+                    a.type === MoveType.PROMOTION_ATTACK)
+        ? [EngineOutcome.ALWAYS_WIN, EngineOutcome.ALWAYS_LOSE]
+        : [undefined];
+      for (const out of outs) {
+        const ch = out === undefined ? parent.makeMove(a.src, a.dst) : parent.makeMove(a.src, a.dst, out);
+        if (ch.gameStatus === GameStatus.IN_PROGRESS) {
+          cache.set(computeBoardHash(ch), {
+            score,
+            action: wKingMove,
+            remainingDepth: 4,
+            bound
+          });
+        }
+      }
+    }
+  };
+
+  const eps = 1e-6;
+  const safeChild = board.makeMove([2, 0], [3, 0]);
+  const checkChild = board.makeMove([2, 0], [4, 0]);
+
+  utils.disableLogging();
+  // 1. Safe King, MAX side, zero-window, rem=4: ProbCut cuts and returns beta (no rem=4 TT store).
+  const eMax = new Engine({ maxDepth: 5, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  seedOtherChildren(board, Side.BLACK, '2,0->3,0', eMax.whiteCache, 30, TT_BOUND.LOWER);
+  const rMax = eMax.computeMove(mb, { alpha: 0, beta: eps, curSide: Side.BLACK }, 1);
+
+  // 2. Safe King, MIN side, zero-window, rem=4: ProbCut cuts and returns alpha.
+  const eMin = new Engine({ maxDepth: 5, playingSide: Side.BLACK, timeLimitMillis: 30000 });
+  seedOtherChildren(board, Side.BLACK, '2,0->3,0', eMin.whiteCache, -30, TT_BOUND.UPPER);
+  const rMin = eMin.computeMove(mb, { alpha: 0, beta: eps, curSide: Side.BLACK }, 1);
+
+  // 3. Own King under 1-ply attack (blkRook 4,0 -> whtKing 4,7): ProbCut must NOT fire.
+  const eCheck = new Engine({ maxDepth: 5, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  seedOtherChildren(board, Side.BLACK, '2,0->4,0', eCheck.whiteCache, 30, TT_BOUND.LOWER);
+  const rCheck = eCheck.computeMove(mb, { alpha: 0, beta: eps, curSide: Side.BLACK }, 1);
+
+  // 4. PV node (beta - alpha > PVS_EPS): ProbCut must NOT fire on the PV node itself.
+  const ePv = new Engine({ maxDepth: 5, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  const rPv = ePv.computeMove(safeChild, { alpha: -5, beta: 5, curSide: Side.WHITE }, 2);
+  // Seeded siblings stay unpruned when checked at root PV window.
+  const ePv2 = new Engine({ maxDepth: 5, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  seedOtherChildren(board, Side.BLACK, '2,0->3,0', ePv2.whiteCache, 30, TT_BOUND.LOWER);
+  const rPv2 = ePv2.computeMove(mb, { alpha: -5, beta: 5, curSide: Side.BLACK }, 1);
+
+  // 5. Near-mate window (|alpha| >= 100): ProbCut must NOT fire.
+  const eMate = new Engine({ maxDepth: 5, playingSide: Side.WHITE, timeLimitMillis: 30000 });
+  seedOtherChildren(board, Side.BLACK, '2,0->3,0', eMate.whiteCache, 150, TT_BOUND.LOWER);
+  eMate.computeMove(mb, { alpha: 100, beta: 100 + eps, curSide: Side.BLACK }, 1);
+  utils.enableLogging();
+
+  assert.equals(eMax.probCutoffs, 1, `MAX safe King expected 1 ProbCut cutoff, got ${eMax.probCutoffs}`);
+  assert.equals(rMax.score, eps, `MAX ProbCut should return beta=${eps}, got ${rMax.score}`);
+  const safeTt = eMax.whiteCache.get(computeBoardHash(safeChild));
+  assert.equals(safeTt === null || safeTt.remainingDepth < 4, true,
+    `ProbCut must not store a rem>=4 TT entry for cut node, got ${JSON.stringify(safeTt)}`);
+
+  assert.equals(eMin.probCutoffs, 1, `MIN safe King expected 1 ProbCut cutoff, got ${eMin.probCutoffs}`);
+  assert.equals(rMin.score, 0, `MIN ProbCut should return alpha=0, got ${rMin.score}`);
+
+  assert.equals(eCheck.probCutoffs, 0, `attacked King must not ProbCut, got ${eCheck.probCutoffs}`);
+  assert.equals(rCheck.score > 10, true, `attacked King child must be searched fully (>10), got ${rCheck.score}`);
+  assert.equals(checkChild.getPieceAt(4, 0).side, Side.BLACK);
+
+  assert.equals(ePv.probCutoffs, 0, `PV node must not ProbCut, got ${ePv.probCutoffs}`);
+  assert.equals(rPv.score > 10 && rPv2.score >= 5, true, `PV child must be searched fully (>10 / >=beta), got ${rPv.score} / ${rPv2.score}`);
+
+  assert.equals(eMate.probCutoffs, 0, `|alpha|>=100 must not ProbCut, got ${eMate.probCutoffs}`);
 });
