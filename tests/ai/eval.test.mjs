@@ -697,8 +697,8 @@ addTest(
       whtKnight(2, 3, 2),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(knightAttacks, Side.WHITE), 1.492);
-    assert.equals(evaluate(knightAttacks, Side.BLACK), -1.492);
+    assert.equals(evaluate(knightAttacks, Side.WHITE), 0.892);
+    assert.equals(evaluate(knightAttacks, Side.BLACK), -0.892);
     assert.deepEquals(formatActions(genActions(knightAttacks, Side.WHITE)), [
       '1,2->1,1:MOVE',
       '1,2->1,0:PROMOTION',
@@ -970,6 +970,22 @@ const refKingEgHm = (isWhite, x, y) => (
 );
 const refKingMgRankHmW = [-2000, -2000, -2000, -2000, -2000, -1300, -600, 0];
 const refKingMgHm = (isWhite, y) => refKingMgRankHmW[isWhite ? y : (7 - y)];
+const refTradeDownHm = (board, majorMinorCount) => {
+  if (majorMinorCount >= 6) return 0;
+  let wNK = 0, bNK = 0, mat = 0;
+  for (const row of board.getRows()) {
+    if (!Array.isArray(row)) continue;
+    for (const pc of row) {
+      if (!pc || pc.type === PieceType.KING) continue;
+      const v = pc.type === PieceType.ROOK ? 5 : (pc.type === PieceType.KNIGHT ? 3 : 1);
+      if (pc.side === Side.WHITE) { wNK++; mat += v; } else { bNK++; mat -= v; }
+    }
+  }
+  if (wNK === 0 || bNK === 0) return 0;
+  if (mat >= 4) return (6 - majorMinorCount) * 400;
+  if (mat <= -4) return -(6 - majorMinorCount) * 400;
+  return 0;
+};
 const refKingBatteryHm = (board, stmBlack) => {
   const rows = board.getRows();
   let wK = null, bK = null;
@@ -1097,7 +1113,9 @@ const refEvaluateWithComputeMoveType = (board, side) => {
   const kNet = isStd
     ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000) + refKingBatteryHm(board, stmBlack) / 2000
     : 0;
-  return refRoundToMillis(total + (side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet)));
+  let score = total + (side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet));
+  if (isStd) { const td = refTradeDownHm(board, majorMinorCount) / 2000; score += side === Side.WHITE ? td : -td; }
+  return refRoundToMillis(score);
 };
 
 addTest(
@@ -1400,6 +1418,7 @@ const refFullEvaluate = (board, side) => {
     ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000) + refKingBatteryHm(board, stmBlack) / 2000
     : 0;
   total += side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet);
+  if (isStd) { const td = refTradeDownHm(board, majorMinorCount) / 2000; total += side === Side.WHITE ? td : -td; }
   return refRoundToMillis(total);
 };
 
@@ -2489,6 +2508,7 @@ const refExactHalfMillisEvaluate = (board, side) => {
     totalHm += wKingMgHm - bKingMgHm;
   }
   totalHm += refKingBatteryHm(board, stmBlack);
+  totalHm += refTradeDownHm(board, majorMinorCount);
   const hm = side === Side.BLACK ? -totalHm : totalHm;
   return ((hm < 0 ? hm + 1 : hm) >> 1) / 1000;
 };
@@ -3119,4 +3139,39 @@ addTest('B12: endgame King centralization, middlegame zero bonus, progressive pa
   for (let i = 1; i < wPassedByY.length; i++) {
     assert.equals(wPassedByY[i] > wPassedByY[i - 1], true, `Expected strictly increasing passed bonus at ${i}`);
   }
+});
+
+addTest('B28: smooth material-lead trade-down simplification bonus is symmetric and parity-exact', () => {
+  const mk = (pieces, stm = Side.WHITE) => {
+    const sq = Array.from({ length: 8 }, () => Array(5).fill(null));
+    for (const p of pieces) sq[p.y][p.x] = p;
+    return new Board({ squares: sq, sideToMove: stm });
+  };
+  const checkBoth = (b, label) => {
+    const mb = new MutableSearchBoard();
+    mb.loadFromBoard(b);
+    const sW = evaluate(b, Side.WHITE);
+    const mW = evaluate(mb, Side.WHITE);
+    const sB = evaluate(b, Side.BLACK);
+    const mB = evaluate(mb, Side.BLACK);
+    assert.equals(sW, mW, `${label} W parity: std=${sW} mut=${mW}`);
+    assert.equals(sB, mB, `${label} B parity: std=${sB} mut=${mB}`);
+    assert.equals(sW, -sB, `${label} zero-sum: ${sW} vs ${sB}`);
+    return sW;
+  };
+  // White up a rook (+5 raw matDiff=5 >= 4, both sides have non-King pieces) gets +0.20*(6-mm).
+  const bWLead1 = mk([whtKing(2, 7, 0), blkKing(2, 0, 0), whtRook(0, 6, 0), whtPawn(3, 6, 0), blkPawn(3, 1, 0)]);
+  const bBLead1 = mk([whtKing(2, 7, 0), blkKing(2, 0, 0), blkRook(0, 1, 0), blkPawn(3, 1, 0), whtPawn(3, 6, 0)], Side.BLACK);
+  const wLead = checkBoth(bWLead1, 'W-lead-1');
+  const bLead = checkBoth(bBLead1, 'B-lead-1');
+  assert.equals(wLead, -bLead, `W/B symmetry mismatch: ${wLead} vs ${bLead}`);
+
+  // Equal symmetric position stays exactly 0 (no bonus triggered when |matDiff| < 4).
+  const bEq = mk([whtKing(2, 7, 0), blkKing(2, 0, 0), whtRook(0, 6, 0), blkRook(0, 1, 0)]);
+  assert.equals(checkBoth(bEq, 'equal'), 0, 'Equal board must stay 0');
+
+  // Monotonic: trading a pair of equal rooks while up a rook (mm=3 -> mm=1) increases score!
+  const bWLead3 = mk([whtKing(2, 7, 0), blkKing(2, 0, 0), whtRook(0, 6, 0), whtRook(4, 6, 0), blkRook(4, 1, 0), whtPawn(3, 6, 0), blkPawn(3, 1, 0)]);
+  const wLead3 = checkBoth(bWLead3, 'W-lead-3');
+  assert.equals(wLead > wLead3, true, `Expected fewer major/minors (${wLead}) to score higher than more (${wLead3}) at same +5 lead`);
 });

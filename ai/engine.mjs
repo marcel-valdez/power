@@ -333,6 +333,15 @@ export const computeBoardBounds = (
   // B20a: multi-attacker King battery (+/-2.50 on turn / +/-1.00 off turn).
   lo -= 2.5;
   hi += 2.5;
+  // B28: material-lead trade-down simplification (+/- (6 - majorMinorCount) * 0.20 <= +/-1.20).
+  if (pNK > 0 && eNK > 0) {
+    const minMm = pR + pN + eR + eN - plies;
+    if (minMm < 6) {
+      const tdMax = (6 - (minMm > 0 ? minMm : 0)) * 0.2;
+      lo -= tdMax;
+      hi += tdMax;
+    }
+  }
 
   if (plies >= 1) {
     const drawLo = pKMin - eKMax - 4.0;
@@ -565,7 +574,7 @@ const PVS_ZERO_TOL = PVS_EPS * 1.001;
 const PROBCUT_MIN_DEPTH = 4;
 const PROBCUT_SIGMA = 8.0;
 const PROBCUT_REDUCTION = 3;
-const ENGINE_TT_BUCKETS = 65536; // 65,536 x 3-way 64-byte AoS buckets = 4.0 MiB (196,608 slots)
+const ENGINE_TT_BUCKETS = 131072; // 131,072 x 3-way 64-byte AoS buckets = 8.0 MiB (393,216 slots)
 const EVAL_CACHE_BUCKETS = 16384; // 16,384 x 2-way 32-byte AoS buckets = 512 KiB (32,768 slots x 16B)
 const EVAL_CACHE_BUCKET_MASK = EVAL_CACHE_BUCKETS - 1;
 const EVAL_STM_HI_1 = SIDE_TO_MOVE_HI[1];
