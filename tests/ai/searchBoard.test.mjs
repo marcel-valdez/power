@@ -1600,3 +1600,100 @@ addTest('B71: MutableSearchBoard scalar (_h1, _h2) matches computeBoardHashParts
   utils.log(`[B71-playouts] verified ${totalPlies} playout make+unmake plies`);
   assert.equals(totalPlies >= 800, true, `expected >= 800 plies, got ${totalPlies}`);
 });
+
+addTest('B109: makeQuietMoveSq/makeAttackMoveSq match makeQuietMove/makeAttackMove bit-for-bit across fastMode', () => {
+  const mkPair = (board, fastMode) => {
+    const a = new MutableSearchBoard();
+    const b = new MutableSearchBoard();
+    a._fastMode = fastMode;
+    b._fastMode = fastMode;
+    assert.equals(a.loadFromBoard(board), true);
+    assert.equals(b.loadFromBoard(board), true);
+    return [a, b];
+  };
+  const assertParity = (a, b, fastMode, label) => {
+    assert.equals(a._h1, b._h1, `${label} _h1`);
+    assert.equals(a._h2, b._h2, `${label} _h2`);
+    assert.equals(a._stmBit, b._stmBit, `${label} _stmBit`);
+    assert.equals(a.sideToMove, b.sideToMove, `${label} sideToMove`);
+    assert.equals(a.gameStatus, b.gameStatus, `${label} gameStatus`);
+    assert.equals(a.halfMoveClock, b.halfMoveClock, `${label} halfMoveClock`);
+    assert.equals(a._hasRepRisk, b._hasRepRisk, `${label} _hasRepRisk`);
+    assert.equals(a._isSearchRep, b._isSearchRep, `${label} _isSearchRep`);
+    assert.equals(a._ply, b._ply, `${label} _ply`);
+    assert.equals(a._histLen, b._histLen, `${label} _histLen`);
+    assert.equals(a.enPassant !== null, b.enPassant !== null, `${label} ep nullity`);
+    if (a.enPassant !== null) {
+      assert.equals(a.enPassant.x, b.enPassant.x, `${label} ep.x`);
+      assert.equals(a.enPassant.y, b.enPassant.y, `${label} ep.y`);
+      assert.equals(a.enPassant.side, b.enPassant.side, `${label} ep.side`);
+    }
+    for (let sq = 0; sq < 40; sq++) {
+      assert.equals(a._codes[sq], b._codes[sq], `${label} _codes[${sq}]`);
+      assert.equals(a._powers[sq], b._powers[sq], `${label} _powers[${sq}]`);
+      assert.equals(a._castles[sq], b._castles[sq], `${label} _castles[${sq}]`);
+    }
+    if (!fastMode) {
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 5; x++) {
+          const pa = a._rows[y][x];
+          const pb = b._rows[y][x];
+          assert.equals(pa !== null, pb !== null, `${label} row[${y}][${x}] nullity`);
+          if (pa !== null) {
+            assert.equals(pa.type, pb.type, `${label} row[${y}][${x}].type`);
+            assert.equals(pa.side, pb.side, `${label} row[${y}][${x}].side`);
+            assert.equals(pa.power, pb.power, `${label} row[${y}][${x}].power`);
+            assert.equals(pa.x, pb.x, `${label} row[${y}][${x}].x`);
+            assert.equals(pa.y, pb.y, `${label} row[${y}][${x}].y`);
+            assert.equals(pa.canCastle, pb.canCastle, `${label} row[${y}][${x}].canCastle`);
+          }
+        }
+      }
+    }
+  };
+
+  const sq = (x, y) => y * 5 + x;
+  const baseBoard = new Board();
+  for (const fastMode of [true, false]) {
+    const [mbCoord, mbSq] = mkPair(baseBoard, fastMode);
+    // Double pawn push (sets EP) + quiet non-pawn (clears EP)
+    mbCoord.makeQuietMove(2, 6, 2, 4);
+    mbSq.makeQuietMoveSq(sq(2, 6), sq(2, 4));
+    assertParity(mbCoord, mbSq, fastMode, `fast=${fastMode} double-push`);
+
+    mbCoord.makeQuietMove(1, 0, 1, 2);
+    mbSq.makeQuietMoveSq(sq(1, 0), sq(1, 2));
+    assertParity(mbCoord, mbSq, fastMode, `fast=${fastMode} black-move`);
+
+    mbCoord.unmakeMove();
+    mbSq.unmakeMove();
+    assertParity(mbCoord, mbSq, fastMode, `fast=${fastMode} unmakeMove`);
+
+    mbCoord.unmakeQuietMove();
+    mbSq.unmakeQuietMove();
+    assertParity(mbCoord, mbSq, fastMode, `fast=${fastMode} unmakeQuietMove`);
+
+    // Attacks: attacker wins, attacker loses, King capture terminal
+    const atkBoard = createBoardWithPieces([
+      new King({ position: [2, 0], side: Side.BLACK, power: 0 }),
+      new Rook({ position: [2, 6], side: Side.BLACK, power: 1 }),
+      new King({ position: [2, 7], side: Side.WHITE, power: 1 }),
+      new Rook({ position: [0, 7], side: Side.WHITE, power: 1 }),
+      new Pawn({ position: [0, 0], side: Side.BLACK, power: 0 })
+    ], { sideToMove: Side.WHITE });
+    for (const [x1, y1, x2, y2, win, tag] of [
+      [0, 7, 0, 0, true, 'rook-win'],
+      [0, 7, 0, 0, false, 'rook-lose'],
+      [2, 7, 2, 6, true, 'king-atk-win'],
+      [2, 7, 2, 6, false, 'king-atk-lose']
+    ]) {
+      const [mc, ms] = mkPair(atkBoard, fastMode);
+      mc.makeAttackMove(x1, y1, x2, y2, win);
+      ms.makeAttackMoveSq(sq(x1, y1), sq(x2, y2), win);
+      assertParity(mc, ms, fastMode, `fast=${fastMode} ${tag} make`);
+      mc.unmakeAttackMove();
+      ms.unmakeAttackMove();
+      assertParity(mc, ms, fastMode, `fast=${fastMode} ${tag} unmake`);
+    }
+  }
+});
