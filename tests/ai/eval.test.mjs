@@ -697,8 +697,8 @@ addTest(
       whtKnight(2, 3, 2),
       whtKing(2, 7, 0),
     ]);
-    assert.equals(evaluate(knightAttacks, Side.WHITE), -1.007);
-    assert.equals(evaluate(knightAttacks, Side.BLACK), 1.007);
+    assert.equals(evaluate(knightAttacks, Side.WHITE), 1.492);
+    assert.equals(evaluate(knightAttacks, Side.BLACK), -1.492);
     assert.deepEquals(formatActions(genActions(knightAttacks, Side.WHITE)), [
       '1,2->1,1:MOVE',
       '1,2->1,0:PROMOTION',
@@ -970,6 +970,33 @@ const refKingEgHm = (isWhite, x, y) => (
 );
 const refKingMgRankHmW = [-2000, -2000, -2000, -2000, -2000, -1300, -600, 0];
 const refKingMgHm = (isWhite, y) => refKingMgRankHmW[isWhite ? y : (7 - y)];
+const refKingBatteryHm = (board, stmBlack) => {
+  const rows = board.getRows();
+  let wK = null, bK = null;
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 5; x++) {
+      const p = rows[y][x];
+      if (p && p.type === PieceType.KING) {
+        if (p.side === Side.WHITE) wK = p;
+        else bK = p;
+      }
+    }
+  }
+  const wAtk = bK ? genActions(board, Side.WHITE).filter((a) =>
+    (a.type === MoveType.ATTACK || a.type === MoveType.PROMOTION_ATTACK) &&
+    a.dst[0] === bK.x && a.dst[1] === bK.y &&
+    rows[a.src[1]][a.src[0]].type !== PieceType.KING).length : 0;
+  const bAtk = wK ? genActions(board, Side.BLACK).filter((a) =>
+    (a.type === MoveType.ATTACK || a.type === MoveType.PROMOTION_ATTACK) &&
+    a.dst[0] === wK.x && a.dst[1] === wK.y &&
+    rows[a.src[1]][a.src[0]].type !== PieceType.KING).length : 0;
+  let hm = 0;
+  if (wAtk >= 2) hm += stmBlack ? 2000 : 5000;
+  else if (wAtk === 1 && bK && bK.power < 0 && !stmBlack) hm += 2000;
+  if (bAtk >= 2) hm -= stmBlack ? 5000 : 2000;
+  else if (bAtk === 1 && wK && wK.power < 0 && stmBlack) hm -= 2000;
+  return hm;
+};
 
 const refEvaluateWithComputeMoveType = (board, side) => {
   const rows = board.getRows();
@@ -981,14 +1008,24 @@ const refEvaluateWithComputeMoveType = (board, side) => {
   let bKingEgHm = 0;
   let wKingMgHm = 0;
   let bKingMgHm = 0;
+  let wKingSq = -1;
+  let bKingSq = -1;
+  let wKingPow = 0;
+  let bKingPow = 0;
+  let wKingAtk = 0;
+  let bKingAtk = 0;
   const total = pieces.reduce((sum, piece) => {
     let posMultiplier = 0;
     if (piece.type === PieceType.KING) {
       if (isStd) {
         if (piece.side === Side.WHITE) {
+          wKingSq = piece.y * 5 + piece.x;
+          wKingPow = piece.power;
           wKingEgHm += refKingEgHm(true, piece.x, piece.y);
           wKingMgHm += refKingMgHm(true, piece.y);
         } else {
+          bKingSq = piece.y * 5 + piece.x;
+          bKingPow = piece.power;
           bKingEgHm += refKingEgHm(false, piece.x, piece.y);
           bKingMgHm += refKingMgHm(false, piece.y);
         }
@@ -1058,7 +1095,7 @@ const refEvaluateWithComputeMoveType = (board, side) => {
   const wFork = promoCounts.w >= 2 ? (stmBlack ? 2.0 : 1.0) : 0;
   const bFork = promoCounts.b >= 2 ? (stmBlack ? 1.0 : 2.0) : 0;
   const kNet = isStd
-    ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000)
+    ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000) + refKingBatteryHm(board, stmBlack) / 2000
     : 0;
   return refRoundToMillis(total + (side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet)));
 };
@@ -1265,6 +1302,12 @@ const refFullEvaluate = (board, side) => {
   let bKingEgHm = 0;
   let wKingMgHm = 0;
   let bKingMgHm = 0;
+  let wKingSq = -1;
+  let bKingSq = -1;
+  let wKingPow = 0;
+  let bKingPow = 0;
+  let wKingAtk = 0;
+  let bKingAtk = 0;
   let total = 0;
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
@@ -1279,9 +1322,13 @@ const refFullEvaluate = (board, side) => {
         if (piece.type === PieceType.KING) {
           if (isStd) {
             if (piece.side === Side.WHITE) {
+              wKingSq = piece.y * 5 + piece.x;
+              wKingPow = piece.power;
               wKingEgHm += refKingEgHm(true, piece.x, piece.y);
               wKingMgHm += refKingMgHm(true, piece.y);
             } else {
+              bKingSq = piece.y * 5 + piece.x;
+              bKingPow = piece.power;
               bKingEgHm += refKingEgHm(false, piece.x, piece.y);
               bKingMgHm += refKingMgHm(false, piece.y);
             }
@@ -1350,7 +1397,7 @@ const refFullEvaluate = (board, side) => {
   const wFork = promoCounts.w >= 2 ? (stmBlack ? 2.0 : 1.0) : 0;
   const bFork = promoCounts.b >= 2 ? (stmBlack ? 1.0 : 2.0) : 0;
   const kNet = isStd
-    ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000)
+    ? (majorMinorCount <= 2 ? (wKingEgHm - bKingEgHm) / 2000 : (wKingMgHm - bKingMgHm) / 2000) + refKingBatteryHm(board, stmBlack) / 2000
     : 0;
   total += side === Side.WHITE ? (wFork - bFork + kNet) : (bFork - wFork - kNet);
   return refRoundToMillis(total);
@@ -2242,6 +2289,12 @@ const refExactHalfMillisEvaluate = (board, side) => {
   let bKingEgHm = 0;
   let wKingMgHm = 0;
   let bKingMgHm = 0;
+  let wKingSq = -1;
+  let bKingSq = -1;
+  let wKingPow = 0;
+  let bKingPow = 0;
+  let wKingAtk = 0;
+  let bKingAtk = 0;
 
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 5; x++) {
@@ -2256,8 +2309,8 @@ const refExactHalfMillisEvaluate = (board, side) => {
       if (p.type === PieceType.KING) {
         const m = ((1 + odds) * 1000) | 0;
         phm = 368 * m;
-        if (isW) { wKingEgHm += refKingEgHm(true, x, y); wKingMgHm += refKingMgHm(true, y); }
-        else { bKingEgHm += refKingEgHm(false, x, y); bKingMgHm += refKingMgHm(false, y); }
+        if (isW) { wKingSq = y * 5 + x; wKingPow = power; wKingEgHm += refKingEgHm(true, x, y); wKingMgHm += refKingMgHm(true, y); }
+        else { bKingSq = y * 5 + x; bKingPow = power; bKingEgHm += refKingEgHm(false, x, y); bKingMgHm += refKingMgHm(false, y); }
       } else if (p.type === PieceType.ROOK) {
         majorMinorCount++;
         let actionsCount = 0;
@@ -2435,6 +2488,7 @@ const refExactHalfMillisEvaluate = (board, side) => {
   } else {
     totalHm += wKingMgHm - bKingMgHm;
   }
+  totalHm += refKingBatteryHm(board, stmBlack);
   const hm = side === Side.BLACK ? -totalHm : totalHm;
   return ((hm < 0 ? hm + 1 : hm) >> 1) / 1000;
 };
