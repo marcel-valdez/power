@@ -2175,21 +2175,21 @@ addTest('B70 isDet bitmask: ((0x53 >>> tc) & 1) !== 0 matches deterministic move
   }
 });
 
-addTest('B73 follow-up table: _followUpMoves Int32Array(1600) reset at root computeMove and resetCache', () => {
+addTest('B73 follow-up table: _followUpMoves Int32Array(2560) reset at root computeMove and resetCache', () => {
   const pack = (typeCode, x1, y1, x2, y2) =>
     (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
   const mMove = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5);
   const engine = new Engine({ maxDepth: 0, playingSide: Side.WHITE, timeLimitMillis: 30000 });
 
   assert.equals(engine._followUpMoves instanceof Int32Array, true, '_followUpMoves is Int32Array');
-  assert.equals(engine._followUpMoves.length, 1600, '_followUpMoves length is 1600');
+  assert.equals(engine._followUpMoves.length, 2560, '_followUpMoves length is 2560');
   assert.equals(engine._moveStack instanceof Int32Array, true, '_moveStack is Int32Array');
   assert.equals(engine._moveStack.length, 64, '_moveStack length is 64');
   assert.equals(typeof engine.resetCache, 'function', 'resetCache exposed');
 
   // 1. Root computeMove resets _followUpMoves, _moveStack, and followUpCutoffs
   engine._followUpMoves[123] = mMove;
-  engine._followUpMoves[1599] = mMove;
+  engine._followUpMoves[2559] = mMove;
   engine._moveStack[0] = 42;
   engine._moveStack[5] = 77;
   engine.followUpCutoffs = 9;
@@ -2198,7 +2198,7 @@ addTest('B73 follow-up table: _followUpMoves Int32Array(1600) reset at root comp
   engine.computeMove(board);
   utils.enableLogging();
   assert.equals(engine._followUpMoves[123], 0, 'root computeMove resets _followUpMoves[123]');
-  assert.equals(engine._followUpMoves[1599], 0, 'root computeMove resets _followUpMoves[1599]');
+  assert.equals(engine._followUpMoves[2559], 0, 'root computeMove resets _followUpMoves[2559]');
   assert.equals(engine._moveStack[0], -1, 'root computeMove resets _moveStack[0]');
   assert.equals(engine._moveStack[5], -1, 'root computeMove resets _moveStack[5]');
   assert.equals(engine.followUpCutoffs, 0, 'root computeMove resets followUpCutoffs');
@@ -2216,7 +2216,7 @@ addTest('B73 follow-up table: _followUpMoves Int32Array(1600) reset at root comp
 addTest('B73 staged follow-up: records quiet cutoff, skips movegen, rejects illegal, deduplicates against preferred/cm/k1/k2/moves', () => {
   const pack = (typeCode, x1, y1, x2, y2) =>
     (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
-  const moveKey = (x1, y1, x2, y2) => (y1 * 5 + x1) * 40 + (y2 * 5 + x2);
+  const moveKey = (x1, y1, x2, y2) => ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
   const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
   const mkBoard = (pieces, opts = {}) => {
     const sq = empty8x5();
@@ -2356,7 +2356,7 @@ addTest('B73 staged follow-up: records quiet cutoff, skips movegen, rejects ille
     const res = e.computeMove(pBoard, { alpha: -Infinity, beta: Infinity, curSide: Side.WHITE });
     utils.enableLogging();
     let nonZero = 0;
-    for (let i = 0; i < 1600; i++) {
+    for (let i = 0; i < 2560; i++) {
       if (e._followUpMoves[i] !== 0) nonZero++;
     }
     assert.equals(nonZero > 0, true, `expected root d3 search to populate _followUpMoves, got ${nonZero}`);
@@ -2990,14 +2990,14 @@ addTest('B79 quiet history: aged 2x40x40 Int16Array updated on quiet beta cutoff
 
   const engine = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
   assert.equals(engine._quietHistory instanceof Int16Array, true, '_quietHistory must be Int16Array');
-  assert.equals(engine._quietHistory.length, 2 * 40 * 40, '_quietHistory must be length 3200');
+  assert.equals(engine._quietHistory.length, 2 * 40 * 64, '_quietHistory must be length 5120');
 
   // Force a quiet cutoff by staging a valid quiet MOVE at depth=2 (MIN side, playingSide=WHITE).
   const quietMoveA = pack(MOVE_TYPE_CODE.MOVE, 0, 6, 0, 5); // white quiet (src=30, dst=25)
   const quietMoveB = pack(MOVE_TYPE_CODE.MOVE, 3, 6, 3, 5); // white quiet (src=33, dst=28)
   const castleLike = pack(MOVE_TYPE_CODE.CASTLE, 2, 7, 0, 7);
-  const idxA = 0 + 30 * 40 + 25;
-  const idxB = 0 + 33 * 40 + 28;
+  const idxA = 0 + ((30 << 6) | 25);
+  const idxB = 0 + ((33 << 6) | 28);
   assert.equals(engine._quietHistory[idxA], 0);
 
   // Give quietMoveA a positive history score and verify orderPackedMoves and getPackedMovePriority boost it
@@ -3015,7 +3015,7 @@ addTest('B79 quiet history: aged 2x40x40 Int16Array updated on quiet beta cutoff
   assert.equals(moves[1] & 0xFFFF, quietMoveA, 'history-boosted quiet move sorts ahead of non-history quiet move');
   assert.equals(moves[2] & 0xFFFF, quietMoveB, 'non-history quiet move sorts last');
 
-  // Verify real search populates _quietHistory on quiet cutoffs (Black side index >= 1600)
+  // Verify real search populates _quietHistory on quiet cutoffs (Black side index >= 2560)
   engine.resetCache();
   assert.equals(engine._quietHistory[idxA], 0, 'resetCache must clear _quietHistory');
   utils.disableLogging();
@@ -3024,7 +3024,7 @@ addTest('B79 quiet history: aged 2x40x40 Int16Array updated on quiet beta cutoff
   let nonZeroAfterSearch = 0;
   let maxVal = 0;
   let minVal = 0;
-  for (let i = 0; i < 3200; i++) {
+  for (let i = 0; i < 5120; i++) {
     const v = engine._quietHistory[i];
     if (v !== 0) nonZeroAfterSearch++;
     if (v > maxVal) maxVal = v;
@@ -3047,7 +3047,7 @@ addTest('B79 quiet history: aged 2x40x40 Int16Array updated on quiet beta cutoff
 addTest('B79 CASTLE tracking: records CASTLE in _moveStack, _counterMoves, and _followUpMoves without errors or OOB', () => {
   const pack = (typeCode, x1, y1, x2, y2) =>
     (typeCode << 12) | ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
-  const moveKey = (x1, y1, x2, y2) => (y1 * 5 + x1) * 40 + (y2 * 5 + x2);
+  const moveKey = (x1, y1, x2, y2) => ((y1 * 5 + x1) << 6) | (y2 * 5 + x2);
   const empty8x5 = () => Array.from({ length: 8 }, () => Array(5).fill(null));
   const toMut = (board) => {
     const mb = new MutableSearchBoard();
@@ -3091,7 +3091,7 @@ addTest('B79 CASTLE tracking: records CASTLE in _moveStack, _counterMoves, and _
   const blackCastleKey = moveKey(2, 0, 4, 0);
   assert.equals(engine._counterMoves[whiteCastleKey], blackCastle, 'CASTLE cutoff must be recorded in _counterMoves[whiteCastleKey]');
   assert.equals(engine._followUpMoves[prevOwnKey], blackCastle, 'CASTLE cutoff must be recorded in _followUpMoves[prevOwnKey]');
-  assert.equals(blackCastleKey >= 0 && blackCastleKey < 1600, true, 'CASTLE key stays in 0..1599');
+  assert.equals(blackCastleKey >= 0 && blackCastleKey < 2560, true, 'CASTLE key stays in 0..2559');
 
   // Verify _moveStack[1] records whiteCastleKey directly on an immediate depth-1 beta cutoff.
   const eStack = new Engine({ maxDepth: 2, playingSide: Side.WHITE, timeLimitMillis: 30000 });
@@ -3795,7 +3795,7 @@ addTest('B106 LMP: preserves promo-rank Pawn pushes, King-adjacent moves, captur
     return new Board(Object.assign({ squares: sq, sideToMove: Side.WHITE }, opts));
   };
   const histIdx = (side, sx, sy, dx, dy) =>
-    (side === Side.BLACK ? 1600 : 0) + (sy * 5 + sx) * 40 + (dy * 5 + dx);
+    (side === Side.BLACK ? 2560 : 0) + (((sy * 5 + sx) << 6) | (dy * 5 + dx));
 
   utils.disableLogging();
   // 1. Promo-threat Pawn push (Black dstY = 5 >= 5) preserved; non-promo push (dstY = 4) pruned.
@@ -3963,7 +3963,7 @@ addTest('B111 PVS zero-window tolerance: avoids redundant scouting when (beta - 
   const packQuiet = (sx, sy, dx, dy) =>
     (MOVE_TYPE_CODE.MOVE << 12) | ((sy * 5 + sx) << 6) | (dy * 5 + dx);
   const histIdx = (side, sx, sy, dx, dy) =>
-    (side === Side.BLACK ? 1600 : 0) + (sy * 5 + sx) * 40 + (dy * 5 + dx);
+    (side === Side.BLACK ? 2560 : 0) + (((sy * 5 + sx) << 6) | (dy * 5 + dx));
   const sameMove = (a, b) =>
     a.type === b.type &&
     a.src[0] === b.src[0] && a.src[1] === b.src[1] &&
@@ -4474,7 +4474,7 @@ addTest('B117 King risk penalty=25 and King quiet -35 offset: mutable/object/ord
   assert.equals(orderQ[1] & 0xFFFF, kingQuiet, 'non-history king quiet demoted behind rook quiet');
 
   // Saturated quiet history still stays strictly < 1000 (CASTLE)
-  const satHist = new Int16Array(3200);
+  const satHist = new Int16Array(5120);
   satHist.fill(1000);
   assert.equals(getPackedMovePriority(mbQ, kingQuiet, Side.WHITE, NO_PACKED_MOVE, satHist), 871, 'king quiet w/ sat hist = 471 + 400');
   assert.equals(getPackedMovePriority(mbQ, rookTopRank, Side.WHITE, NO_PACKED_MOVE, satHist) < 1000, true, 'max quiet prio < 1000');

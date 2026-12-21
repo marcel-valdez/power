@@ -1178,6 +1178,8 @@ export class MutableSearchBoard {
     this._rootRepH1 = 0;
     this._rootRepH2 = 0;
     this._isSearchRep = false;
+    this._wKingSq = -1;
+    this._bKingSq = -1;
   }
 
   getRows() {
@@ -1294,6 +1296,8 @@ export class MutableSearchBoard {
     }
 
     let poolIdx = 0;
+    this._wKingSq = -1;
+    this._bKingSq = -1;
     _hBuf[0] = STD_BOARD_BASE_H1;
     _hBuf[1] = STD_BOARD_BASE_H2;
     let rootPieceCount = 0;
@@ -1340,6 +1344,9 @@ export class MutableSearchBoard {
             const pIdx = (sq << 4) | (SIDE_HASH[slot.side] << 2);
             rootPawnH1 ^= PIECE_HI[pIdx];
             rootPawnH2 ^= PIECE_LO[pIdx];
+          } else if (slot.type === PieceType.KING) {
+            if (slot.side === Side.WHITE) this._wKingSq = sq;
+            else this._bKingSq = sq;
           }
         }
       }
@@ -1596,6 +1603,8 @@ export class MutableSearchBoard {
     powers[sq1] = 0;
     castles[sq1] = 0;
     castles[sq2] = 0;
+    if (srcCode === 4) this._wKingSq = sq2;
+    else if (srcCode === 12) this._bKingSq = sq2;
 
     let nextEp = null;
     let resetHalfMove = false;
@@ -1656,6 +1665,8 @@ export class MutableSearchBoard {
     const castles = this._castles;
     codes[sq1] = codes[sq2];
     powers[sq1] = powers[sq2];
+    if (codes[sq1] === 4) this._wKingSq = sq1;
+    else if (codes[sq1] === 12) this._bKingSq = sq1;
     codes[sq2] = 0;
     powers[sq2] = 0;
     castles[sq1] = frame.srcOldCanCastle ? 1 : 0;
@@ -1767,7 +1778,11 @@ export class MutableSearchBoard {
 
       if ((dstCode & 7) === 4) {
         nextStatus = (srcCode & 8) === 0 ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
+        if (dstCode === 4) this._wKingSq = -1;
+        else this._bKingSq = -1;
       }
+      if (srcCode === 4) this._wKingSq = sq2;
+      else if (srcCode === 12) this._bKingSq = sq2;
       if (!fast) {
         const x1 = SQ_X[sq1];
         const y1 = SQ_Y[sq1];
@@ -1823,6 +1838,8 @@ export class MutableSearchBoard {
 
       if ((srcCode & 7) === 4) {
         nextStatus = (dstCode & 8) !== 0 ? GameStatus.BLACK_WON : GameStatus.WHITE_WON;
+        if (srcCode === 4) this._wKingSq = -1;
+        else this._bKingSq = -1;
       }
       if (!fast) {
         const x1 = SQ_X[sq1];
@@ -1891,6 +1908,10 @@ export class MutableSearchBoard {
     powers[sq1] = frame.srcOldPower;
     codes[sq2] = frame.dstOldCode;
     powers[sq2] = frame.dstOldPower;
+    if (frame.srcOldCode === 4) this._wKingSq = sq1;
+    else if (frame.srcOldCode === 12) this._bKingSq = sq1;
+    if (frame.dstOldCode === 4) this._wKingSq = sq2;
+    else if (frame.dstOldCode === 12) this._bKingSq = sq2;
     castles[sq1] = frame.srcOldCanCastle ? 1 : 0;
     castles[sq2] = frame.dstOldCanCastle ? 1 : 0;
   }
@@ -1968,6 +1989,8 @@ export class MutableSearchBoard {
     castles[sq1] = 0;
     castles[sq2] = 0;
     castles[sqR] = 0;
+    if (srcCode === 4) this._wKingSq = sq2;
+    else if (srcCode === 12) this._bKingSq = sq2;
     if (!this._fastMode) {
       const rows = this._rows;
       const rook = rows[y2][x2];
@@ -2404,6 +2427,8 @@ export class MutableSearchBoard {
     if (attackerWins || (dstCode & 7) === 1) {
       if (attackerWins && (dstCode & 7) === 4) {
         nextStatus = srcSideBit === 0 ? GameStatus.WHITE_WON : GameStatus.BLACK_WON;
+        if (dstCode === 4) this._wKingSq = -1;
+        else this._bKingSq = -1;
       }
       let nextCode = srcCode;
       let nextPower = srcPower;
@@ -2571,6 +2596,12 @@ export class MutableSearchBoard {
     codes[sq1] = frame.srcOldCode;
     powers[sq1] = frame.srcOldPower;
     castles[sq1] = frame.srcOldCanCastle ? 1 : 0;
+    if (frame.srcOldCode === 4) this._wKingSq = sq1;
+    else if (frame.srcOldCode === 12) this._bKingSq = sq1;
+    if (code === MOVE_TYPE_CODE.PROMOTION_ATTACK) {
+      if (frame.dstOldCode === 4) this._wKingSq = sq2;
+      else if (frame.dstOldCode === 12) this._bKingSq = sq2;
+    }
     if (!fast) {
       const rows = this._rows;
       const src = frame.srcPiece;

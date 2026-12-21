@@ -4,6 +4,7 @@ import {addTest, assert} from '../../tests/test_framework.mjs';
 import {MoveType, Side} from '../../core/power.common.mjs';
 import {
   TranspositionTable,
+  TranspositionTable3Way,
   TT_BOUND,
   NO_PACKED_MOVE,
   MOVE_TYPE_CODE,
@@ -388,4 +389,109 @@ addTest('B29 TranspositionTable.probePacked/storePacked: exact parity with probe
   pOut.packedMove = packed;
   assert.equals(tt.probePacked(0x111, 0x222, Side.WHITE, 10, pOut), false);
   assert.equals(pOut.packedMove, NO_PACKED_MOVE);
+});
+
+addTest('B131 TranspositionTable3Way: fixed 64B/bucket AoS size, validation, and full parity', () => {
+  const defaultTt = new TranspositionTable3Way();
+  assert.equals(defaultTt.bucketCount, 32768);
+  assert.equals(defaultTt.slotCount, 98304);
+  assert.equals(defaultTt.byteLength, 32768 * 64);
+  assert.equals(defaultTt.size(), 0);
+  assert.equals(defaultTt.generation, 0);
+
+  const engineTt = new TranspositionTable3Way(131072);
+  assert.equals(engineTt.byteLength, 131072 * 64); // 8.0 MiB
+  assert.throws(() => new TranspositionTable3Way(0));
+  assert.throws(() => new TranspositionTable3Way(12));
+  assert.throws(() => new TranspositionTable3Way(-4));
+
+  const tt = new TranspositionTable3Way(64);
+  const out = { score: 0, depth: 0, bound: 0, action: null };
+  const pOut = { score: 0, depth: 0, bound: 0, packedMove: NO_PACKED_MOVE };
+
+  // All 7 move types round-trip cleanly with separate WHITE/BLACK entries.
+  ALL_VALID_MOVE_TYPES.forEach((type, idx) => {
+    const h1 = 0x80000000 + idx;
+    const h2 = 0xF0000000;
+    const src = idx % 2 === 0 ? [0, 0] : [4, 7];
+    const dst = idx % 2 === 0 ? [4, 7] : [2, 3];
+    const action = { src, dst, type };
+    const packed = packAction(action);
+    assert.equals(tt.store(h1, h2, Side.WHITE, idx + 0.25, action, idx, TT_BOUND.EXACT), true);
+    assert.equals(tt.storePacked(h1, h2, Side.BLACK, -(idx + 0.5), packed, idx, TT_BOUND.LOWER), true);
+
+    assert.equals(tt.probe(h1, h2, Side.WHITE, idx, out, true), true);
+    assert.equals(out.score, idx + 0.25);
+    assert.equals(out.bound, TT_BOUND.EXACT);
+    assert.deepEquals(out.action, action);
+
+    assert.equals(tt.probePacked(h1, h2, Side.BLACK, idx, pOut), true);
+    assert.equals(pOut.score, -(idx + 0.5));
+    assert.equals(pOut.bound, TT_BOUND.LOWER);
+    assert.equals(pOut.packedMove, packed);
+  });
+
+  // Shallow probe exposes packed hint without incrementing hits.
+  const prevHits = tt.hits;
+  assert.equals(tt.probePacked(0x80000002, 0xF0000000, Side.BLACK, 1, pOut), false);
+  assert.equals(tt.hits, prevHits);
+  assert.equals(pOut.packedMove >= 0, true);
+
+  // Full miss clears packedMove.
+  assert.equals(tt.probePacked(0x1111, 0x2222, Side.WHITE, 10, pOut), false);
+  assert.equals(pOut.packedMove, NO_PACKED_MOVE);
+
+  // Invalid inputs rejected.
+  assert.equals(tt.store(1, 2, Side.WHITE, 0, null, -1), false);
+  assert.equals(tt.store(1, 2, Side.WHITE, 0, null, 64), false);
+  assert.equals(tt.store(1, 2, Side.WHITE, 0, null, 1, 0), false);
+  assert.equals(tt.storePacked(1, 2, Side.WHITE, 0, (12 << 12) | 1, 1, TT_BOUND.EXACT), false);
+});
+
+addTest('B131 TranspositionTable3Way: 3-way depth/exact/generation replacement and collisions', () => {
+  const tt = new TranspositionTable3Way(32);
+  // All keys share (h1 ^ h2) === 0 -> bucket 0.
+  const k1 = [0x0100, 0x0100];
+  const k2 = [0x0200, 0x0200];
+  const k3 = [0x0300, 0x0300];
+  const k4 = [0x0400, 0x0400];
+  const k5 = [0x0500, 0x0500];
+
+  assert.equals(tt.store(k1[0], k1[1], Side.WHITE, 10, null, 1, TT_BOUND.EXACT), true);
+  assert.equals(tt.store(k2[0], k2[1], Side.WHITE, 20, null, 2, TT_BOUND.EXACT), true);
+  assert.equals(tt.store(k3[0], k3[1], Side.WHITE, 30, null, 3, TT_BOUND.LOWER), true);
+  assert.equals(tt.size(), 3);
+
+  // Collision check against full 64-bit tag.
+  assert.isNull(tt.get(k1[0] ^ 0x1000, k1[1] ^ 0x1000, Side.WHITE));
+
+  // New shallow entry k4 evicts shallowest live slot k3 (depth 3 LOWER), keeping k1 & k2.
+  assert.equals(tt.store(k4[0], k4[1], Side.WHITE, 40, null, 5, TT_BOUND.UPPER), true);
+  assert.notNull(tt.get(k1[0], k1[1], Side.WHITE));
+  assert.notNull(tt.get(k2[0], k2[1], Side.WHITE));
+  assert.isNull(tt.get(k3[0], k3[1], Side.WHITE));
+  assert.notNull(tt.get(k4[0], k4[1], Side.WHITE));
+
+  // Same key in same gen ignores shallower update, accepts equal-depth EXACT upgrade.
+  assert.equals(tt.store(k1[0], k1[1], Side.WHITE, 99, null, 4, TT_BOUND.EXACT), false);
+  assert.equals(tt.store(k4[0], k4[1], Side.WHITE, 41, null, 5, TT_BOUND.EXACT), true);
+  assert.equals(tt.get(k4[0], k4[1], Side.WHITE).bound, TT_BOUND.EXACT);
+  assert.equals(tt.get(k4[0], k4[1], Side.WHITE).score, 41);
+
+  // Advance gen, refresh k4 only -> k1 & k2 are stale; k5 evicts stale slot, keeping live k4.
+  tt.nextGeneration();
+  assert.equals(tt.store(k4[0], k4[1], Side.WHITE, 42, null, 5, TT_BOUND.EXACT), true);
+  assert.equals(tt.store(k5[0], k5[1], Side.WHITE, 50, null, 6, TT_BOUND.LOWER), true);
+  assert.notNull(tt.get(k4[0], k4[1], Side.WHITE));
+  assert.notNull(tt.get(k5[0], k5[1], Side.WHITE));
+  assert.equals(tt.size(), 3);
+
+  // clearSide and clear work across all 3 ways.
+  tt.store(k1[0], k1[1], Side.BLACK, -1, null, 0, TT_BOUND.EXACT);
+  tt.clearSide(Side.WHITE);
+  assert.equals(tt.size(Side.WHITE), 0);
+  assert.equals(tt.size(Side.BLACK), 1);
+  tt.clear();
+  assert.equals(tt.size(), 0);
+  assert.equals(tt.hits, 0);
 });
